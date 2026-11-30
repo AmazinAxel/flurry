@@ -550,10 +550,22 @@ impl Drop for QueueGuard<'_> {
     }
 }
 
+const STALL_MS: u128 = 250;
+
 /// Runs `f`, containing panics: a bug in one handler must never take the shell down (a dead
 /// lockscreen client leaves sway's red "locked" screen).
+/// A handler that holds the loop past STALL_MS is reported with its call site: nothing else
+/// (input, the lockscreen's password check) runs meanwhile.
+#[track_caller]
 pub fn guard(f: impl FnOnce()) {
-    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+    let at = std::panic::Location::caller();
+    let start = Instant::now();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let ms = start.elapsed().as_millis();
+    if ms >= STALL_MS {
+        eprintln!("flurry: loop stalled {ms}ms in the handler at {}:{}", at.file(), at.line());
+    }
+    if let Err(e) = res {
         let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
         eprintln!("flurry: handler panicked: {msg}");
     }
