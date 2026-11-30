@@ -46,7 +46,6 @@ thread_local! {
         e
     };
     static SURFACES: RefCell<Vec<(WlOutput, Surface)>> = const { RefCell::new(Vec::new()) };
-    static BUSY: Cell<bool> = const { Cell::new(false) };
     /// a hung PAM stack must not block password entry forever
     static BUSY_TIMER: RefCell<Option<Timer>> = const { RefCell::new(None) };
     static ATTEMPT: Cell<u64> = const { Cell::new(0) };
@@ -66,6 +65,8 @@ global_state! {
     fn auth_failed() -> Failed = Failed::None;
     /// the reader is (or is about to be again) listening: false turns the clock white
     fn fprint_ready() -> bool = true;
+    /// a password check is running: the clock dims, so a pressed Enter always shows
+    fn checking() -> bool = false;
 }
 fn entry() -> EntryRef {
     ENTRY.with(Clone::clone)
@@ -125,7 +126,11 @@ fn set_marker(on: bool) {
 
 fn check_login() {
     // an empty submit (or Return held down after one) is no attempt
-    if entry().borrow().text.is_empty() || BUSY.with(Cell::get) {
+    if entry().borrow().text.is_empty() {
+        return;
+    }
+    if checking().peek() {
+        eprintln!("flurry: lock: Enter while the last password check is still running");
         return;
     }
     // too many wrong passwords: the reboot is requested, and guesses wait out a growing delay
@@ -134,23 +139,28 @@ fn check_login() {
         auth_failed().set(Failed::Password);
         return;
     }
-    BUSY.with(|b| b.set(true));
+    checking().set(true);
     let attempt = ATTEMPT.with(|a| {
         a.set(a.get() + 1);
         a.get()
     });
     // replaced or taken (and cancelled) before another attempt can start
-    let t = runtime::timeout(30_000, || BUSY.with(|b| b.set(false)));
+    let t = runtime::timeout(30_000, || checking().set(false));
     if let Some(old) = BUSY_TIMER.with(|b| b.borrow_mut().replace(t)) {
         old.cancel();
     }
     // wiped on drop once pam is done
     let password = entry().borrow_mut().take_secret();
     let generation = LOCK_GEN.with(Cell::get);
+    let started = Instant::now();
     pam::authenticate("flurry-auth", password, move |ev| {
         let pam::Event::Done(code) = ev else { return };
+        let ms = started.elapsed().as_millis();
+        if ms >= 500 {
+            eprintln!("flurry: lock: password check took {ms}ms (PAM code {code})");
+        }
         if ATTEMPT.with(Cell::get) == attempt {
-            BUSY.with(|b| b.set(false));
+            checking().set(false);
             if let Some(t) = BUSY_TIMER.with(|b| b.borrow_mut().take()) {
                 t.cancel();
             }
@@ -222,7 +232,7 @@ fn handle_keys(ev: &KeyEvent) {
     Entry::key(&entry(), ev);
 }
 
-fn clock_style(failed: Failed, fprint_ready: bool) -> Style {
+fn clock_style(failed: Failed, fprint_ready: bool, checking: bool) -> Style {
     let mut s = window();
     s.font = font(IOSEVKA, 192.0);
     if fprint_ready {
@@ -243,6 +253,11 @@ fn clock_style(failed: Failed, fprint_ready: bool) -> Style {
         }
         Failed::None => {}
     }
+    // Enter registered: dimmed until the check answers
+    if checking {
+        s.color = alpha(blue1(), 0.35);
+        s.text_shadow = None;
+    }
     s = s.border(Sides::all(BORDER), blue3());
     s.padding = Sides::trbl(30.0, 31.0, 20.0, 26.0);
     s.background = Some(alpha(dark1(), 0.45));
@@ -252,7 +267,7 @@ fn clock_style(failed: Failed, fprint_ready: bool) -> Style {
 fn build() -> Node {
     // wallpaper and the dark gradient (the hidden password entry) are the surface's backdrop
     let base = window();
-    let mut clock = Node::label(clock_style(auth_failed().peek(), fprint_ready().peek()), format_now("%H\n%M")).align(Align::Center, Align::Center);
+    let mut clock = Node::label(clock_style(auth_failed().peek(), fprint_ready().peek(), checking().peek()), format_now("%H\n%M")).align(Align::Center, Align::Center);
     if let Kind::Label(LabelSpec { line_height, .. }) = &mut clock.kind {
         *line_height = Some(0.75);
     }
@@ -314,7 +329,7 @@ fn end_lock() {
     locked().set(false);
     FAILURES.with(|f| f.set(0));
     BACKOFF_UNTIL.with(|b| b.set(None));
-    BUSY.with(|b| b.set(false));
+    checking().set(false);
     if let Some(t) = BUSY_TIMER.with(|b| b.borrow_mut().take()) {
         t.cancel();
     }
@@ -481,7 +496,11 @@ impl Fprint {
         if !is_locked() || sleeping().peek() || auth_failed().peek() == Failed::Password {
             return;
         }
-        entry().borrow_mut().set_text("");
+        // a typed password is kept: a palm brushing the reader mid-typing (or a reader just reset
+        // by a resume) must not silently empty it, leaving Enter to do nothing
+        if !entry().borrow().text.is_empty() {
+            eprintln!("flurry: lock: fingerprint scan rejected while a password was being typed");
+        }
         if let Some(t) = self.flash.borrow_mut().take() {
             t.cancel();
         }
@@ -525,6 +544,7 @@ pub fn start() {
     });
     auth_failed().subscribe(redraw);
     fprint_ready().subscribe(redraw);
+    checking().subscribe(redraw);
     now().subscribe(|| {
         if locked().peek() {
             redraw();
