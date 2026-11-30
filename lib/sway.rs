@@ -58,6 +58,16 @@ fn request(sock: &mut UnixStream, kind: u32, payload: &str) -> std::io::Result<S
 /// Blocking round trip on the kept local socket; sway replies within microseconds.
 /// A stuck sway costs at most the 1s timeout, not the whole loop.
 fn roundtrip(kind: u32, payload: &str) -> Option<Json> {
+    let start = std::time::Instant::now();
+    let res = roundtrip_once(kind, payload);
+    let ms = start.elapsed().as_millis();
+    if ms >= 250 {
+        eprintln!("flurry: sway took {ms}ms to answer request {kind} {payload:?}");
+    }
+    res
+}
+
+fn roundtrip_once(kind: u32, payload: &str) -> Option<Json> {
     SOCK.with(|s| {
         let mut s = s.borrow_mut();
         for attempt in 0..2 {
