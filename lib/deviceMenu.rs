@@ -1,4 +1,4 @@
-// Power/scan header + scrolling device list shared by bluetooth and wifi.
+// Indicator header (off icon, or left icon + scan) + scrolling device list shared by bluetooth and wifi.
 
 use std::cell::RefCell;
 
@@ -8,14 +8,17 @@ use crate::ui::node::{Align, Node, Sides, Style};
 pub struct DeviceMenu<'a> {
     pub base: &'a Style,
     pub powered: bool,
+    /// shown large while powered off
     pub power_icon: &'static str,
     pub scanning: bool,
     pub focus: Option<&'a str>,
     pub rows: Vec<Node>,
+    /// display-only icon at the header's left (shown while powered)
+    pub left: Option<Node>,
 }
 
 /// `#asideStatus button` with active / focus states; dimmed only while a connection is in progress.
-fn aside_button(base: &Style, active: bool, connecting: bool, focused: bool) -> Style {
+pub fn aside_button(base: &Style, active: bool, connecting: bool, focused: bool) -> Style {
     let mut s = frosted(button(base));
     s.margin = Sides::all(SPACE_S);
     if active || connecting {
@@ -91,24 +94,29 @@ pub fn separator(base: &Style) -> Node {
     Node::hbox(s, 0.0, vec![])
 }
 
+/// A display-only header icon (keys drive it): highlighted while `active`, dimmed while `busy`.
+pub fn indicator(base: &Style, icon: &'static str, active: bool, busy: bool) -> Node {
+    let s = aside_button(base, active, busy, false);
+    Node::hbox(s.clone(), 0.0, vec![Node::icon(s.inherit(), icon, 32.0)])
+}
+
 pub fn device_menu(m: DeviceMenu) -> Node {
     let base = m.base;
     let show_list = m.powered && !m.rows.is_empty();
-    let mut power = aside_button(base, m.powered, false, m.focus == Some("power"));
-    if !m.powered {
-        power.padding = Sides::all(SPACE_L);
-    }
-    let icon_size = if m.powered { 32.0 } else { 48.0 };
-    let power_btn = Node::hbox(power.clone(), 0.0, vec![Node::icon(power.inherit(), m.power_icon, icon_size)])
-        .expand(true, false)
-        .align(if m.powered { Align::Start } else { Align::Center }, Align::Fill)
-        .focusable("power");
-    let scan = aside_button(base, m.scanning, false, m.focus == Some("scan"));
-    let scan_btn = Node::hbox(scan.clone(), 0.0, vec![Node::icon(scan.inherit(), "refresh", 32.0)]).show(m.powered).focusable("scan");
+    // nothing is focusable up here: q toggles power, r scans
+    let header = if m.powered {
+        let left = m.left.unwrap_or_else(|| Node::hbox(base.inherit(), 0.0, vec![])).expand(true, false).align(Align::Start, Align::Fill);
+        Node::hbox(base.inherit(), 0.0, vec![left, indicator(base, "refresh", m.scanning, false)])
+    } else {
+        let mut off = aside_button(base, false, false, false);
+        off.padding = Sides::all(SPACE_L);
+        let icon = Node::hbox(off.clone(), 0.0, vec![Node::icon(off.inherit(), m.power_icon, 48.0)]).align(Align::Center, Align::Fill);
+        // full width, so the menu is as wide as when powered
+        Node::hbox(base.inherit(), 0.0, vec![icon.expand(true, false)])
+    };
     let center = m.focus.and_then(|f| m.rows.iter().position(|r| r.id.as_deref() == Some(f)));
     // SPACE_M + SPACE_S from the separator to a focused row's outline, which stays inside the clip
     let list = Node::vbox(Style { padding: Sides::trbl(SPACE_S + BORDER, 0.0, 0.0, 0.0), ..base.inherit() }, 0.0, m.rows);
     let scroll = Node::scroll(base.inherit(), 500.0, center, list).expand(true, true).show(show_list);
-    // full width whatever the rows hold, so the scan button sits at the right edge in both menus
-    Node::vbox(base.inherit(), 0.0, vec![Node::hbox(base.inherit(), 0.0, vec![power_btn, scan_btn]), separator(base).show(show_list), scroll]).expand(true, false)
+    Node::vbox(base.inherit(), 0.0, vec![header, separator(base).show(show_list), scroll]).expand(true, false)
 }

@@ -91,7 +91,7 @@ pub fn quick_settings(base: &Style, focus: Option<&str>) -> Node {
     Node::vbox(base.inherit(), 0.0, vec![Node::vbox(base.inherit(), 0.0, rows), sep, selector]).expand(true, false)
 }
 
-/// Enter selects only this sink, Shift+Enter toggles it into a combined output.
+/// Enter (or its digit) selects only this sink, Shift+Enter (Shift+digit) toggles it into a combined output.
 pub fn activate(id: &str, shift: bool) -> bool {
     let Some(name) = id.strip_prefix("sink:") else { return false };
     let Some(sp) = sound::listed().into_iter().find(|s| s.name == name) else { return false };
@@ -103,4 +103,9 @@ pub fn activate(id: &str, shift: bool) -> bool {
 pub fn first_sink() -> Option<String> {
     let (list, sel) = (sound::listed(), selected().peek());
     list.iter().find(|s| !sel.contains(&s.name)).or(list.first()).map(|s| format!("sink:{}", s.name))
+}
+
+/// The id of output row `i` (0-based), for the digit keys.
+pub fn nth_row(i: usize) -> Option<String> {
+    sound::listed().get(i).map(|s| format!("sink:{}", s.name))
 }

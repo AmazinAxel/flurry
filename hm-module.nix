@@ -113,6 +113,16 @@ in {
             default = null;
             description = "Notifications whose body starts with one of these are dropped.";
           };
+          vpn = lib.mkOption {
+            type = nullOr (either (enum [ false ]) (submodule {
+              options = {
+                unit = lib.mkOption { type = str; description = "System unit holding the VPN up while it runs (e.g. a oneshot bringing a WireGuard link up); polkit must let the user start and stop it."; };
+                interface = lib.mkOption { type = str; description = "Link that is up while the VPN is on (its state is read over rtnetlink)."; };
+              };
+            }));
+            default = null;
+            description = "The network menu's VPN toggle (shield button, v); false hides it.";
+          };
           wiredWifiOff = lib.mkOption {
             type = nullOr bool;
             default = null;

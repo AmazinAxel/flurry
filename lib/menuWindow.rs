@@ -123,6 +123,50 @@ pub fn menu_window() -> Rc<Win> {
             return w.set_visible(false);
         }
         let name = current().peek().unwrap_or("");
+        // after the password entry, which takes a typed v
+        if name == "wifi" && ev.lower() == Keysym::v && !ev.ctrl && !ev.alt && crate::lib::vpn::available() {
+            crate::lib::vpn::toggle();
+            return w.redraw();
+        }
+        let plain = !ev.ctrl && !ev.alt;
+        // q powers on or off, r scans; the header has nothing focusable
+        if plain && matches!(name, "bluetooth" | "wifi") && matches!(ev.lower(), Keysym::q | Keysym::r) {
+            match (name, ev.lower() == Keysym::q) {
+                ("bluetooth", true) => bluetooth::toggle_power(),
+                ("bluetooth", false) => bluetooth::scan(),
+                (_, true) => network::toggle_power(),
+                _ => network::rescan(),
+            }
+            return w.redraw();
+        }
+        // a digit acts on that row, counted from the list's top whatever is scrolled into view
+        if let Some(d) = ev.digit.filter(|_| plain && matches!(name, "status" | "bluetooth" | "wifi")) {
+            let i = usize::from(d) - 1;
+            let row = match name {
+                "status" => qs::nth_row(i),
+                "bluetooth" => bluetooth::nth_row(i),
+                _ => network::nth_row(i),
+            };
+            if let Some(id) = row {
+                w.grab_focus(&id);
+                bluetooth::on_focus(&id);
+                network::on_focus(&id);
+                match name {
+                    "status" => {
+                        qs::activate(&id, ev.shift);
+                    }
+                    "bluetooth" => {
+                        bluetooth::activate(&id);
+                    }
+                    _ => {
+                        if let Some(Some(next)) = network::activate(&id) {
+                            w.grab_focus(&next);
+                        }
+                    }
+                }
+            }
+            return w.redraw();
+        }
         if name == "calendar" && calendar::key(ev) {
             return w.redraw();
         }

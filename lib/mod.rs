@@ -18,6 +18,7 @@ pub mod time;
 pub mod bluetooth;
 pub mod iwd;
 pub mod wired;
+pub mod vpn;
 pub mod notifd;
 pub mod apps;
 pub mod pam;
