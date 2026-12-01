@@ -118,6 +118,19 @@ pub fn search_dialog<T: Clone + 'static>(name: &'static str, spec: SearchSpec<T>
                 }
                 return true;
             }
+            // Ctrl+digit acts on that row (Ctrl+Shift: the shift action); plain digits are typed
+            if let Some(d) = ev.digit.filter(|_| ev.ctrl && !ev.alt) {
+                let i = usize::from(d) - 1;
+                let Some(t) = items.borrow().get(i).cloned() else { return true };
+                selected.set(i);
+                match &spec.shift_activate {
+                    // like Shift+Enter, which takes insensitive rows too
+                    Some(sa) if ev.shift => sa(&t),
+                    _ if spec.sensitive.as_ref().is_none_or(|f| f(&t)) => (spec.activate)(&t),
+                    _ => {}
+                }
+                return true;
+            }
             // arrows, or Ctrl+j/k (plain letters go to the search entry)
             let delta = match ev.sym {
                 Keysym::Down => 1,

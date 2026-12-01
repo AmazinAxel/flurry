@@ -1,6 +1,6 @@
 // Whether a wired link (an Ethernet port or adapter, or USB tethering: a phone showing up as a USB
 // network card) carries a default route. Link and route changes arrive on an rtnetlink socket in
-// the poll loop.
+// the poll loop (the VPN link's up flag rides along: `vpn::on_link`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -33,6 +33,7 @@ const IFLA_IFNAME: u16 = 3;
 const IFLA_OPERSTATE: u16 = 16;
 const IF_OPER_UNKNOWN: u8 = 0;
 const IF_OPER_UP: u8 = 6;
+const IFF_UP: u32 = 1;
 const IFF_LOWER_UP: u32 = 0x10000;
 const ARPHRD_ETHER: u16 = 1;
 const RTA_OIF: u16 = 4;
@@ -123,6 +124,10 @@ fn on_link(ty: u16, body: &[u8]) {
             IFLA_OPERSTATE => oper = d.first().copied().unwrap_or(IF_OPER_UNKNOWN),
             _ => {}
         }
+    }
+    // any link type: a WireGuard link is not Ethernet
+    if let Some(n) = &name {
+        crate::lib::vpn::on_link(n, ty == RTM_NEWLINK && flags & IFF_UP != 0);
     }
     let up = ty == RTM_NEWLINK && kind == ARPHRD_ETHER && (oper == IF_OPER_UP || (oper == IF_OPER_UNKNOWN && flags & IFF_LOWER_UP != 0));
     if !up {

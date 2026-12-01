@@ -8,10 +8,11 @@ use xkbcommon::xkb::Keysym;
 use crate::lib::menuState::{current, focus_menu};
 use crate::lib::menuWindow::watch_in;
 use crate::lib::dbus::{Path, prop_str};
-use crate::lib::deviceMenu::{DeviceMenu, FocusMemory, Trailing, aside_row, device_menu, device_row};
-use crate::lib::iwd::{self, DEVICE, NETWORK, STATION};
+use crate::lib::deviceMenu::{DeviceMenu, FocusMemory, Trailing, aside_row, device_menu, device_row, indicator};
+use crate::lib::vpn;
+use crate::lib::iwd::{self, DEVICE, KNOWN_NETWORK, NETWORK, STATION};
 use crate::lib::searchDialog::plain_entry;
-use crate::lib::style::SPACE_S;
+use crate::lib::style::{SPACE_L, SPACE_S};
 use crate::lib::wired::{self, WIRED_ICON};
 use crate::lib::streamingMode::streaming_mode;
 use crate::lib::notifySend::notify_send;
@@ -48,6 +49,8 @@ pub fn watch(w: &std::rc::Rc<crate::ui::window::Win>) {
     watch_in(w, &iwd::scanning(), WIFI);
     watch_in(w, &iwd::powered(), WIFI);
     watch_in(w, &wired::online(), WIFI);
+    watch_in(w, &vpn::on(), WIFI);
+    watch_in(w, &vpn::busy(), WIFI);
 }
 
 global_state! {
@@ -75,11 +78,11 @@ fn row_id(path: &str) -> String {
 }
 
 pub fn focus_target() -> Option<String> {
-    if streaming_mode().peek() || wired::online().peek() {
+    if inert() {
         return None;
     }
     if !iwd::powered().peek() {
-        return Some("power".into());
+        return None;
     }
     let list: Vec<String> = shown().into_iter().map(|(p, _)| p).collect();
     for p in [FOCUSED.with(FocusMemory::last), Some(connected().peek())].into_iter().flatten() {
@@ -87,7 +90,7 @@ pub fn focus_target() -> Option<String> {
             return Some(row_id(&p));
         }
     }
-    Some(list.first().map(|p| row_id(p)).unwrap_or_else(|| "scan".into()))
+    list.first().map(|p| row_id(p))
 }
 
 /// Rebuilds the list from iwd's caches on the next idle pass.
@@ -135,8 +138,10 @@ fn refresh() {
     let ids = || shown().into_iter().map(|(p, _)| p).collect::<Vec<_>>();
     let before = ids();
     nets().set(next);
-    if ids() != before {
-        let in_list = crate::ui::window::get("menu").and_then(|w| w.focused()).is_some_and(|f| f.starts_with("wifi:"));
+    let after = ids();
+    if after != before {
+        // a focused row that is still listed keeps focus; a forgotten one hands it on
+        let in_list = crate::ui::window::get("menu").and_then(|w| w.focused()).is_some_and(|f| f.strip_prefix("wifi:").is_some_and(|p| after.iter().any(|i| i == p)));
         if !in_list {
             focus_menu("wifi", focus_target);
         }
@@ -163,8 +168,33 @@ async fn set_power(on: Option<bool>) -> bool {
     true
 }
 
-async fn toggle_wifi() {
-    set_power(None).await;
+/// The menu has nothing to act on: a wired link carries the traffic, or streaming mode hides it.
+fn inert() -> bool {
+    streaming_mode().peek() || wired::online().peek()
+}
+
+/// q: Wi-Fi on or off.
+pub fn toggle_power() {
+    if !inert() {
+        runtime::spawn(async {
+            set_power(None).await;
+        });
+    }
+}
+
+/// r: scans (and lists every network found).
+pub fn rescan() {
+    if !inert() {
+        runtime::spawn(scan());
+    }
+}
+
+/// The id of row `i` (0-based; never the password entry; none while off or inert), for the digit keys.
+pub fn nth_row(i: usize) -> Option<String> {
+    if inert() || !iwd::powered().peek() {
+        return None;
+    }
+    shown().get(i).map(|(p, _)| row_id(p))
 }
 
 /// A wired link coming online powers Wi-Fi off; it stays off once that goes.
@@ -249,7 +279,10 @@ pub fn start() {
 pub fn menu(base: &Style, focus: Option<&str>) -> Node {
     // a wired link carries the traffic: only that is shown, streaming mode or not
     if wired::online().peek() {
-        return Node::icon(base.inherit(), WIRED_ICON, 48.0).align(Align::Center, Align::Center).expand(true, false);
+        // the tunnel still runs over it: shown below while up
+        let wired = Node::icon(base.inherit(), WIRED_ICON, 48.0).align(Align::Center, Align::Center);
+        let shield = Node::icon(base.inherit(), "shield", 48.0).align(Align::Center, Align::Center).show(vpn::on().peek());
+        return Node::vbox(base.inherit(), SPACE_L, vec![wired, shield]).expand(true, false);
     }
     if streaming_mode().peek() {
         return Node::label(base.inherit(), "Streaming mode enabled").align(Align::Center, Align::Fill).expand(true, false);
@@ -271,8 +304,8 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
             rows.push(entry);
         }
     }
-    let icon = if on { "wifi-3" } else { "wifi-off" };
-    device_menu(DeviceMenu { base, powered: on, power_icon: icon, scanning: iwd::scanning().peek(), focus, rows })
+    let left = vpn::available().then(|| indicator(base, "shield", vpn::on().peek(), vpn::busy().peek()));
+    device_menu(DeviceMenu { base, powered: on, power_icon: "wifi-off", scanning: iwd::scanning().peek(), focus, rows, left })
 }
 
 pub fn on_focus(id: &str) {
@@ -299,12 +332,10 @@ fn submit() -> bool {
 
 /// Enter on a focused item; returns the id to focus next, if any.
 pub fn activate(id: &str) -> Option<Option<String>> {
-    if streaming_mode().peek() || wired::online().peek() {
+    if inert() {
         return None;
     }
     match id {
-        "power" => runtime::spawn(toggle_wifi()),
-        "scan" => runtime::spawn(scan()),
         "wifi-password" => {
             let path = PASSWORD.with(|p| p.borrow().as_ref().map(|(p, _)| p.clone()))?;
             return Some(submit().then(|| row_id(&path)));
@@ -342,9 +373,32 @@ pub fn activate(id: &str) -> Option<Option<String>> {
     Some(None)
 }
 
-/// Keys for the inline password entry (Escape closes it, others edit).
+/// Forgets a known network (iwd disconnects it first if connected); its row goes once iwd drops it.
+fn forget(path: &str) {
+    let known = iwd::with_objects(|o| {
+        let p = o.get(&Path::from(path)).and_then(|i| i.get(NETWORK))?;
+        p.get("KnownNetwork").and_then(|v| v.0.as_str()).filter(|k| !k.is_empty() && *k != "/").map(String::from)
+    });
+    if let Some(k) = known {
+        runtime::spawn(async move {
+            let _ = iwd::call(&k, KNOWN_NETWORK, "Forget", |m| m).await;
+        });
+    }
+}
+
+/// Backspace forgets a focused known network; the inline password entry gets the rest (Escape closes it).
 pub fn key(id: &str, ev: &KeyEvent) -> bool {
-    if id != "wifi-password" || streaming_mode().peek() || wired::online().peek() {
+    if inert() {
+        return false;
+    }
+    if let Some(path) = id.strip_prefix("wifi:") {
+        if ev.sym != Keysym::BackSpace || ev.ctrl || ev.alt {
+            return false;
+        }
+        forget(path);
+        return true;
+    }
+    if id != "wifi-password" {
         return false;
     }
     if ev.sym == Keysym::Escape {

@@ -104,6 +104,8 @@ pub struct KeyEvent {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+    /// 1-9 for the number row's (or keypad's) digit keys, by position: Shift+1 is still 1
+    pub digit: Option<u8>,
 }
 
 impl KeyEvent {
@@ -375,7 +377,10 @@ fn key_event(code: xkb::Keycode) -> Option<(KeyEvent, bool)> {
         }
         let active = |m| x.mod_name_is_active(m, xkb::STATE_MODS_EFFECTIVE);
         let ch = ch.filter(|ch| !ch.is_control());
-        Some((KeyEvent { sym, ch, ctrl: active(xkb::MOD_NAME_CTRL), shift: active(xkb::MOD_NAME_SHIFT), alt: active(xkb::MOD_NAME_ALT) }, composed))
+        // evdev KEY_1..KEY_9 are 2..10, xkb keycodes 8 above
+        let row = (10..=18).contains(&code.raw()).then(|| (code.raw() - 9) as u8);
+        let pad = (xkb::Keysym::KP_1.raw()..=xkb::Keysym::KP_9.raw()).contains(&sym.raw()).then(|| (sym.raw() - xkb::Keysym::KP_0.raw()) as u8);
+        Some((KeyEvent { sym, ch, ctrl: active(xkb::MOD_NAME_CTRL), shift: active(xkb::MOD_NAME_SHIFT), alt: active(xkb::MOD_NAME_ALT), digit: row.or(pad) }, composed))
     })
 }
 

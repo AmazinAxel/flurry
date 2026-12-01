@@ -113,9 +113,9 @@ fn move_device(d: &Device, delta: i64) -> bool {
 
 pub fn focus_target() -> Option<String> {
     if !bt_state().with(|b| b.powered()) {
-        return Some("power".into());
+        return None;
     }
-    Some(focus_device().map(|d| row_id(&d)).unwrap_or_else(|| "scan".into()))
+    focus_device().map(|d| row_id(&d))
 }
 
 
@@ -187,10 +187,11 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
     device_menu(DeviceMenu {
         base,
         powered: b.powered(),
-        power_icon: "bluetooth-on",
+        power_icon: "bluetooth",
         scanning: b.discovering(),
         focus,
         rows,
+        left: None,
     })
 }
 
@@ -219,74 +220,81 @@ fn connect_and_switch(d: Device) {
     });
 }
 
-/// Enter on a focused button.
-pub fn activate(id: &str) -> bool {
-    match id {
-        "power" => bt::toggle_power(),
-        "scan" => {
-            let b = bt_state().peek();
-            if b.adapter().is_none() {
-                return true;
-            }
-            if b.discovering() {
-                bt::set_discovery(false);
-                return true;
-            }
-            bt::set_discovery(true);
-            let timer = runtime::timeout(SCAN_MS, || {
-                SCAN_TIMER.with(|t| t.set(None));
-                if bt_state().with(|b| b.discovering()) {
-                    bt::set_discovery(false);
-                }
-            });
-            if let Some(old) = SCAN_TIMER.with(|t| t.replace(Some(timer))) {
-                old.cancel();
-            }
-        }
-        _ => {
-            let Some(d) = device_by_id(id) else { return false };
-            if confirming(&d) {
-                bt::answer(true);
-                return true;
-            }
-            if d.pairing {
-                return true;
-            }
-            if d.connected || d.connecting {
-                bt::disconnect(&d.path);
-                stop_pending();
-                return true;
-            }
-            sticky().update(|s| {
-                let new = !s.contains(&d.address);
-                if new {
-                    s.push(d.address.clone());
-                }
-                new
-            });
-            if bt_state().with(|b| b.discovering()) {
-                bt::set_discovery(false);
-            }
-            if d.paired {
-                bt::trust(&d.path);
-                connect_and_switch(d);
-                return true;
-            }
-            let path = d.path.clone();
-            bt::pair(&path, move |ok| {
-                if !ok {
-                    return sticky().update(|s| {
-                        let n = s.len();
-                        s.retain(|a| *a != d.address);
-                        s.len() != n
-                    });
-                }
-                bt::trust(&d.path);
-                save_order(&known_devices().iter().map(|d| d.address.clone()).collect::<Vec<_>>());
-                connect_and_switch(d);
-            });
-        }
+/// q: power on or off.
+pub fn toggle_power() {
+    bt::toggle_power();
+}
+
+/// r: scans for SCAN_MS from now (a running scan keeps going, its timer restarted).
+pub fn scan() {
+    if bt_state().with(|b| b.adapter().is_none()) {
+        return;
     }
+    if !bt_state().with(|b| b.discovering()) {
+        bt::set_discovery(true);
+    }
+    let timer = runtime::timeout(SCAN_MS, || {
+        SCAN_TIMER.with(|t| t.set(None));
+        if bt_state().with(|b| b.discovering()) {
+            bt::set_discovery(false);
+        }
+    });
+    if let Some(old) = SCAN_TIMER.with(|t| t.replace(Some(timer))) {
+        old.cancel();
+    }
+}
+
+/// The id of row `i` (0-based; none while powered off), for the digit keys.
+pub fn nth_row(i: usize) -> Option<String> {
+    if !bt_state().with(|b| b.powered()) {
+        return None;
+    }
+    visible_devices().iter().filter(|d| listed(d)).nth(i).map(row_id)
+}
+
+/// Enter (or its digit) on a device row.
+pub fn activate(id: &str) -> bool {
+    let Some(d) = device_by_id(id) else { return false };
+    if confirming(&d) {
+        bt::answer(true);
+        return true;
+    }
+    if d.pairing {
+        return true;
+    }
+    if d.connected || d.connecting {
+        bt::disconnect(&d.path);
+        stop_pending();
+        return true;
+    }
+    sticky().update(|s| {
+        let new = !s.contains(&d.address);
+        if new {
+            s.push(d.address.clone());
+        }
+        new
+    });
+    if bt_state().with(|b| b.discovering()) {
+        bt::set_discovery(false);
+    }
+    if d.paired {
+        bt::trust(&d.path);
+        connect_and_switch(d);
+        return true;
+    }
+    let path = d.path.clone();
+    bt::pair(&path, move |ok| {
+        if !ok {
+            return sticky().update(|s| {
+                let n = s.len();
+                s.retain(|a| *a != d.address);
+                s.len() != n
+            });
+        }
+        bt::trust(&d.path);
+        save_order(&known_devices().iter().map(|d| d.address.clone()).collect::<Vec<_>>());
+        connect_and_switch(d);
+    });
     true
 }
 

@@ -16,7 +16,7 @@ pub const IWD: &str = "net.connman.iwd";
 pub const DEVICE: &str = "net.connman.iwd.Device";
 pub const STATION: &str = "net.connman.iwd.Station";
 pub const NETWORK: &str = "net.connman.iwd.Network";
-const KNOWN_NETWORK: &str = "net.connman.iwd.KnownNetwork";
+pub const KNOWN_NETWORK: &str = "net.connman.iwd.KnownNetwork";
 const AGENT: &str = "net.connman.iwd.Agent";
 const AGENT_PATH: &str = "/org/flurry/IwdAgent";
 

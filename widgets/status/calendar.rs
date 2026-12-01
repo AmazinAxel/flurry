@@ -54,11 +54,15 @@ pub fn reset() {
     SHOWN.with(|s| s.set(y * 12 + m - 1));
 }
 
-/// Left/Right (h/l) switch months, with Ctrl years.
+/// Left/Right (h/l) switch months, with Ctrl years; t goes back to today's month.
 pub fn key(ev: &KeyEvent) -> bool {
     let dir = match ev.sym {
         Keysym::Left | Keysym::h => -1,
         Keysym::Right | Keysym::l => 1,
+        Keysym::t if !ev.ctrl && !ev.alt => {
+            reset();
+            return true;
+        }
         _ => return false,
     };
     SHOWN.with(|s| s.set(s.get() + dir * if ev.ctrl { 12 } else { 1 }));
