@@ -37,6 +37,9 @@ pub const NOTIFICATION_FILTERS: &[&str] = &[];
 /// Power Wi-Fi off when a wired link (Ethernet, USB tethering) gets a default route; it stays off
 /// after.
 pub const WIRED_WIFI_OFF: bool = true;
+/// The network menu's VPN toggle (shield button, v): (system unit holding it up while it runs, started
+/// and stopped over systemd's D-Bus API; link that is up while it is on, read over rtnetlink). None hides it.
+pub const VPN: Option<(&str, &str)> = None;
 /// Font fallback chains sorted by fontconfig at build time: (family, fontconfig weight, file, face
 /// index, embolden). Empty here: dev builds read the dev shell's FLURRY_FONTS instead.
 pub const FONTS: &[(&str, i32, &str, u32, bool)] = &[];

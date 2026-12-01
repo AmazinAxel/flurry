@@ -74,7 +74,7 @@ with exactly 4 decimals.
 
 | Class | Size (w×h) | Placement | Existing |
 |---|---|---|---|
-| Upright object | 10×14 | x 3–13, y 1–15 | battery-full, phone, mouse, speaker, pause, play (x 4–14) |
+| Upright object | 10×14 | x 3–13, y 1–15 | battery-full, phone, mouse, shield, speaker, pause, play (x 4–14) |
 | Wide object | 14×10 | x 1–15, y 3–13 | keyboard |
 | Tall glyph or object | 12×14 | x 2–14, y 1–15 | lock, mic, refresh |
 | Open, radial or busy shape | 14×14 | x 1–15, y 1–15 | brightness, headphones, wired, bell-off (the slash cut can trim an "off" icon's bounds: mic-off is 13×14) |
@@ -149,6 +149,8 @@ R(x, y, w, h) = filled rectangle, H(x, y, w, h) = cutout, polygons are vertex li
 - speaker: R(3,1,10,14) H(7,3,2,2) H(5,7,6,6), then R(7,9,2,2) filled inside the woofer hole
 - pause: R(3,1,4,14) R(9,1,4,14)
 - play: (4,1) (14,8) (4,15)
+- shield: (3,1) (13,1) (13,10) (8,15) (3,10) (solid: sides 9 tall, a 45° taper meeting in a 90° point;
+  a center slit would read as a pen nib)
 - lock: R(4,1,8,2) R(4,1,2,6) R(10,1,2,6) R(2,7,12,8) H(7,9,2,4) (a centered keyhole slot, 2 under the
   shackle opening and 2 above the bottom)
 - keyboard: R(1,3,14,10) H(3,5,2,2) H(7,5,2,2) H(11,5,2,2) H(5,9,6,2)
@@ -190,7 +192,7 @@ R(x, y, w, h) = filled rectangle, H(x, y, w, h) = cutout, polygons are vertex li
 - bell-off, mic-off, wifi-off: the base icon with rule 29's slash and gap.
 
 Ink coverage (filled area in square units; `cargo test sizes -- --nocapture` prints it) runs from 60
-to 132. Solid objects: phone 132, battery-full 128, lock 120, keyboard 116, pause 112, mouse 110,
+to 132. Solid objects: phone 132, battery-full 128, lock 120, keyboard 116, shield 115, pause 112, mouse 110,
 speaker 104, headphones 104, wired 104. Glyphs and shaped objects: volume 66 to 85, mic 84, mic-off
 78, bluetooth 73 (on: 82), play 70.5, refresh 67, bell-off 66, brightness 62 to 64, Wi-Fi 60 to 61.
 A new solid object MUST land in 100 to 132, a new glyph or shaped object in 60 to 85.

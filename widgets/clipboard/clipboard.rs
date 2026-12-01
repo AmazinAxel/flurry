@@ -516,8 +516,15 @@ pub fn clipboard() {
             ctrl(Keysym::m, || with_file(Some(is_video), |f, id| open_compress(&f, id))),
             ctrl(Keysym::n, || with_file(None, |f, _| show_in_file_manager(&f))),
         ],
-        // Shift too: plain Ctrl+W sits next to Ctrl+E (edit), a roll onto it wiped the history
         on_key: Some(Rc::new(|ev| {
+            // Ctrl+digit copies that row, counted from the top whatever is scrolled into view
+            if let Some(d) = ev.digit.filter(|_| ev.ctrl && !ev.alt) {
+                if let Some(i) = with_visible_rows(|rows| rows.get(usize::from(d) - 1).map(|r| (*r).clone())) {
+                    activate(&i);
+                }
+                return true;
+            }
+            // Shift too: plain Ctrl+W sits next to Ctrl+E (edit), a roll onto it wiped the history
             let hit = ev.ctrl && ev.shift && ev.lower() == Keysym::w;
             if hit {
                 wipe();

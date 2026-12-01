@@ -168,14 +168,14 @@ const BELL: [Part; 3] = [R(7, 1, 2, 2), P(&[(4, 3), (12, 3), (13, 9), (15, 11), 
 //   nearest neighbor and never closer to any; no part, fragment, hole or slit is narrower than 2
 //   (`exact_widths_and_gaps` measures the geometry; `no_slivers_or_tight_gaps`, `nearest_gaps_are_exactly_2`
 //   and `sizes` every rendered icon)
-// - upright objects (battery, mouse, phone, speaker, play, pause) are 10x14, the wide keyboard 14x10,
+// - upright objects (battery, mouse, phone, shield, speaker, play, pause) are 10x14, the wide keyboard 14x10,
 //   lock, mic and refresh 12x14
 // - horizontal and vertical edges sit on whole units; 45deg edges sit wherever those 2s put them
 // - diagonals run at 45deg (frozen exceptions: play, the bell's upper sides); corners are square,
 //   chamfered (never rounded) where a curve would be
 // - leveled icons (Wi-Fi, volume, brightness) light parts in order and DIM the rest; "off" is SLASH
 //   over a SLASH_GAP cut
-const ICON_COUNT: usize = 30;
+const ICON_COUNT: usize = 31;
 /// Sorted by name: looked up with a binary search.
 static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // solid: a level block inside the 2 thick frame would leave only 1 unit gaps
@@ -206,6 +206,9 @@ static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     ("phone", &[lit(&[R(3, 1, 10, 14), H(6, 3, 4, 2)])]),
     ("play", &[lit(&[P(&[(4, 1), (14, 8), (4, 15)])])]),
     ("refresh", &[lit(&REFRESH)]),
+    // 10x14 like the other upright objects: sides 9 tall, then 45deg into a square point at the bottom
+    // center; solid, a center slit would read as a pen nib
+    ("shield", &[lit(&[P(&[(3, 1), (13, 1), (13, 10), (8, 15), (3, 10)])])]),
     // a 10x14 cabinet, walls 2: a 2x2 tweeter over a 6x6 woofer ring (2 thick, around a 2x2 cone), 2 apart
     ("speaker", &[lit(&[R(3, 1, 10, 14), H(7, 3, 2, 2), H(5, 7, 6, 6)]), lit(&[R(7, 9, 2, 2)])]),
     ("volume-high", &[lit(&[SPEAKER, WAVE1, WAVE2])]),
@@ -644,7 +647,7 @@ mod tests {
     /// table (with ink coverage, in square units): `cargo test sizes -- --nocapture`.
     #[test]
     fn sizes() {
-        const UPRIGHT: [&str; 6] = ["battery-full", "mouse", "pause", "phone", "play", "speaker"];
+        const UPRIGHT: [&str; 7] = ["battery-full", "mouse", "pause", "phone", "play", "shield", "speaker"];
         let mut bad = Vec::new();
         const K: usize = 16;
         const N: usize = 16 * K;
