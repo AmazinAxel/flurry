@@ -103,7 +103,7 @@ pub fn indicator(base: &Style, icon: &'static str, active: bool, busy: bool) -> 
 pub fn device_menu(m: DeviceMenu) -> Node {
     let base = m.base;
     let show_list = m.powered && !m.rows.is_empty();
-    // nothing is focusable up here: q toggles power, r scans
+    // nothing is focusable up here: q toggles power, r scans (on bluetooth, r again stops)
     let header = if m.powered {
         let left = m.left.unwrap_or_else(|| Node::hbox(base.inherit(), 0.0, vec![])).expand(true, false).align(Align::Start, Align::Fill);
         Node::hbox(base.inherit(), 0.0, vec![left, indicator(base, "refresh", m.scanning, false)])

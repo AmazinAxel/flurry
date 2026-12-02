@@ -129,7 +129,7 @@ pub fn menu_window() -> Rc<Win> {
             return w.redraw();
         }
         let plain = !ev.ctrl && !ev.alt;
-        // q powers on or off, r scans; the header has nothing focusable
+        // q powers on or off, r scans (bluetooth: or stops); the header has nothing focusable
         if plain && matches!(name, "bluetooth" | "wifi") && matches!(ev.lower(), Keysym::q | Keysym::r) {
             match (name, ev.lower() == Keysym::q) {
                 ("bluetooth", true) => bluetooth::toggle_power(),
