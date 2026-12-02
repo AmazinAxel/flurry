@@ -4,9 +4,9 @@
 // on a whole pixel, so every unit is the same width and horizontal and vertical edges stay crisp.
 
 use std::f32::consts::{FRAC_1_SQRT_2 as S, SQRT_2 as R2};
-use std::sync::OnceLock;
+use std::cell::RefCell;
 
-use tiny_skia::{BlendMode, Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PathSegment, Pixmap, PixmapMut, PixmapPaint, Point, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapMut, Point, Transform};
 
 const GRID: f32 = 16.0;
 /// Opacity of the unlit parts (signal bands, volume waves), as Adwaita dims them.
@@ -26,12 +26,14 @@ enum Part {
     /// Filled polygon off the grid: 45deg edges placed for exact thicknesses and gaps (its horizontal
     /// and vertical edges still sit on whole units).
     Pf(&'static [(f32, f32)]),
-    /// Polygon cut out, off the grid.
-    Qf(&'static [(f32, f32)]),
-    /// Polyline stroked 2 units wide, off the grid.
-    Lf(&'static [(f32, f32)]),
+    /// Convex polygon erased from the whole shape, off the grid: the "off" slash's gap, which reaches past the fills.
+    E(&'static [(f32, f32)]),
+    /// Line from one point to another, 2 thick with square caps, off the grid.
+    L((f32, f32), (f32, f32)),
     /// A fan's band (see `Fan`).
     B(Fan),
+    /// A fan's band cut out.
+    C(Fan),
     /// A 2x2 square turned 45deg, centered on x, y.
     D(f32, f32),
 }
@@ -39,14 +41,13 @@ use Part::*;
 
 /// The part of a regular octagon ring around `apex` between the 45deg rays either side of its axis,
 /// up (or right), from inradius `r0` (0: a wedge from the apex) to `r1`: exactly as thick across its
-/// 45deg faces as across its flat one. `ext` lengthens both ends along their faces.
+/// 45deg faces as across its flat one.
 #[derive(Clone, Copy)]
 struct Fan {
     apex: (f32, f32),
     right: bool,
     r0: f32,
     r1: f32,
-    ext: f32,
 }
 
 struct Shape {
@@ -62,8 +63,12 @@ const fn dim(parts: &'static [Part]) -> Shape {
     Shape { alpha: DIM, parts }
 }
 
+const fn fan(apex: (f32, f32), right: bool, r0: f32, r1: f32) -> Fan {
+    Fan { apex, right, r0, r1 }
+}
+
 const fn band(apex: (f32, f32), right: bool, r0: f32, r1: f32) -> Part {
-    B(Fan { apex, right, r0, r1, ext: 0.0 })
+    B(fan(apex, right, r0, r1))
 }
 
 // Wi-Fi: a dot and two bands fanning up from (8, 14), whole radii, so the flats are on whole units.
@@ -71,6 +76,7 @@ const WIFI: (f32, f32) = (8.0, 14.0);
 const DOT: Part = band(WIFI, false, 0.0, 3.0);
 const BAND1: Part = band(WIFI, false, 5.0, 7.0);
 const BAND2: Part = band(WIFI, false, 9.0, 11.0);
+const VPN: (f32, f32) = (WIFI.0, WIFI.1 - 2.0);
 
 // "off" icons: a slash corner to corner, with a gap 2 wide cut around it and its caps. Wi-Fi's band ends
 // and right faces run along it, so it sits where the gap leaves those ends exactly 2 thick and takes the
@@ -80,8 +86,8 @@ const BAND2: Part = band(WIFI, false, 9.0, 11.0);
 const SLASH_OFF: f32 = 5.0 * R2 - 6.0;
 const SLASH_A: (f32, f32) = (1.0 + R2 + SLASH_OFF, 1.0 + R2);
 const SLASH_B: (f32, f32) = (15.0 - R2, 15.0 - R2 - SLASH_OFF);
-const SLASH: Shape = lit(&[Lf(&[SLASH_A, SLASH_B])]);
-const SLASH_GAP: Part = Qf(&[
+const SLASH: Shape = lit(&[L(SLASH_A, SLASH_B)]);
+const SLASH_GAP: Part = E(&[
     (SLASH_A.0 - 6.0 * S, SLASH_A.1),
     (SLASH_A.0, SLASH_A.1 - 6.0 * S),
     (SLASH_B.0 + 6.0 * S, SLASH_B.1),
@@ -94,8 +100,6 @@ const SPEAKER: Part = P(&[(1, 5), (3, 5), (6, 2), (6, 14), (3, 11), (1, 11)]);
 const VOLUME: (f32, f32) = (7.0 - R2, 8.0);
 const WAVE1: Part = band(VOLUME, true, 2.0 + R2, 4.0 + R2);
 const WAVE2: Part = band(VOLUME, true, 6.0 + R2, 8.0 + R2);
-// over 100%: the outer band half a unit longer at each end, in x and y
-const WAVE2_OVER: Part = B(Fan { apex: VOLUME, right: true, r0: 6.0 + R2, r1: 8.0 + R2, ext: S });
 
 // Bluetooth rune, solid: a 2 wide stem from y 1 to 15 (flat ends), two arrowheads off its top and
 // bottom right corners whose inner faces are the 2 thick crossing bars, and the bars' tails, ending
@@ -153,7 +157,7 @@ const REFRESH: [Part; 2] = [
 ];
 
 // Muted: an X starting where the first band's ends do, 2 in front of the mouth.
-const MUTE_X: [Part; 2] = [Lf(&[(8.0 + R2, 6.0), (12.0 + R2, 10.0)]), Lf(&[(8.0 + R2, 10.0), (12.0 + R2, 6.0)])];
+const MUTE_X: [Part; 2] = [L((8.0 + R2, 6.0), (12.0 + R2, 10.0)), L((8.0 + R2, 10.0), (12.0 + R2, 6.0))];
 
 const MIC: [Part; 6] = [R(6, 1, 4, 6), R(2, 5, 2, 4), R(12, 5, 2, 4), R(2, 9, 12, 2), R(7, 11, 2, 2), R(4, 13, 8, 2)];
 // 14 wide at the flare: narrower, the slash's gap would leave its upper right corner under 2 thick
@@ -168,14 +172,14 @@ const BELL: [Part; 3] = [R(7, 1, 2, 2), P(&[(4, 3), (12, 3), (13, 9), (15, 11), 
 //   nearest neighbor and never closer to any; no part, fragment, hole or slit is narrower than 2
 //   (`exact_widths_and_gaps` measures the geometry; `no_slivers_or_tight_gaps`, `nearest_gaps_are_exactly_2`
 //   and `sizes` every rendered icon)
-// - upright objects (battery, mouse, phone, shield, speaker, play, pause) are 10x14, the wide keyboard 14x10,
+// - upright objects (battery, mouse, phone, speaker, play, pause) are 10x14, the wide keyboard 14x10,
 //   lock, mic and refresh 12x14
 // - horizontal and vertical edges sit on whole units; 45deg edges sit wherever those 2s put them
 // - diagonals run at 45deg (frozen exceptions: play, the bell's upper sides); corners are square,
 //   chamfered (never rounded) where a curve would be
 // - leveled icons (Wi-Fi, volume, brightness) light parts in order and DIM the rest; "off" is SLASH
 //   over a SLASH_GAP cut
-const ICON_COUNT: usize = 31;
+const ICON_COUNT: usize = 30;
 /// Sorted by name: looked up with a binary search.
 static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // solid: a level block inside the 2 thick frame would leave only 1 unit gaps
@@ -206,16 +210,15 @@ static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     ("phone", &[lit(&[R(3, 1, 10, 14), H(6, 3, 4, 2)])]),
     ("play", &[lit(&[P(&[(4, 1), (14, 8), (4, 15)])])]),
     ("refresh", &[lit(&REFRESH)]),
-    // 10x14 like the other upright objects: sides 9 tall, then 45deg into a square point at the bottom
-    // center; solid, a center slit would read as a pen nib
-    ("shield", &[lit(&[P(&[(3, 1), (13, 1), (13, 10), (8, 15), (3, 10)])])]),
     // a 10x14 cabinet, walls 2: a 2x2 tweeter over a 6x6 woofer ring (2 thick, around a 2x2 cone), 2 apart
     ("speaker", &[lit(&[R(3, 1, 10, 14), H(7, 3, 2, 2), H(5, 7, 6, 6)]), lit(&[R(7, 9, 2, 2)])]),
     ("volume-high", &[lit(&[SPEAKER, WAVE1, WAVE2])]),
     ("volume-low", &[lit(&[SPEAKER]), dim(&[WAVE1, WAVE2])]),
     ("volume-medium", &[lit(&[SPEAKER, WAVE1]), dim(&[WAVE2])]),
     ("volume-muted", &[lit(&[SPEAKER, MUTE_X[0], MUTE_X[1]])]),
-    ("volume-over", &[lit(&[SPEAKER, WAVE1, WAVE2_OVER])]),
+    // a 14x14 shield (sides 7 tall, then 45deg into a square point) with Wi-Fi's dot and first band cut out,
+    // 2 up: as low as whole unit flats go (their ends 2.12 from the taper)
+    ("vpn", &[lit(&[P(&[(1, 1), (15, 1), (15, 8), (8, 15), (1, 8)]), C(fan(VPN, false, 0.0, 3.0)), C(fan(VPN, false, 5.0, 7.0))])]),
     ("wifi-0", &[dim(&[DOT, BAND1, BAND2])]),
     ("wifi-1", &[lit(&[DOT]), dim(&[BAND1, BAND2])]),
     ("wifi-2", &[lit(&[DOT, BAND1]), dim(&[BAND2])]),
@@ -230,131 +233,135 @@ fn index(name: &str) -> Option<usize> {
     ICONS.binary_search_by(|(n, _)| n.cmp(&name)).ok()
 }
 
-/// Closed polygons in grid units, all wound clockwise so overlaps unite (nonzero rule).
-type Contours = Vec<Vec<Point>>;
 
-/// A shape's fills and cuts.
-type Built = (Contours, Contours);
-
-/// Contours are built once per icon, one pair per shape, on first draw.
-static CONTOURS: [OnceLock<Vec<Built>>; ICON_COUNT] = [const { OnceLock::new() }; ICON_COUNT];
-
-fn contours(i: usize) -> &'static [Built] {
-    CONTOURS[i].get_or_init(|| {
-        ICONS[i]
-            .1
-            .iter()
-            .map(|s| {
-                let (mut fills, mut cuts) = (Vec::new(), Vec::new());
-                for p in s.parts {
-                    let (cs, cut) = part(p);
-                    if cut { cuts.extend(cs) } else { fills.extend(cs) }
-                }
-                (fills, cuts)
-            })
-            .collect()
-    })
+/// A shape as one path in grid units: fills wound clockwise so overlaps unite, cuts counterclockwise so
+/// they subtract (nonzero rule; a cut lies within one fill), each split into its parts outside every edge
+/// of the erased gaps (`E`), which overlap and so unite again.
+fn path(s: &Shape) -> Path {
+    let gaps: Vec<Vec<Point>> = s.parts.iter().filter(|p| matches!(p, E(_))).map(part).collect();
+    let mut pb = PathBuilder::new();
+    for c in s.parts.iter().filter(|p| !matches!(p, E(_))).map(part) {
+        let pieces = gaps.iter().fold(vec![c], |cs, g| cs.iter().flat_map(|c| g.iter().zip(g.iter().cycle().skip(1)).map(|(a, b)| outside(c, *a, *b))).collect());
+        for c in pieces.iter().filter(|c| c.len() > 2) {
+            pb.move_to(c[0].x, c[0].y);
+            c[1..].iter().for_each(|q| pb.line_to(q.x, q.y));
+            pb.close();
+        }
+    }
+    pb.finish().expect("icon shape")
 }
 
-fn pts(p: &[(i8, i8)], unit: f32) -> Vec<Point> {
-    p.iter().map(|&(x, y)| Point::from_xy(x as f32 * unit, y as f32 * unit)).collect()
+/// The part of contour `c` outside the clockwise edge a -> b (Sutherland-Hodgman). Several pieces come
+/// out joined along the edge, which cancels under the nonzero rule.
+fn outside(c: &[Point], a: Point, b: Point) -> Vec<Point> {
+    let side = |p: &Point| (b.y - a.y) * (p.x - a.x) - (b.x - a.x) * (p.y - a.y);
+    let mut out = Vec::new();
+    for (p, q) in c.iter().zip(c.iter().cycle().skip(1)) {
+        let (sp, sq) = (side(p), side(q));
+        if sp >= 0.0 {
+            out.push(*p);
+        }
+        if (sp >= 0.0) != (sq >= 0.0) {
+            let t = sp / (sp - sq);
+            out.push(Point::from_xy(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t));
+        }
+    }
+    out
 }
 
-fn ptsf(p: &[(f32, f32)]) -> Vec<Point> {
-    p.iter().map(|&(x, y)| Point::from_xy(x, y)).collect()
-}
-
-fn rect(x: i8, y: i8, w: i8, h: i8) -> Vec<Point> {
-    pts(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)], 1.0)
+fn pt(&(x, y): &(f32, f32)) -> Point {
+    Point::from_xy(x, y)
 }
 
 /// A fan band's outer edge and inner edge (a single point for a wedge), each from end to end.
 fn fan_edges(f: &Fan) -> (Vec<Point>, Vec<Point>) {
-    let edge = |r: f32| -> Vec<Point> {
+    let edge = |r: f32| -> Vec<(f32, f32)> {
         if r == 0.0 {
-            return vec![Point::from_xy(0.0, 0.0)];
+            return vec![(0.0, 0.0)];
         }
         // the ends are the 45deg faces' midpoints, on the rays; up is -y
-        let (e, c) = (r * S + f.ext * S, -r * S + f.ext * S);
-        vec![Point::from_xy(-e, c), Point::from_xy(-r * T, -r), Point::from_xy(r * T, -r), Point::from_xy(e, c)]
+        let (e, c) = (r * S, -r * S);
+        vec![(-e, c), (-r * T, -r), (r * T, -r), (e, c)]
     };
-    let place = |p: Point| if f.right { Point::from_xy(f.apex.0 - p.y, f.apex.1 + p.x) } else { Point::from_xy(f.apex.0 + p.x, f.apex.1 + p.y) };
-    let place_all = |v: Vec<Point>| v.into_iter().map(place).collect();
-    (place_all(edge(f.r1)), place_all(edge(f.r0)))
+    let (ax, ay) = f.apex;
+    let place = |v: Vec<(f32, f32)>| v.into_iter().map(|(x, y)| if f.right { Point::from_xy(ax - y, ay + x) } else { Point::from_xy(ax + x, ay + y) }).collect();
+    (place(edge(f.r1)), place(edge(f.r0)))
 }
 
-fn part(p: &Part) -> (Contours, bool) {
-    let (mut cs, cut) = match *p {
-        R(x, y, w, h) => (vec![rect(x, y, w, h)], false),
-        H(x, y, w, h) => (vec![rect(x, y, w, h)], true),
-        P(p) => (vec![pts(p, 1.0)], false),
-        Pf(p) => (vec![ptsf(p)], false),
-        Qf(p) => (vec![ptsf(p)], true),
-        Lf(p) => (stroke(ptsf(p)), false),
-        B(f) => {
-            let (outer, mut inner) = fan_edges(&f);
-            inner.reverse();
-            (vec![outer.into_iter().chain(inner).collect()], false)
+/// A part's contour in grid units, wound for `path`.
+fn part(p: &Part) -> Vec<Point> {
+    let rect = |x: i8, y: i8, w: i8, h: i8| [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(x, y)| Point::from_xy(x.into(), y.into())).to_vec();
+    let band = |f: &Fan| {
+        let (mut c, inner) = fan_edges(f);
+        c.extend(inner.into_iter().rev());
+        c
+    };
+    let (mut c, cut) = match p {
+        R(x, y, w, h) => (rect(*x, *y, *w, *h), false),
+        H(x, y, w, h) => (rect(*x, *y, *w, *h), true),
+        P(p) => (p.iter().map(|&(x, y)| Point::from_xy(x.into(), y.into())).collect(), false),
+        Pf(p) => (p.iter().map(pt).collect(), false),
+        E(p) => (p.iter().map(pt).collect(), false),
+        B(f) => (band(f), false),
+        C(f) => (band(f), true),
+        D(x, y) => ([(*x, y - R2), (x + R2, *y), (*x, y + R2), (x - R2, *y)].iter().map(pt).collect(), false),
+        // 2 thick, square caps: the ends pushed out 1 along the line, the sides 1 either side of it
+        L(a, b) => {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let l = dx.hypot(dy);
+            let (dx, dy) = (dx / l, dy / l);
+            ([(a.0 - dx - dy, a.1 - dy + dx), (b.0 + dx - dy, b.1 + dy + dx), (b.0 + dx + dy, b.1 + dy - dx), (a.0 - dx + dy, a.1 - dy - dx)].iter().map(pt).collect(), false)
         }
-        D(x, y) => (vec![ptsf(&[(x, y - R2), (x + R2, y), (x, y + R2), (x - R2, y)])], false),
     };
     // y points down: a positive shoelace area is clockwise on screen
-    let area: f32 = cs.iter().map(|c| c.iter().zip(c.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f32>()).sum();
-    if area < 0.0 {
-        cs.iter_mut().for_each(|c| c.reverse());
+    let area: f32 = c.iter().zip(c.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum();
+    if (area < 0.0) != cut {
+        c.reverse();
     }
-    (cs, cut)
+    c
 }
 
-fn stroke(p: Vec<Point>) -> Contours {
-    let mut pb = PathBuilder::new();
-    for (i, q) in p.into_iter().enumerate() {
-        if i == 0 { pb.move_to(q.x, q.y) } else { pb.line_to(q.x, q.y) }
-    }
-    // only straight strokes are left (slash, muted X): the join never applies
-    let st = Stroke { width: 2.0, line_cap: LineCap::Square, line_join: LineJoin::Miter, miter_limit: 2.0, ..Stroke::default() };
-    let outline = pb.finish().and_then(|path| path.stroke(&st, 1.0)).expect("icon stroke");
-    let mut cs: Contours = Vec::new();
-    for seg in outline.segments() {
-        match seg {
-            PathSegment::MoveTo(q) => cs.push(vec![q]),
-            // square caps and miters are straight lines only
-            PathSegment::LineTo(q) | PathSegment::QuadTo(_, q) | PathSegment::CubicTo(_, _, q) => cs.last_mut().unwrap().push(q),
-            PathSegment::Close => {}
-        }
-    }
-    cs
+/// Rendered icons by (icon, pixels per unit, color): each draws on a whole pixel, so a cached one is
+/// exactly what drawing it again would give.
+type Cache = crate::ui::fxhash::FxHashMap<(usize, u32, [u8; 4]), Pixmap>;
+
+thread_local! {
+    static CACHE: RefCell<Cache> = RefCell::default();
 }
 
+/// Drops every rendered icon.
+pub fn trim_caches() {
+    CACHE.with(|c| c.borrow_mut().clear());
+}
 
 /// Draws icon `name` scaled to `size` px at (x, y). Unknown names draw nothing.
 pub fn draw(pm: &mut PixmapMut, name: &str, size: f32, x: f32, y: f32, color: Color, ts: Transform) {
     let Some(i) = index(name) else { return };
     let t = grid_transform(size, x, y, ts);
-    for (shape, (fills, cuts)) in ICONS[i].1.iter().zip(contours(i)) {
-        let Some(path) = device_path(fills, t) else { continue };
+    let c = color.to_color_u8();
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        // a handful of sizes and colors in use: only a leak would reach this
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        let icon = cache.entry((i, t.sx.to_bits(), [c.red(), c.green(), c.blue(), c.alpha()])).or_insert_with(|| render(i, t.sx, color));
+        crate::ui::node::blit(pm, icon.as_ref(), t.tx as i32, t.ty as i32, 1.0);
+    });
+}
+
+/// Icon `i` at `k` pixels per unit, on its own 16 unit canvas.
+fn render(i: usize, k: f32, color: Color) -> Pixmap {
+    let n = (GRID * k).ceil() as u32;
+    let mut pix = Pixmap::new(n, n).expect("icon size");
+    for s in ICONS[i].1 {
         let mut paint = Paint::default();
         let mut c = color;
-        c.apply_opacity(shape.alpha);
+        c.apply_opacity(s.alpha);
         paint.set_color(c);
-        paint.anti_alias = true;
-        if cuts.is_empty() {
-            pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-            continue;
-        }
-        // cuts erase from the shape's fills only: drawn on a pixel-aligned layer of the shape's size
-        let b = path.bounds();
-        let (x0, y0) = (b.left().floor(), b.top().floor());
-        let Some(mut layer) = Pixmap::new((b.right().ceil() - x0) as u32, (b.bottom().ceil() - y0) as u32) else { continue };
-        let at = Transform::from_translate(-x0, -y0);
-        layer.fill_path(&path, &paint, FillRule::Winding, at, None);
-        if let Some(cut) = device_path(cuts, t) {
-            paint.blend_mode = BlendMode::DestinationOut;
-            paint.set_color(Color::BLACK);
-            layer.fill_path(&cut, &paint, FillRule::Winding, at, None);
-        }
-        pm.draw_pixmap(x0 as i32, y0 as i32, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        pix.fill_path(&path(s), &paint, FillRule::Winding, Transform::from_scale(k, k), None);
     }
+    pix
 }
 
 /// Grid units to device pixels for an icon box of `size` at (x, y): the largest whole number of
@@ -367,20 +374,6 @@ fn grid_transform(size: f32, x: f32, y: f32, ts: Transform) -> Transform {
     ts.map_point(&mut o);
     let pad = (dev - GRID * k) / 2.0;
     Transform::from_row(k, 0.0, 0.0, k, (o.x + pad).round(), (o.y + pad).round())
-}
-
-/// `cs` through `t`, in device pixels.
-fn device_path(cs: &Contours, t: Transform) -> Option<tiny_skia::Path> {
-    let mut pb = PathBuilder::new();
-    for c in cs {
-        for (j, &p) in c.iter().enumerate() {
-            let mut q = p;
-            t.map_point(&mut q);
-            if j == 0 { pb.move_to(q.x, q.y) } else { pb.line_to(q.x, q.y) }
-        }
-        pb.close();
-    }
-    pb.finish()
 }
 
 #[cfg(test)]
@@ -438,8 +431,8 @@ mod tests {
     /// Every band, ray and dot exactly 2 thick, across 45deg edges too, and every neighbor exactly 2 apart.
     #[test]
     fn exact_widths_and_gaps() {
-        let c = |p: &Part| part(p).0;
-        for (name, p) in [("BAND1", BAND1), ("BAND2", BAND2), ("WAVE1", WAVE1), ("WAVE2", WAVE2), ("WAVE2_OVER", WAVE2_OVER)] {
+        let c = |p: &Part| vec![part(p)];
+        for (name, p) in [("BAND1", BAND1), ("BAND2", BAND2), ("WAVE1", WAVE1), ("WAVE2", WAVE2)] {
             let B(f) = p else { unreachable!() };
             let (outer, inner) = fan_edges(&f);
             close(name, dist(&[outer], &[inner], false));
@@ -452,7 +445,6 @@ mod tests {
             ("BAND1-BAND2", BAND1, BAND2),
             ("SPEAKER-WAVE1", SPEAKER, WAVE1),
             ("WAVE1-WAVE2", WAVE1, WAVE2),
-            ("WAVE1-WAVE2_OVER", WAVE1, WAVE2_OVER),
             ("SPEAKER-X", SPEAKER, MUTE_X[0]),
             ("SPEAKER-X", SPEAKER, MUTE_X[1]),
             ("refresh halves", REFRESH[0], REFRESH[1]),
@@ -469,7 +461,7 @@ mod tests {
             close(&format!("ray {d}-ray {s}"), dist(&c(&RAYS[d]), &c(&RAYS[s]), true));
         }
         close("SLASH-SLASH_GAP", dist(&c(&SLASH.parts[0]), &c(&SLASH_GAP), true));
-        let rune: Contours = RUNE.iter().flat_map(c).collect();
+        let rune: Vec<Vec<Point>> = RUNE.iter().map(part).collect();
         for (i, dot) in BT_DOTS.iter().enumerate() {
             close(&format!("RUNE-dot {i}"), dist(&rune, &c(dot), true));
         }
@@ -647,7 +639,7 @@ mod tests {
     /// table (with ink coverage, in square units): `cargo test sizes -- --nocapture`.
     #[test]
     fn sizes() {
-        const UPRIGHT: [&str; 7] = ["battery-full", "mouse", "pause", "phone", "play", "shield", "speaker"];
+        const UPRIGHT: [&str; 6] = ["battery-full", "mouse", "pause", "phone", "play", "speaker"];
         let mut bad = Vec::new();
         const K: usize = 16;
         const N: usize = 16 * K;

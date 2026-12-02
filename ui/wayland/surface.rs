@@ -901,7 +901,10 @@ impl Inner {
                     self.remapped.set(remapped);
                     return;
                 };
-                pm.fill(Color::TRANSPARENT);
+                // a new buffer's memfd pages read as zeros: clearing would only fault them all in
+                if buf.3 != 0 {
+                    pm.fill(Color::TRANSPARENT);
+                }
                 node.paint(&mut pm, ts);
             }
             Some(rects) => {

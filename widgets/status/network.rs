@@ -281,8 +281,8 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
     if wired::online().peek() {
         // the tunnel still runs over it: shown below while up
         let wired = Node::icon(base.inherit(), WIRED_ICON, 48.0).align(Align::Center, Align::Center);
-        let shield = Node::icon(base.inherit(), "shield", 48.0).align(Align::Center, Align::Center).show(vpn::on().peek());
-        return Node::vbox(base.inherit(), SPACE_L, vec![wired, shield]).expand(true, false);
+        let tunnel = Node::icon(base.inherit(), "vpn", 48.0).align(Align::Center, Align::Center).show(vpn::on().peek());
+        return Node::vbox(base.inherit(), SPACE_L, vec![wired, tunnel]).expand(true, false);
     }
     if streaming_mode().peek() {
         return Node::label(base.inherit(), "Streaming mode enabled").align(Align::Center, Align::Fill).expand(true, false);
@@ -304,7 +304,7 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
             rows.push(entry);
         }
     }
-    let left = vpn::available().then(|| indicator(base, "shield", vpn::on().peek(), vpn::busy().peek()));
+    let left = vpn::available().then(|| indicator(base, "vpn", vpn::on().peek(), vpn::busy().peek()));
     device_menu(DeviceMenu { base, powered: on, power_icon: "wifi-off", scanning: iwd::scanning().peek(), focus, rows, left })
 }
 
