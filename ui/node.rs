@@ -1389,6 +1389,8 @@ impl Default for Blurred {
 
 /// Bytes of whole-image blurs and shrinks kept for the current wallpaper, oldest dropped first.
 const SOURCE_BUDGET: usize = 32 << 20;
+/// Bytes of them kept through `trim_caches`.
+const KEPT_SOURCES: usize = 4 << 20;
 
 impl Blurred {
     fn keep_shrunk(&mut self, size: (u32, u32), p: Pixmap) {
@@ -1421,11 +1423,23 @@ thread_local! {
     static BLURRED: std::cell::RefCell<Blurred> = std::cell::RefCell::new(Blurred::default());
 }
 
-/// Drops every cached shadow, blur, layout and glyph: for when nothing but the bar is on screen.
+/// Drops every cached shadow, blur, layout and glyph but the wallpaper's newest whole-image blurs (a
+/// few MB at most), for when nothing but the bar is on screen: rebuilding those would cost the next
+/// window's first frame a shrink and a blur of the whole wallpaper (~15 ms).
 pub fn trim_caches() {
     SHADOWS.with(|s| *s.borrow_mut() = LayerCache::new(SHADOW_BUDGET));
-    BLURRED.with(|b| *b.borrow_mut() = Blurred::default());
+    BLURRED.with(|b| {
+        let mut b = b.borrow_mut();
+        let mut kept = 0;
+        let mut sources: Vec<_> = b.sources.drain(..).rev().take_while(|s| {
+            kept += s.1.0.data().len();
+            kept <= KEPT_SOURCES
+        }).collect();
+        sources.reverse();
+        *b = Blurred { img: b.img, sources, ..Blurred::default() };
+    });
     text::trim_caches();
+    super::icons::trim_caches();
 }
 
 /// Fills `layer` with `img` (placed by `t`, image -> layer px) clipped to `area` and blurred by
