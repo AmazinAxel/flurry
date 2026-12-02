@@ -225,23 +225,27 @@ pub fn toggle_power() {
     bt::toggle_power();
 }
 
-/// r: scans for SCAN_MS from now (a running scan keeps going, its timer restarted).
+/// r: stops a running scan, else scans for SCAN_MS.
 pub fn scan() {
     if bt_state().with(|b| b.adapter().is_none()) {
         return;
     }
-    if !bt_state().with(|b| b.discovering()) {
-        bt::set_discovery(true);
+    let old = SCAN_TIMER.with(|t| t.take());
+    if let Some(old) = old {
+        old.cancel();
     }
+    if bt_state().with(|b| b.discovering()) {
+        bt::set_discovery(false);
+        return;
+    }
+    bt::set_discovery(true);
     let timer = runtime::timeout(SCAN_MS, || {
         SCAN_TIMER.with(|t| t.set(None));
         if bt_state().with(|b| b.discovering()) {
             bt::set_discovery(false);
         }
     });
-    if let Some(old) = SCAN_TIMER.with(|t| t.replace(Some(timer))) {
-        old.cancel();
-    }
+    SCAN_TIMER.with(|t| t.set(Some(timer)));
 }
 
 /// The id of row `i` (0-based; none while powered off), for the digit keys.

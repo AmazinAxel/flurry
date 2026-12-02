@@ -50,7 +50,6 @@ pub fn watch(w: &std::rc::Rc<crate::ui::window::Win>) {
     watch_in(w, &iwd::powered(), WIFI);
     watch_in(w, &wired::online(), WIFI);
     watch_in(w, &vpn::on(), WIFI);
-    watch_in(w, &vpn::busy(), WIFI);
 }
 
 global_state! {
@@ -304,7 +303,7 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
             rows.push(entry);
         }
     }
-    let left = vpn::available().then(|| indicator(base, "vpn", vpn::on().peek(), vpn::busy().peek()));
+    let left = vpn::available().then(|| indicator(base, "vpn", vpn::on().peek(), false));
     device_menu(DeviceMenu { base, powered: on, power_icon: "wifi-off", scanning: iwd::scanning().peek(), focus, rows, left })
 }
 
