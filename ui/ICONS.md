@@ -74,10 +74,10 @@ with exactly 4 decimals.
 
 | Class | Size (w×h) | Placement | Existing |
 |---|---|---|---|
-| Upright object | 10×14 | x 3–13, y 1–15 | battery-full, phone, mouse, shield, speaker, pause, play (x 4–14) |
+| Upright object | 10×14 | x 3–13, y 1–15 | battery-full, phone, mouse, speaker, pause, play (x 4–14) |
 | Wide object | 14×10 | x 1–15, y 3–13 | keyboard |
 | Tall glyph or object | 12×14 | x 2–14, y 1–15 | lock, mic, refresh |
-| Open, radial or busy shape | 14×14 | x 1–15, y 1–15 | brightness, headphones, wired, bell-off (the slash cut can trim an "off" icon's bounds: mic-off is 13×14) |
+| Open, radial or busy shape | 14×14 | x 1–15, y 1–15 | brightness, headphones, wired, vpn, bell-off (the slash cut can trim an "off" icon's bounds: mic-off is 13×14) |
 | Narrow glyph | its natural width × 14 | centered on x = 8 | bluetooth (9.4×14) |
 | Fan | up to 16 | section 6 | Wi-Fi, volume |
 
@@ -114,12 +114,11 @@ All formulas give the exact outline; export as filled polygons (section 9).
 28. Levels (signal, volume, brightness, battery-like meters): every level shows ALL parts; unlit
     parts are the same shape at opacity 0.35. Light from the source outward:
     - Wi-Fi: 0 all dim; 1 dot; 2 dot + band 1; 3 all lit; connecting = dot and band 2 lit, band 1 dim
-    - volume: low speaker only; medium + wave 1; high + wave 2; over = high with wave 2 lengthened
-      0.5 in x and y at each end; muted = speaker + X, no waves
+    - volume: low speaker only; medium + wave 1; high + wave 2; muted = speaker + X, no waves
     - brightness: low core only; medium core + 4 straight rays; high all 8 rays
-    - thresholds (flurry's): volume muted at 0 or mute, low up to 33%, medium up to 66%, high up to
-      100%, over above; brightness low up to 33%, medium up to 66%, high above; Wi-Fi 0 to 3 from the
-      network's signal level
+    - thresholds (flurry's): volume muted at 0 or mute, low up to 33%, medium up to 66%, high above
+      (flurry never sets it past 100%); brightness low up to 33%, medium up to 66%, high above; Wi-Fi 0
+      to 3 from the network's signal level
 29. Off / disabled: the base icon, minus a gap, plus a slash drawn on top. Every off icon in the set
     MUST use the identical slash and gap:
     - slash (filled): (2.0711, 2.4142) (3.4853, 1) (15, 12.5147) (13.5858, 13.9289)
@@ -136,7 +135,7 @@ All formulas give the exact outline; export as filled polygons (section 9).
     (9.4142, 10)→(13.4142, 6), 2 in front of whatever it cancels.
 32. Connected / active badge: diamond dots exactly 2 from the glyph (bluetooth-on).
 33. Variants reuse the base parts unchanged. NEVER redraw or resize a part between variants.
-34. Names: `thing`, `thing-level` (`wifi-0`..`wifi-3`, `volume-low|medium|high|over`,
+34. Names: `thing`, `thing-level` (`wifi-0`..`wifi-3`, `volume-low|medium|high`,
     `brightness-low|medium|high`), `thing-off`, `thing-muted`, `thing-on`, `thing-connecting`.
 
 ## 8. Reference catalog (the existing icons, exact)
@@ -149,8 +148,6 @@ R(x, y, w, h) = filled rectangle, H(x, y, w, h) = cutout, polygons are vertex li
 - speaker: R(3,1,10,14) H(7,3,2,2) H(5,7,6,6), then R(7,9,2,2) filled inside the woofer hole
 - pause: R(3,1,4,14) R(9,1,4,14)
 - play: (4,1) (14,8) (4,15)
-- shield: (3,1) (13,1) (13,10) (8,15) (3,10) (solid: sides 9 tall, a 45° taper meeting in a 90° point;
-  a center slit would read as a pen nib)
 - lock: R(4,1,8,2) R(4,1,2,6) R(10,1,2,6) R(2,7,12,8) H(7,9,2,4) (a centered keyhole slot, 2 under the
   shackle opening and 2 above the bottom)
 - keyboard: R(1,3,14,10) H(3,5,2,2) H(7,5,2,2) H(11,5,2,2) H(5,9,6,2)
@@ -186,14 +183,17 @@ R(x, y, w, h) = filled rectangle, H(x, y, w, h) = cutout, polygons are vertex li
     (9,6.5858) (8,5.5858)
   - wave 2: (12.2426,1.3431) (15,4.1005) (15,11.8995) (12.2426,14.6569) (10.8284,13.2426)
     (13,11.0711) (13,4.9289) (10.8284,2.7574)
-  - wave 2, over: (11.7426,0.8431) (15,4.1005) (15,11.8995) (11.7426,15.1569) (10.3284,13.7426)
-    (13,11.0711) (13,4.9289) (10.3284,2.2574)
   - muted X: the two lines of rule 31
+- vpn: (1,1) (15,1) (15,8) (8,15) (1,8) (sides 7 tall, a 45° taper meeting in a 90° point), minus Wi-Fi's
+  dot and band 1 moved up 2 (apex (8,12), the lowest whole-unit flats allow; their ends 2.12 from the taper):
+  - dot hole: (5.8787,9.8787) (6.7574,9) (9.2426,9) (10.1213,9.8787) (8,12)
+  - band hole: (3.0503,7.0503) (5.1005,5) (10.8995,5) (12.9497,7.0503) (11.5355,8.4645) (10.0711,7)
+    (5.9289,7) (4.4645,8.4645)
 - bell-off, mic-off, wifi-off: the base icon with rule 29's slash and gap.
 
 Ink coverage (filled area in square units; `cargo test sizes -- --nocapture` prints it) runs from 60
-to 132. Solid objects: phone 132, battery-full 128, lock 120, keyboard 116, shield 115, pause 112, mouse 110,
-speaker 104, headphones 104, wired 104. Glyphs and shaped objects: volume 66 to 85, mic 84, mic-off
+to 132. Solid objects: phone 132, battery-full 128, vpn 121, lock 120, keyboard 116, pause 112, mouse 110,
+speaker 104, headphones 104, wired 104. Glyphs and shaped objects: volume 66 to 82, mic 84, mic-off
 78, bluetooth 73 (on: 82), play 70.5, refresh 67, bell-off 66, brightness 62 to 64, Wi-Fi 60 to 61.
 A new solid object MUST land in 100 to 132, a new glyph or shaped object in 60 to 85.
 
@@ -239,7 +239,7 @@ Example (lock):
 - play's triangle edges and the bell's upper sides are not 45° (their shapes need them).
 - the brightness core's 45° faces are 0.0531 farther out than a regular octagon's.
 - the Bluetooth dots poke 0.0711 past the box (exactly 2 from the crossing puts them there).
-- Wi-Fi and volume fans, and the over-100% wave, use the full 16.
+- Wi-Fi and volume fans use the full 16.
 
 ## 12. Verification (required for every icon, with numbers)
 

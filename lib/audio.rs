@@ -68,10 +68,8 @@ impl Sink {
             "volume-low"
         } else if self.volume <= 0.66 {
             "volume-medium"
-        } else if self.volume <= 1.0 {
-            "volume-high"
         } else {
-            "volume-over"
+            "volume-high"
         }
     }
 }
@@ -565,7 +563,7 @@ fn apply(sink: &Sink, channels: Option<Vec<f32>>, mute: Option<bool>) {
 }
 
 pub fn set_volume(sink: &Sink, volume: f64) {
-    let v = volume.clamp(0.0, 1.5);
+    let v = volume.clamp(0.0, 1.0);
     let channels: Vec<f32> = if sink.channels.is_empty() {
         vec![v.powi(3) as f32; 2]
     } else {
