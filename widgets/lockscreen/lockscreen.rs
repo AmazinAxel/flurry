@@ -130,7 +130,6 @@ fn check_login() {
         return;
     }
     if checking().peek() {
-        eprintln!("flurry: lock: Enter while the last password check is still running");
         return;
     }
     // too many wrong passwords: the reboot is requested, and guesses wait out a growing delay
@@ -152,13 +151,8 @@ fn check_login() {
     // wiped on drop once pam is done
     let password = entry().borrow_mut().take_secret();
     let generation = LOCK_GEN.with(Cell::get);
-    let started = Instant::now();
     pam::authenticate("flurry-auth", password, move |ev| {
         let pam::Event::Done(code) = ev else { return };
-        let ms = started.elapsed().as_millis();
-        if ms >= 500 {
-            eprintln!("flurry: lock: password check took {ms}ms (PAM code {code})");
-        }
         if ATTEMPT.with(Cell::get) == attempt {
             checking().set(false);
             if let Some(t) = BUSY_TIMER.with(|b| b.borrow_mut().take()) {
@@ -498,9 +492,6 @@ impl Fprint {
         }
         // a typed password is kept: a palm brushing the reader mid-typing (or a reader just reset
         // by a resume) must not silently empty it, leaving Enter to do nothing
-        if !entry().borrow().text.is_empty() {
-            eprintln!("flurry: lock: fingerprint scan rejected while a password was being typed");
-        }
         if let Some(t) = self.flash.borrow_mut().take() {
             t.cancel();
         }

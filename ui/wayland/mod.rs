@@ -525,27 +525,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Wl {
             wl_keyboard::Event::RepeatInfo { rate, delay } => ctx(|c| c.repeat = (rate, delay)),
             wl_keyboard::Event::Enter { surface, .. } => push(Ev::KeyboardEnter(surface.id())),
             wl_keyboard::Event::Leave { .. } => push(Ev::KeyboardLeave),
-            wl_keyboard::Event::Key { key, state, time, .. } => {
-                note_key_lag(time);
-                push(Ev::Key(xkb::Keycode::new(key + 8), state == WEnum::Value(wl_keyboard::KeyState::Pressed)))
-            }
+            wl_keyboard::Event::Key { key, state, .. } => push(Ev::Key(xkb::Keycode::new(key + 8), state == WEnum::Value(wl_keyboard::KeyState::Pressed))),
             _ => {}
         }
-    }
-}
-
-/// Reports a key that reached us late: `time` is the compositor's CLOCK_MONOTONIC stamp (sway
-/// forwards libinput's), so the lag covers both sway and this loop being held up.
-fn note_key_lag(time: u32) {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return;
-    }
-    let now = (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32;
-    let lag = now.wrapping_sub(time);
-    // beyond an hour: some other clock base, not a lag
-    if (500..3_600_000).contains(&lag) {
-        eprintln!("flurry: a key arrived {lag}ms after it was pressed");
     }
 }
 

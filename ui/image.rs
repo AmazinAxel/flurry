@@ -261,17 +261,39 @@ pub fn decode_into<T: AsMut<[u8]>>(
 }
 
 /// RGBA `src` (`sw`x`sh`) shrunk into `dst` (`dw`x`dh`, no bigger): every output pixel averages
-/// the source pixels it covers (a box filter: no aliasing at any factor, unlike bicubic).
+/// the source pixels it covers (a box filter: no aliasing at any factor, unlike bicubic). A big
+/// source is split into bands of output rows across the cores (a wallpaper's alone is ~50ms).
 pub fn downscale(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize) {
     if dw == 0 || dh == 0 || dw > sw || dh > sh || src.len() < sw * sh * 4 || dst.len() < dw * dh * 4 {
         return;
     }
+    let dst = &mut dst[..dw * dh * 4];
+    // a band per 1M source pixels, up to the cores; under 4M it isn't worth the spawns
+    let bands = if sw * sh < 1 << 22 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min((sw * sh) >> 20).min(dh) };
+    if bands <= 1 {
+        return downscale_rows(src, sw, sh, dst, dw, dh, 0);
+    }
+    let band = dh.div_ceil(bands);
+    std::thread::scope(|s| {
+        let mut chunks = dst.chunks_mut(band * dw * 4).enumerate();
+        let first = chunks.next();
+        for (i, rows) in chunks {
+            s.spawn(move || downscale_rows(src, sw, sh, rows, dw, dh, i * band));
+        }
+        if let Some((_, rows)) = first {
+            downscale_rows(src, sw, sh, rows, dw, dh, 0);
+        }
+    });
+}
+
+/// `downscale`'s output rows from `first` on, as many as `dst` holds.
+fn downscale_rows(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize, first: usize) {
     let xs: Vec<usize> = (0..=dw).map(|x| x * sw / dw).collect();
     let q = sw / dw;
     // an output row's source rows summed per column first (a straight add over whole rows, which
     // vectorizes), then each output pixel's span of columns once
     let mut cols = vec![0u32; sw * 4];
-    for y in 0..dh {
+    for (y, out) in (first..).zip(dst.chunks_exact_mut(dw * 4)) {
         let (y0, y1) = (y * sh / dh, (y + 1) * sh / dh);
         cols.fill(0);
         for row in src[y0 * sw * 4..y1 * sw * 4].chunks_exact(sw * 4) {
@@ -282,7 +304,6 @@ pub fn downscale(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh
         let magic = [q, q + 1].map(|s| recip(s * rows));
         let exact = (q + 1) * rows < 1 << 16;
         let cols4 = cols.as_chunks::<4>().0;
-        let out = &mut dst[y * dw * 4..(y + 1) * dw * 4];
         for (x, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let a = cols4[xs[x]..xs[x + 1]].iter().fold([0u32; 4], |a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2], a[3] + c[3]]);
             let span = xs[x + 1] - xs[x];
@@ -571,6 +592,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn banded_downscale_matches_one_pass() {
+        let (sw, sh, dw, dh) = (2111, 2003, 1301, 977); // big enough for bands, uneven splits
+        let src: Vec<u8> = (0..sw * sh * 4).map(|i| (i * 7919 % 251) as u8).collect();
+        let (mut banded, mut one) = (vec![0u8; dw * dh * 4], vec![0u8; dw * dh * 4]);
+        downscale(&src, sw, sh, &mut banded, dw, dh);
+        downscale_rows(&src, sw, sh, &mut one, dw, dh, 0);
+        assert!(banded == one);
     }
 
     #[test]
