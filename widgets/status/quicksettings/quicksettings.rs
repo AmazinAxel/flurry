@@ -11,9 +11,18 @@ use crate::lib::style::*;
 use crate::ui::node::{Align, Kind, Node, Sides, Style, alpha, blurred, fill_rect, hash, rgba};
 use crate::widgets::status::quicksettings::sound::{self, apply_selection, name_substitute, selected};
 
-/// Slider horizontal padding and the trough's end caps.
+/// Slider padding before the trough (it ends flush with the card) and the trough's end caps:
+/// as long as the knob is wide at the trough's edges, so at 0 and 1 it hides them (its tip goes 3px past)
 const PAD_X: f32 = SPACE_M;
 const CAP: f32 = 10.0;
+
+/// Slider icon size; its ink starts one grid unit (size / 16, ICONS.md) into the box.
+const ICON: f32 = 32.0;
+
+/// Pulled left by that unit, so the ink lines up with the media card and the separator.
+fn icon_style(base: &Style) -> Style {
+    Style { margin: Sides::trbl(0.0, 0.0, 0.0, -ICON / 16.0), ..base.inherit() }
+}
 
 fn volume_icon() -> &'static str {
     audio::default_speaker().map(|s| s.volume_icon()).unwrap_or("volume-muted")
@@ -52,7 +61,7 @@ fn slider(base: &Style, value: f64) -> Node {
             }
         }
     });
-    let s = Style { padding: Sides::vh(SPACE_L, PAD_X), min_height: 5.0, ..base.inherit() };
+    let s = Style { padding: Sides::trbl(SPACE_L, 0.0, SPACE_L, PAD_X), min_height: 5.0, ..base.inherit() };
     // what the paint depends on besides its box: repainted only when one changes
     let colors = [blue2(), light1(), dark1()].map(|c| [c.red(), c.green(), c.blue(), c.alpha()].map(f32::to_bits));
     let key = Some(hash(&(value.to_bits(), colors)));
@@ -62,12 +71,12 @@ fn slider(base: &Style, value: f64) -> Node {
 pub fn quick_settings(base: &Style, focus: Option<&str>) -> Node {
     let vol = audio::default_speaker().map(|s| s.volume).unwrap_or(0.0);
     let mut rows = vec![Node::hbox(base.inherit(), 0.0, vec![
-        Node::icon(base.inherit(), volume_icon(), 32.0).align(Align::Fill, Align::Center),
+        Node::icon(icon_style(base), volume_icon(), ICON).align(Align::Fill, Align::Center),
         slider(base, vol),
     ])];
     if brightness::available() {
         rows.push(Node::hbox(base.inherit(), 0.0, vec![
-            Node::icon(base.inherit(), brightness::icon(brightness().peek()), 32.0).align(Align::Fill, Align::Center),
+            Node::icon(icon_style(base), brightness::icon(brightness().peek()), ICON).align(Align::Fill, Align::Center),
             slider(base, brightness().peek()),
         ]));
     }
@@ -78,6 +87,9 @@ pub fn quick_settings(base: &Style, focus: Option<&str>) -> Node {
             let is_sel = sel.contains(&sp.name);
             let id = format!("sink:{}", sp.name);
             let mut s = aside_row(base, is_sel, false, focus == Some(id.as_str()));
+            // flush with the media card and the sliders, like the launcher rows: the focus outline goes past
+            s.margin.left = 0.0;
+            s.margin.right = 0.0;
             if !is_sel {
                 s.background = Some(rgba(255, 255, 255, 0.08));
             }
@@ -88,6 +100,8 @@ pub fn quick_settings(base: &Style, focus: Option<&str>) -> Node {
     let selector = Node::vbox(Style { padding: Sides::trbl(SPACE_S + BORDER, 0.0, 0.0, 0.0), ..base.inherit() }, 0.0, sinks);
     let mut sep = separator(base);
     sep.style.margin.top = SPACE_M + SPACE_S - 5.0;
+    sep.style.margin.left = 0.0;
+    sep.style.margin.right = 0.0;
     Node::vbox(base.inherit(), 0.0, vec![Node::vbox(base.inherit(), 0.0, rows), sep, selector]).expand(true, false)
 }
 
