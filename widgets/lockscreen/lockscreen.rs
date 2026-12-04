@@ -261,10 +261,22 @@ fn clock_style(failed: Failed, fprint_ready: bool, checking: bool) -> Style {
 fn build() -> Node {
     // wallpaper and the dark gradient (the hidden password entry) are the surface's backdrop
     let base = window();
-    let mut clock = Node::label(clock_style(auth_failed().peek(), fprint_ready().peek(), checking().peek()), format_now("%H\n%M")).align(Align::Center, Align::Center);
-    if let Kind::Label(LabelSpec { line_height, .. }) = &mut clock.kind {
-        *line_height = Some(0.75);
-    }
+    let text = format_now("%H\n%M");
+    let label = |s: Style| {
+        let mut n = Node::label(s, text.clone()).align(Align::Center, Align::Center);
+        if let Kind::Label(LabelSpec { line_height, .. }) = &mut n.kind {
+            *line_height = Some(0.75);
+        }
+        n
+    };
+    // an even width centers exactly on an even output (an odd one leaves the extra pixel on the right);
+    // the padding goes to both sides, so the digits stay centered in the box
+    let mut style = clock_style(auth_failed().peek(), fprint_ready().peek(), checking().peek());
+    let w = label(style.clone()).measure_w().1;
+    let pad = ((w / 2.0).ceil() * 2.0 - w) / 2.0;
+    style.padding.left += pad;
+    style.padding.right += pad;
+    let clock = label(style);
     // margin on a wrapper: a size request covers the margin box, so on the slot it would shrink it
     let bat = Node::hbox(Style { margin: Sides::all(SPACE_L), ..base.inherit() }, 0.0, vec![battery_percent(&base)]).align(Align::Start, Align::End);
     Node::overlay(base.inherit(), vec![clock, bat])

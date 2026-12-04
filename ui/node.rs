@@ -545,12 +545,16 @@ impl Node {
         if !expanders.is_empty() {
             let each = (extra / expanders.len() as f32).floor();
             let mut rest = extra - each * expanders.len() as f32;
-            for i in expanders {
+            for &i in &expanders {
                 out[i] += each;
                 if rest >= 1.0 {
                     out[i] += 1.0;
                     rest -= 1.0;
                 }
+            }
+            // the sub-pixel remainder too (text widths are fractional): dropping it left the box short of its end
+            if let Some(&i) = expanders.last() {
+                out[i] += rest;
             }
         }
         out
@@ -1639,5 +1643,15 @@ mod tests {
             blit_layer(&mut got.as_mut(), &layer, x, y);
             assert!(want.data() == got.data(), "at {x},{y}");
         }
+    }
+
+    /// A fractional natural width (text) still leaves an expanding child flush with its box's end.
+    #[test]
+    fn expander_fills_fractional_remainder() {
+        use super::{Node, Style};
+        let kid = Node::hbox(Style { min_width: 100.4, ..Style::default() }, 0.0, vec![]).expand(true, false);
+        let mut row = Node::hbox(Style::default(), 0.0, vec![kid]);
+        row.allocate(0.0, 0.0, 300.0, 10.0);
+        assert_eq!(row.children[0].rect.right(), 300.0);
     }
 }
