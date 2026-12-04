@@ -24,6 +24,8 @@ pub const TERMINAL_TILED_WITH: &[&str] = &[];
 /// Launcher app names (case-insensitive substrings) that start only after a focus break and run
 /// for at most 5 minutes.
 pub const FOCUS_BLOCKED: &[&str] = &["discord"];
+/// App names (exact, case-insensitive) of outside low-battery notifications, dismissed on plug-in.
+pub const BATTERY_WARNING_APPS: &[&str] = &["batsignal"];
 /// Wallpaper directory; relative paths are under $HOME.
 pub const WALLPAPER_DIR: &str = "Wallpapers";
 /// argv run after saving a pass entry when argv[0] is on PATH; empty runs nothing.

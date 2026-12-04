@@ -76,6 +76,11 @@ in {
             default = null;
             description = "Launcher app names (case-insensitive substrings) that start only after a focus break and run for at most 5 minutes.";
           };
+          batteryWarningApps = lib.mkOption {
+            type = nullOr (listOf str);
+            default = null;
+            description = "App names (exact, case-insensitive) of outside low-battery notifications (e.g. batsignal's `-a`), dismissed when the laptop is plugged in.";
+          };
           wallpaperDir = lib.mkOption {
             type = nullOr str;
             default = null;
