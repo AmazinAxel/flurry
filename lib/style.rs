@@ -19,6 +19,8 @@ pub fn blue1() -> Color { hex(0xb5d2d9) }
 pub fn blue2() -> Color { hex(0x81a1c1) }
 pub fn blue3() -> Color { hex(0x5e81ac) }
 pub fn blue4() -> Color { hex(0x8fbcbb) }
+/// White at 11% (0x1c): the faint ring of anything over an image (cabin.css --edge). Plain widgets use dark4
+pub fn edge() -> Color { rgba(255, 255, 255, 0x1c as f32 / 255.0) }
 
 /// Every border's width.
 pub const BORDER: f32 = 3.0;
@@ -97,10 +99,11 @@ pub fn button(base: &Style) -> Style {
 }
 
 /// Frosted look for anything over the tinted wallpaper (menu buttons, calendar): white text on
-/// translucent black; blue marks the active/selected item.
+/// translucent black, faint edge() border; blue marks the active/selected item.
 pub fn frosted(mut s: Style) -> Style {
     s.background = Some(alpha(dark1(), 0.6));
     s.color = light1();
+    s.border_color = [edge(); 4];
     s
 }
 
