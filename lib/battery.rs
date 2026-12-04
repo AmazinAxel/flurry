@@ -1,6 +1,8 @@
 // UPower DisplayDevice: percentage, state, presence.
 
 use crate::lib::dbus::{self, PropMap, SignalFilter, get_all, prop_bool, prop_f64, prop_i64};
+use crate::lib::notifd;
+use crate::settings::BATTERY_WARNING_APPS;
 use crate::ui::state::global_state;
 
 const DEST: &str = "org.freedesktop.UPower";
@@ -45,7 +47,20 @@ fn apply(p: &PropMap) {
     });
 }
 
+/// Low-battery warnings come from an outside daemon (batsignal and the like) that polls, so it
+/// closes them late or never: plugging in drops the ones from BATTERY_WARNING_APPS.
+fn dismiss_battery_warnings() {
+    for n in notifd::newest(|n| !n.local && BATTERY_WARNING_APPS.iter().any(|a| a.eq_ignore_ascii_case(&n.app_name)), usize::MAX) {
+        notifd::dismiss(n.id);
+    }
+}
+
 pub fn start() {
+    battery().map(|b| b.on_battery()).subscribe(|| {
+        if !battery().peek().on_battery() {
+            dismiss_battery_warnings();
+        }
+    });
     let Some(bus) = dbus::system() else { return };
     bus.subscribe(
         SignalFilter { path: Some(PATH.into()), ..SignalFilter::properties_changed(Some(DEST)) },
