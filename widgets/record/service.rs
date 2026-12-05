@@ -105,6 +105,7 @@ pub fn start() {
     battery().map(|b| b.on_battery()).subscribe(|| sync_clipper(false));
     crate::widgets::lockscreen::lockscreen::locked().subscribe(|| sync_clipper(false));
     rec_mic().subscribe(|| sync_clipper(true));
+    is_rec().subscribe(|| crate::lib::audio::blink_mute_led(is_rec().peek()));
     // an output change can take the clipper's output away (or bring the first one)
     sway::subscribe(&["output"], |_| {
         let Some(mon) = CLIPPER.with(|c| c.borrow().as_ref().map(|(_, m)| m.clone())) else { return sync_clipper(false) };

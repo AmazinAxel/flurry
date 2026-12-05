@@ -2,7 +2,7 @@
 // with WirePlumber mixer semantics (device Route when the node has one, else node Props), links.
 // Spoken straight over the native protocol (lib/pipewire.rs): no libpipewire.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -61,8 +61,12 @@ impl Sink {
         }
     }
 
+    pub fn silent(&self) -> bool {
+        self.mute || self.volume == 0.0
+    }
+
     pub fn volume_icon(&self) -> &'static str {
-        if self.mute || self.volume == 0.0 {
+        if self.silent() {
             "volume-muted"
         } else if self.volume <= 0.33 {
             "volume-low"
@@ -156,8 +160,50 @@ fn try_settle() {
     }
 }
 
+thread_local! {
+    /// while blinking: the pending toggle and the phase it shows
+    static BLINK: Cell<Option<(runtime::Timer, bool)>> = const { Cell::new(None) };
+}
+
+const BLINK_MS: u64 = 500;
+
+/// Blinks the mute LED instead of showing the mute state (a recording in progress).
+pub fn blink_mute_led(on: bool) {
+    let cur = BLINK.take();
+    match (cur, on) {
+        (Some(b), true) => return BLINK.set(Some(b)),
+        (Some((t, _)), false) => t.cancel(),
+        (None, false) => return,
+        (None, true) => blink_tick(false),
+    }
+    mute_led();
+}
+
+fn blink_tick(lit: bool) {
+    BLINK.set(Some((runtime::timeout(BLINK_MS, move || {
+        blink_tick(!lit);
+        mute_led();
+    }), !lit)));
+}
+
+/// Mute LED (laptops' hda::mute) follows the default sink (or blinks); a no-op where it doesn't exist or isn't writable.
+/// Writes only on change: each one is a codec verb that can wake the codec from power save.
+fn mute_led() {
+    thread_local! { static LED: Cell<Option<bool>> = const { Cell::new(None) }; }
+    let on = match BLINK.get() {
+        Some((_, lit)) => lit,
+        None => default_speaker().is_some_and(|s| s.silent()),
+    };
+    if LED.replace(Some(on)) == Some(on) {
+        return;
+    }
+    let _ = std::fs::write("/sys/class/leds/hda::mute/brightness", if on { "1" } else { "0" });
+}
+
 /// Connects to PipeWire, or waits for its socket to appear and connects then.
 pub fn start() {
+    speakers().subscribe(mute_led);
+    default_name().subscribe(mute_led);
     if !connect() {
         eprintln!("flurry: pipewire: can't connect, waiting for its socket");
         wait_for_socket();
@@ -585,12 +631,14 @@ pub fn set_volume(sink: &Sink, volume: f64) {
     apply(sink, Some(channels), None);
 }
 
-/// Volume keys on the default speaker: `delta` steps (unmuting, clamped to 0-100%), or None toggles mute.
+/// Volume keys on the default speaker: `delta` steps (unmuting, clamped to 0-100%), or None toggles mute
+/// (muting drops volume to 0, unmuting raises it to 100%).
 /// False when nothing changed (no default, or already at the end).
 pub fn step_volume(delta: Option<f64>) -> bool {
     let Some(s) = default_speaker().filter(Sink::known) else { return false };
     let Some(d) = delta else {
         set_mute(&s, !s.mute);
+        set_volume(&s, if s.mute { 1.0 } else { 0.0 });
         return true;
     };
     let v = (s.volume + d).clamp(0.0, 1.0);
