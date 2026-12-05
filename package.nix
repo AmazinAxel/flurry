@@ -15,7 +15,6 @@
     imageViewer = [ "xdg-open" ];
     terminal = { command = [ "xdg-terminal-exec" ]; floating = []; tiledWith = []; };
     focusBlocked = [ "discord" ];
-    batteryWarningApps = [ "batsignal" ];
     wallpaperDir = "Wallpapers";
     passSyncCommand = [ "pass-sync" ];
     nightLight = { dark = 3500; light = 6500; };
@@ -136,7 +135,6 @@
     pub const TERMINAL_FLOATING: &[&str] = ${list str s.terminal.floating};
     pub const TERMINAL_TILED_WITH: &[&str] = ${list str s.terminal.tiledWith};
     pub const FOCUS_BLOCKED: &[&str] = ${list str s.focusBlocked};
-    pub const BATTERY_WARNING_APPS: &[&str] = ${list str s.batteryWarningApps};
     pub const WALLPAPER_DIR: &str = ${str s.wallpaperDir};
     pub const PASS_SYNC_COMMAND: &[&str] = ${list str s.passSyncCommand};
     pub const NIGHT_LIGHT: Option<(u32, u32)> = ${nightLight};
