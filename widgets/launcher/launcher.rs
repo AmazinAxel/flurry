@@ -44,7 +44,7 @@ fn search(text: &str) -> Vec<Item> {
         return vec![];
     }
     let mut hits: Vec<(i32, Item)> = fuzzy_query(text, 5).into_iter().map(|(s, a)| (s, Item::App(a))).collect();
-    hits.extend(tmux::query(text).into_iter().map(|(s, t)| (s, Item::Tmux(t))));
+    tmux::query(text, |s, t| hits.push((s, Item::Tmux(t))));
     hits.sort_by_key(|h| std::cmp::Reverse(h.0)); // stable: apps first on ties
     hits.into_iter().take(5).map(|h| h.1).collect()
 }
