@@ -254,7 +254,7 @@ fn clock_style(failed: Failed, fprint_ready: bool, checking: bool) -> Style {
     }
     s = s.border(Sides::all(BORDER), blue3());
     s.padding = Sides::trbl(30.0, 31.0, 20.0, 26.0);
-    s.background = Some(alpha(dark1(), 0.45));
+    s.background = Some(tint());
     s
 }
 
