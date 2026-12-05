@@ -64,12 +64,38 @@ fn row_style(base: &Style, selected: bool, sensitive: bool) -> Style {
     s
 }
 
+thread_local! {
+    static RERUN: RefCell<Vec<(&'static str, Rc<dyn Fn()>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Searches `name`'s text again (its results changed underneath), unless a row other than the top
+/// is selected: Enter must not jump to another one.
+pub fn rerun(name: &str) {
+    if let Some(f) = RERUN.with(|r| r.borrow().iter().find(|(n, _)| *n == name).map(|(_, f)| f.clone())) {
+        f();
+    }
+}
+
 pub fn search_dialog<T: Clone + 'static>(name: &'static str, spec: SearchSpec<T>) -> Rc<Win> {
     let entry = entry::new("");
     let items: Rc<RefCell<Vec<T>>> = Rc::default();
     // index into items; meaningless while they're empty
     let selected: Rc<Cell<usize>> = Rc::default();
     let spec = Rc::new(spec);
+
+    {
+        let (entry, selected) = (entry.clone(), selected.clone());
+        let f: Rc<dyn Fn()> = Rc::new(move || {
+            let (f, text) = {
+                let e = entry.borrow();
+                (e.on_change.clone(), e.text.clone())
+            };
+            if let Some(f) = f.filter(|_| selected.get() == 0) {
+                f(&text);
+            }
+        });
+        RERUN.with(|r| r.borrow_mut().push((name, f)));
+    }
 
     {
         let (items, selected, spec) = (items.clone(), selected.clone(), spec.clone());

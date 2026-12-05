@@ -123,6 +123,11 @@ in {
             default = null;
             description = "The network menu's VPN toggle (shield button, v); false hides it.";
           };
+          tmuxHosts = lib.mkOption {
+            type = nullOr (listOf str);
+            default = null;
+            description = "ssh hosts whose tmux sessions the launcher lists (queried with BatchMode on each show), besides the local ones.";
+          };
           wiredWifiOff = lib.mkOption {
             type = nullOr bool;
             default = null;

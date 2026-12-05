@@ -28,6 +28,7 @@ pub mod xdg;
 pub mod backgroundSection;
 pub mod inputControl;
 pub mod searchDialog;
+pub mod tmux;
 pub mod wallpaper;
 pub mod wrapFocus;
 pub mod notifySend;

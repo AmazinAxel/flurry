@@ -165,7 +165,7 @@ fn scan() -> (Vec<App>, Option<OwnedFd>) {
 }
 
 /// GNOME Shell's fuzzy score; -10 when `pattern` doesn't match (or is empty).
-fn fuzzy(pattern: &str, s: &str) -> i32 {
+pub fn fuzzy(pattern: &str, s: &str) -> i32 {
     let (pattern, s) = (pattern.as_bytes(), s.as_bytes());
     match best_match(pattern, s).filter(|_| s.len() >= pattern.len()) {
         Some(score) => 100 + score - (s.len() - pattern.len()) as i32,
@@ -229,13 +229,13 @@ fn score(term: &str, a: &App) -> i32 {
     fuzzy(term, &a.name) * 4 + fuzzy(term, program) + kw
 }
 
-/// The best `limit` matches, best first.
-pub fn fuzzy_query(term: &str, limit: usize) -> Vec<App> {
+/// The best `limit` matches with their scores, best first.
+pub fn fuzzy_query(term: &str, limit: usize) -> Vec<(i32, App)> {
     APPS.with(|a| {
         let apps = a.borrow();
         let mut hits: Vec<(i32, &App)> = apps.iter().map(|a| (score(term, a), a)).filter(|(s, _)| *s > 0).collect();
         hits.sort_by_key(|h| std::cmp::Reverse(h.0)); // stable: ties keep scan order
-        hits.into_iter().take(limit).map(|(_, a)| a.clone()).collect()
+        hits.into_iter().take(limit).map(|(s, a)| (s, a.clone())).collect()
     })
 }
 
@@ -416,7 +416,7 @@ mod tests {
     fn single_letter_query_filters() {
         let app = |n: &str| App { name: n.into(), ..Default::default() };
         APPS.with(|a| *a.borrow_mut() = vec![app("Zed"), app("Foot"), app("Info")]);
-        let names: Vec<String> = fuzzy_query("f", 5).into_iter().map(|a| a.name).collect();
+        let names: Vec<String> = fuzzy_query("f", 5).into_iter().map(|(_, a)| a.name).collect();
         assert_eq!(names, ["Foot", "Info"]);
     }
 }
