@@ -21,6 +21,9 @@ pub fn blue3() -> Color { hex(0x5e81ac) }
 pub fn blue4() -> Color { hex(0x8fbcbb) }
 /// White at 11% (0x1c): the faint ring of anything over an image (cabin.css --edge). Plain widgets use dark4
 pub fn edge() -> Color { rgba(255, 255, 255, 0x1c as f32 / 255.0) }
+/// dark1 at 60% over a wallpaper (cabin.css --tint): light text keeps WCAG contrast on any image
+/// (3:1 big, 4.5:1 body). Wallpaper headers and the lockscreen panel
+pub fn tint() -> Color { alpha(dark1(), 0.6) }
 
 /// Every border's width.
 pub const BORDER: f32 = 3.0;
