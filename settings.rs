@@ -43,3 +43,5 @@ pub const VPN: Option<(&str, &str)> = None;
 /// Font fallback chains sorted by fontconfig at build time: (family, fontconfig weight, file, face
 /// index, embolden). Empty here: dev builds read the dev shell's FLURRY_FONTS instead.
 pub const FONTS: &[(&str, i32, &str, u32, bool)] = &[];
+/// ssh hosts whose tmux sessions the launcher lists, besides the local ones.
+pub const TMUX_HOSTS: &[&str] = &[];
