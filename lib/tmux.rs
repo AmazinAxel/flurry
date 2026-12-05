@@ -1,6 +1,9 @@
 // tmux sessions, local and on settings::TMUX_HOSTS (over ssh), for the launcher.
 
 use std::cell::RefCell;
+use std::os::unix::fs::FileTypeExt;
+use std::rc::Rc;
+use std::sync::LazyLock;
 
 use crate::lib::apps::{fuzzy, launch, shell_line};
 use crate::lib::process::output;
@@ -11,43 +14,58 @@ use crate::ui::runtime;
 #[derive(Clone)]
 pub struct Session {
     pub host: Option<&'static str>,
-    pub name: String,
+    pub name: Rc<str>,
 }
 
 thread_local! {
     /// per source (local, then TMUX_HOSTS): its session names, and whether a query is in flight
-    static SOURCES: RefCell<Vec<(Vec<String>, bool)>> = RefCell::new(vec![Default::default(); TMUX_HOSTS.len() + 1]);
+    static SOURCES: RefCell<Vec<(Vec<Rc<str>>, bool)>> = RefCell::new(vec![Default::default(); TMUX_HOSTS.len() + 1]);
 }
+
+/// The local server's default socket (tmux's own path rule): while it's missing there is no server,
+/// and no `tmux` needs to run to say so.
+static SOCKET: LazyLock<String> = LazyLock::new(|| {
+    let dir = std::env::var("TMUX_TMPDIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/tmp".into());
+    format!("{}/tmux-{}/default", dir.trim_end_matches('/'), unsafe { libc::getuid() })
+});
+
+/// ssh multiplexing private to these queries: the first opens a master lingering 10 minutes, later
+/// ones reuse it (no handshake). Not in ssh config: an interactive ssh riding a master would lose its
+/// tty-only RemoteForwards. `-E`: the detached master logs nowhere. No runtime dir: no multiplexing.
+static CONTROL_PATH: LazyLock<Option<String>> = LazyLock::new(|| crate::lib::xdg::runtime_dir().map(|d| format!("ControlPath={d}/flurry-ssh-%C")));
 
 fn host(i: usize) -> Option<&'static str> {
     i.checked_sub(1).map(|h| TMUX_HOSTS[h])
 }
 
-/// Re-lists every source not already being queried; `changed` runs when one's list changes.
-pub fn refresh(changed: fn()) {
+async fn list(host: Option<&'static str>) -> Vec<Rc<str>> {
+    let out = match host {
+        None if !std::fs::symlink_metadata(&*SOCKET).is_ok_and(|m| m.file_type().is_socket()) => None,
+        None => output(&["tmux", "list-sessions", "-F", "#{session_name}"], None).await,
+        // BatchMode: a key whose passphrase isn't in the agent yet fails instead of prompting
+        Some(h) => {
+            let mut argv = Vec::with_capacity(16);
+            argv.extend(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]);
+            if let Some(p) = &*CONTROL_PATH {
+                argv.extend(["-o", "ControlMaster=auto", "-o", p, "-o", "ControlPersist=10m", "-E", "/dev/null"]);
+            }
+            argv.extend([h, "tmux list-sessions -F '#{session_name}'"]);
+            output(&argv, None).await
+        }
+    };
+    // no server, tmux missing, host unreachable: no sessions
+    out.filter(|o| o.code == 0).map(|o| o.stdout.lines().map(Rc::from).collect()).unwrap_or_default()
+}
+
+/// Re-lists every source not already being queried; `changed` (non-capturing) runs once on idle
+/// after lists changed, however many replies landed in the same loop pass.
+pub fn refresh<F: FnOnce() + Copy + 'static>(changed: F) {
     for i in 0..=TMUX_HOSTS.len() {
         if SOURCES.with(|s| std::mem::replace(&mut s.borrow_mut()[i].1, true)) {
             continue;
         }
         runtime::spawn(async move {
-            let out = match host(i) {
-                None => output(&["tmux", "list-sessions", "-F", "#{session_name}"], None).await,
-                // BatchMode: a key whose passphrase isn't in the agent yet fails instead of prompting
-                Some(h) => {
-                    let mut argv = vec!["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"];
-                    // multiplexing private to these queries: the first opens a master lingering 10 minutes,
-                    // later ones reuse it (no handshake). Not in ssh config: an interactive ssh riding a
-                    // master would lose its tty-only RemoteForwards. -E: the detached master logs nowhere.
-                    let path = crate::lib::xdg::runtime_dir().map(|d| format!("ControlPath={d}/flurry-ssh-%C"));
-                    if let Some(p) = &path {
-                        argv.extend(["-o", "ControlMaster=auto", "-o", p, "-o", "ControlPersist=10m", "-E", "/dev/null"]);
-                    }
-                    argv.extend([h, "tmux list-sessions -F '#{session_name}'"]);
-                    output(&argv, None).await
-                }
-            };
-            // no server, tmux missing, host unreachable: no sessions
-            let names: Vec<String> = out.filter(|o| o.code == 0).map(|o| o.stdout.lines().map(Into::into).collect()).unwrap_or_default();
+            let names = list(host(i)).await;
             let diff = SOURCES.with(|s| {
                 let s = &mut s.borrow_mut()[i];
                 s.1 = false;
@@ -57,28 +75,25 @@ pub fn refresh(changed: fn()) {
                 }
             });
             if diff {
-                changed();
+                runtime::idle_once(changed);
             }
         });
     }
 }
 
-/// Matches scored like apps: the name counts 4x, the host ("tmux" locally) once.
-pub fn query(term: &str) -> Vec<(i32, Session)> {
+/// Hands each match to `hit`, scored like apps: the name counts 4x, the host ("tmux" locally) once.
+pub fn query(term: &str, mut hit: impl FnMut(i32, Session)) {
     SOURCES.with(|s| {
-        let s = s.borrow();
-        let mut hits = Vec::new();
-        for (i, (names, _)) in s.iter().enumerate() {
+        for (i, (names, _)) in s.borrow().iter().enumerate().filter(|(_, (n, _))| !n.is_empty()) {
             let host = host(i);
             let h = fuzzy(term, host.unwrap_or("tmux"));
             for n in names {
                 let score = fuzzy(term, n) * 4 + h;
                 if score > 0 {
-                    hits.push((score, Session { host, name: n.clone() }));
+                    hit(score, Session { host, name: n.clone() });
                 }
             }
         }
-        hits
     })
 }
 
@@ -86,7 +101,8 @@ pub fn query(term: &str) -> Vec<(i32, Session)> {
 /// so a passphrase is asked in the terminal.
 pub fn attach(s: &Session) {
     let tmux = ["tmux".into(), "attach".into(), "-t".into(), format!("={}", s.name)];
-    let mut argv: Vec<String> = TERMINAL.iter().map(|a| a.to_string()).collect();
+    let mut argv: Vec<String> = Vec::with_capacity(TERMINAL.len() + 4);
+    argv.extend(TERMINAL.iter().map(|a| a.to_string()));
     match s.host {
         None => argv.extend(tmux),
         Some(h) => argv.extend(["ssh".into(), "-t".into(), h.into(), shell_line(&tmux)]),
