@@ -412,6 +412,8 @@ fn prepare_unlock() {
 }
 
 const FPRINT_BACKOFF_MIN: u64 = 250;
+/// how long after a wake the reader's bad scans and mismatches are ignored
+const RESUME_NOISE: Duration = Duration::from_millis(1500);
 const FPRINT_BACKOFF_MAX: u64 = 60_000;
 
 fn next_fprint_backoff(ms: u64) -> u64 {
@@ -426,12 +428,18 @@ struct Fprint {
     /// next delay after a failure (no reader, device busy or resuming, fprintd gone...)
     backoff: Cell<u64>,
     wait: RefCell<Option<Timer>>,
+    /// when the system last woke: a reader just resumed reports a spurious bad scan or mismatch
+    woke: Cell<Option<Instant>>,
 }
 
 impl Fprint {
     /// verifying while locked and awake (a suspend cancels the verify), up to MAX_FAILURES mismatches
     fn wanted(&self) -> bool {
         is_locked() && !sleeping().peek() && self.mismatches.get() < MAX_FAILURES
+    }
+
+    fn resuming(&self) -> bool {
+        self.woke.get().is_some_and(|t| t.elapsed() < RESUME_NOISE)
     }
 
     fn stop_waiting(&self) {
@@ -454,6 +462,12 @@ impl Fprint {
             fprintd::Event::Listening => {
                 self.backoff.set(FPRINT_BACKOFF_MIN);
                 fprint_ready().set(true);
+            }
+            // resume noise: no flash, no count, the verify goes on (a match still unlocks at once)
+            fprintd::Event::BadScan | fprintd::Event::NoMatch if self.resuming() => {
+                if ev == fprintd::Event::NoMatch {
+                    self.reader.again();
+                }
             }
             fprintd::Event::BadScan => self.flash(),
             fprintd::Event::NoMatch => {
@@ -540,6 +554,7 @@ pub fn start() {
             flash: RefCell::default(),
             backoff: Cell::new(FPRINT_BACKOFF_MIN),
             wait: RefCell::default(),
+            woke: Cell::new(None),
         });
         FPRINT.with(|s| *s.borrow_mut() = Some(f.clone()));
         // locked before fprintd answered (a restarted shell relocking)
@@ -580,6 +595,7 @@ pub fn start() {
         entry().borrow_mut().set_text(""); // nor with stray keys typed before
         // released before the suspend cancels the verify, verifying again on wake
         if let Some(f) = FPRINT.with(|f| f.borrow().clone()) {
+            f.woke.set((!sleeping().peek()).then(Instant::now));
             f.sync();
         }
         if !sleeping().peek() {
