@@ -11,7 +11,7 @@ let unwrapped = rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
   };
   # fetchCargoVendor (not cargoLock) so the mozjs workaround below finds $cargoDepsCopy
-  cargoHash = "sha256-7pbkBokegpMNhX08lRUaPIxnGlVAMKMGGXERMRwONHQ=";
+  cargoHash = "sha256-BbD1tpuaKXoDP8RuVYPzdpxy7TZ2/sZJYAZPzMubgGg=";
 
   nativeBuildInputs = servo.nativeBuildInputs;
   buildInputs = servo.buildInputs ++ [ libxkbcommon ];
