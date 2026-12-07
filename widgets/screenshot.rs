@@ -1,4 +1,4 @@
-// Screenshot: every output frozen (its screencopy shown as an overlay's buffer) under a tint,
+// Screenshot (and color picker): every output frozen (its screencopy shown as an overlay's buffer) under a tint,
 // drag a region, or click or press Space for the whole monitor; PNG to the clipboard. Esc or any
 // other button cancels. The tint and the selection are viewport-stretched single pixels: dragging
 // moves subsurfaces and paints nothing.
@@ -36,10 +36,12 @@ thread_local! {
     static QUEUED: Cell<bool> = const { Cell::new(false) };
     /// bumped per session: a closed one's late captures are dropped
     static SESSION: Cell<u32> = const { Cell::new(0) };
+    /// color picker: no tint, a left press copies the hex under it
+    static PICK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// One session at a time: a press while one runs does nothing.
-pub fn screenshot() {
+pub fn screenshot(pick: bool) {
     if SHOTS.with(|s| !s.borrow().is_empty()) {
         return;
     }
@@ -59,7 +61,7 @@ pub fn screenshot() {
             s.on_pointer(move |ev| pointer(i, ev));
             s.on_key(|k| match k.sym {
                 xkbcommon::xkb::Keysym::Escape => close(),
-                xkbcommon::xkb::Keysym::space => take(HOVER.get(), None),
+                xkbcommon::xkb::Keysym::space if !PICK.get() => take(HOVER.get(), None),
                 _ => {}
             });
             s.on_closed(close);
@@ -69,6 +71,7 @@ pub fn screenshot() {
     SHOTS.with(|s| *s.borrow_mut() = shots);
     DRAG.set(None);
     HOVER.set(0);
+    PICK.set(pick);
     let session = SESSION.get().wrapping_add(1);
     SESSION.set(session);
     let left = Rc::new(Cell::new(outs.len()));
@@ -107,6 +110,10 @@ fn freeze() {
         return close();
     }
     for s in ready {
+        if PICK.get() {
+            s.release();
+            continue;
+        }
         if s.size().0 > 0 {
             s.set_rects(&rects(s.size(), None));
         } else {
@@ -196,6 +203,7 @@ fn pointer(i: usize, ev: PointerEvent) {
                 queue_selection();
             }
         }
+        PointerEvent::Button { x, y, left: true, pressed: true } if PICK.get() => pick(i, x, y),
         PointerEvent::Button { x, y, left: true, pressed: true } => {
             DRAG.set(Some((i, (x, y), (x, y))));
             queue_selection();
@@ -257,4 +265,26 @@ fn encode(src: &[u8], (iw, ih): (u32, u32), bgr: bool, y_invert: bool, (sw, sh):
             px.for_each(|(o, p)| *o = [p[0], p[1], p[2]]);
         }
     }))
+}
+
+/// Output `i`'s frozen pixel under logical (x, y) as `#rrggbb` to the clipboard, on the press.
+fn pick(i: usize, x: f64, y: f64) {
+    let hex = SHOTS.with(|s| {
+        let s = s.borrow();
+        let shot = s.get(i)?;
+        let Capture { image, bgr, y_invert } = shot.cap.as_ref()?;
+        let (sw, sh) = shot.surface.size();
+        let (iw, ih) = (image.width, image.height);
+        let px = ((x * iw as f64 / sw.max(1) as f64) as u32).min(iw.checked_sub(1)?);
+        let py = ((y * ih as f64 / sh.max(1) as f64) as u32).min(ih.checked_sub(1)?);
+        let row = if *y_invert { ih - 1 - py } else { py };
+        let at = (row * iw + px) as usize * 4;
+        let p = image.pixmap().data().get(at..at + 3)?;
+        let (r, g, b) = if *bgr { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
+        Some(format!("#{r:02x}{g:02x}{b:02x}"))
+    });
+    close();
+    if let Some(hex) = hex {
+        crate::lib::clipboard::copy(&hex);
+    }
 }

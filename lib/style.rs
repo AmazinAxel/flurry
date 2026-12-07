@@ -19,6 +19,10 @@ pub fn blue1() -> Color { hex(0xb5d2d9) }
 pub fn blue2() -> Color { hex(0x81a1c1) }
 pub fn blue3() -> Color { hex(0x5e81ac) }
 pub fn blue4() -> Color { hex(0x8fbcbb) }
+/// White at 70%: every text entry's text and placeholder (Graphite entry, cabin.css `input`)
+pub fn entry_text() -> Color { rgba(255, 255, 255, 0.7) }
+/// White at 4%: button and entry fill (cabin.css --glass)
+pub fn glass() -> Color { rgba(255, 255, 255, 0.04) }
 /// White at 11% (0x1c): the faint ring of anything over an image (cabin.css --edge). Plain widgets use dark4
 pub fn edge() -> Color { rgba(255, 255, 255, 0x1c as f32 / 255.0) }
 /// dark1 at 60% over a wallpaper (cabin.css --tint): light text keeps WCAG contrast on any image
@@ -90,7 +94,7 @@ pub fn widget_background(base: &Style) -> Style {
 /// Graphite `button` (border from style.css, square corners from `* { border-radius: 0 }`)
 pub fn button(base: &Style) -> Style {
     let mut s = Style {
-        background: Some(rgba(255, 255, 255, 0.04)),
+        background: Some(glass()),
         padding: Sides::all(SPACE_M),
         min_height: 16.0, // a 16px icon's button comes out square
         min_width: 16.0,

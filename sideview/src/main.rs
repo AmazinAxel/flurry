@@ -218,6 +218,20 @@ impl ClipboardDelegate for Clipboard {
 
 impl WebViewDelegate for Frame {
     fn show_console_message(&self, webview: WebView, _: ConsoleLogLevel, message: String) {
+        // \u{2}<base64 PNG>: a page copying an image (Servo has no clipboard.write). Only right
+        // after input there (5 s: the page encodes the PNG first), PNG only, 32 MB cap; offered
+        // as image/png as-is (no decode), served by wl-clipboard-rs's own thread.
+        if let Some(b64) = message.strip_prefix('\u{2}') {
+            let recent = self.shared.input_at.get().is_some_and(|(i, at)| i == webview.id() && at.elapsed() < Duration::from_secs(5));
+            if recent && b64.len() <= 32 << 20
+                && let Ok(png) = BASE64_STANDARD.decode(b64)
+                && png.starts_with(b"\x89PNG\r\n\x1a\n")
+            {
+                use wl_clipboard_rs::copy::{MimeType, Options, Source};
+                let _ = Options::new().copy(Source::Bytes(png.into()), MimeType::Specific("image/png".into()));
+            }
+            return;
+        }
         if let Some(m) = message.strip_prefix('\u{1}')
             && self.claude_url.is_some()
             && webview.url() == self.claude_url

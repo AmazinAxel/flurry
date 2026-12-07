@@ -25,6 +25,7 @@ pub struct SearchSpec<T> {
 pub fn search_entry(base: &Style, entry: &EntryRef) -> Node {
     let mut s = crate::lib::backgroundSection::header_style(base);
     s.font.size = 24.0;
+    s.color = entry_text();
     s.padding = Sides::trbl(0.0, SPACE_M, 0.0, SPACE_L);
     s.min_height = 36.0;
     Node::hbox(s.clone(), 0.0, vec![entry::text_node(entry, s.inherit(), look(&s, true))]).focusable("entry")
@@ -40,10 +41,10 @@ pub fn plain_entry_bordered(base: &Style, e: &EntryRef, id: &'static str, border
     let mut s = base.inherit();
     s.min_height = 36.0;
     s.padding = Sides::vh(0.0, SPACE_M);
-    s.background = Some(rgba(255, 255, 255, 0.04));
+    s.background = Some(glass());
     s = s.border(Sides::all(BORDER), border);
     // Graphite entry text; :focus-within never matches (GTK does not consider layer windows active)
-    s.color = rgba(255, 255, 255, 0.7);
+    s.color = entry_text();
     Node::hbox(s.clone(), 0.0, vec![entry::text_node(e, s.inherit(), look(&s, focused))]).focusable(id).expand(true, false)
 }
 

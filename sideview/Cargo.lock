@@ -1619,6 +1619,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "wl-clipboard-rs",
  "xkbcommon",
 ]
 

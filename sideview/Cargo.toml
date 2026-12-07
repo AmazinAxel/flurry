@@ -23,6 +23,8 @@ dpi = "0.1"
 base64 = "0.22"
 # what Servo's own clipboard uses (no extra build), behind our ClipboardDelegate
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+# offers a page's copied PNG as image/png (arboard's dependency already; no image decode)
+wl-clipboard-rs = "0.9"
 
 [profile.dev.package."*"]
 opt-level = 2

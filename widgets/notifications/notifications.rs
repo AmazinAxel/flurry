@@ -90,7 +90,7 @@ fn item(base: &Style, n: &Notification) -> Node {
         kids.push(Node::hbox(s, SPACE_S, buttons));
     }
     // less on top: the line box already adds space over the text
-    Node::vbox(card, 0.0, vec![Node::hbox(Style { padding: Sides::trbl(SPACE_L - SPACE_S, SPACE_L, SPACE_L, SPACE_L), ..base.inherit() }, 0.0, vec![Node::vbox(base.inherit(), SPACE_S, kids)])])
+    Node::vbox(card, 0.0, vec![Node::hbox(Style { padding: Sides::trbl(SPACE_L - SPACE_S, SPACE_L, SPACE_L - SPACE_S, SPACE_L), ..base.inherit() }, 0.0, vec![Node::vbox(base.inherit(), SPACE_S, kids)])])
 }
 
 pub fn notifications() {

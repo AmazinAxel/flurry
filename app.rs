@@ -64,7 +64,8 @@ fn request(cmd: &str, arg: Option<&str>) {
         }
         "dim" => lib::colorScheme::toggle_dim(),
         "theme" => lib::colorScheme::toggle_theme(),
-        "screenshot" => widgets::screenshot::screenshot(),
+        "screenshot" => widgets::screenshot::screenshot(false),
+        "colorPicker" => widgets::screenshot::screenshot(true),
         "terminal" => lib::sway::open_terminal(),
         // + | - | move+ | move-
         "workspace" => {

@@ -195,7 +195,9 @@ Ink coverage (filled area in square units; `cargo test sizes -- --nocapture` pri
 to 132. Solid objects: phone 132, battery-full 128, vpn 121, lock 120, keyboard 116, pause 112, mouse 110,
 speaker 104, headphones 104, wired 104. Glyphs and shaped objects: volume 66 to 82, mic 84, mic-off
 78, bluetooth 73 (on: 82), play 70.5, refresh 67, bell-off 66, brightness 62 to 64, Wi-Fi 60 to 61.
-A new solid object MUST land in 100 to 132, a new glyph or shaped object in 60 to 85.
+A new solid object MUST land in 100 to 132, a new glyph or shaped object in 60 to 85. Sole floor
+below 60: a glyph that is nothing but 2-thick lines at its full class size can't get heavier without
+breaking rule 6 or 24, so it lands where those put it (plus: 14×14 cross, 52).
 
 ## 9. SVG output
 
