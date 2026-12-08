@@ -1,8 +1,8 @@
 use crate::lib::battery::battery;
 use crate::lib::bluetooth::bt;
-use crate::lib::{iwd, wired};
 use crate::lib::streamingMode::streaming_mode;
 use crate::lib::style::*;
+use crate::lib::{iwd, wired};
 use crate::ui::node::{Align, Node, Style, alpha};
 
 /// Icon for the iwd station state.
@@ -48,13 +48,17 @@ pub fn status(base: &Style) -> Node {
     let rec = Node::hbox(rec, 0.0, vec![]).size(18.0, 18.0).align(Align::Center, Align::Center).expand(true, false);
 
     // one evenly spaced column, centered on the row whatever is shown
-    Node::vbox(base.inherit(), SPACE_M, vec![
-        Node::hbox(base.inherit(), 0.0, vec![rec]).size(ICON, ICON).show(crate::widgets::record::service::is_rec().peek()),
-        battery_percent(base),
-        // a wired link carries the traffic over Wi-Fi
-        img(base, if wired::online().peek() { wired::WIRED_ICON } else { iwd::state().with(|s| icon_for(s)) }),
-        img(base, "bluetooth-on").show(bt().with(|b| b.powered())),
-        img(base, "bell-off").show(streaming_mode().peek()),
-    ])
+    Node::vbox(
+        base.inherit(),
+        SPACE_M,
+        vec![
+            Node::hbox(base.inherit(), 0.0, vec![rec]).size(ICON, ICON).show(crate::widgets::record::service::is_rec().peek()),
+            battery_percent(base),
+            // a wired link carries the traffic over Wi-Fi
+            img(base, if wired::online().peek() { wired::WIRED_ICON } else { iwd::state().with(|s| icon_for(s)) }),
+            img(base, "bluetooth-on").show(bt().with(|b| b.powered())),
+            img(base, "bell-off").show(streaming_mode().peek()),
+        ],
+    )
     .align(Align::Center, Align::Center)
 }

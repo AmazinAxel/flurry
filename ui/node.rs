@@ -150,21 +150,41 @@ pub struct LabelSpec {
 }
 
 pub enum Kind {
-    Box { vertical: bool, spacing: f32 },
+    Box {
+        vertical: bool,
+        spacing: f32,
+    },
     /// First child is the main child, the rest are overlays positioned by their own align
     Overlay,
     Label(LabelSpec),
-    Icon { name: &'static str, size: f32 },
+    Icon {
+        name: &'static str,
+        size: f32,
+    },
     /// Pre-rendered pixmap (wallpaper crop, thumbnails), drawn scaled into the content box
     /// `density`: pixmap pixels per logical pixel of its natural size (pre-scaled thumbnails)
-    Picture { pixmap: Img, cover: bool, blur: f32, density: f32 },
+    Picture {
+        pixmap: Img,
+        cover: bool,
+        blur: f32,
+        density: f32,
+    },
     /// Arbitrary paint into the content box, with a fixed natural size
     /// `key` identifies what `paint` draws (None: repainted every frame)
-    Custom { width: f32, height: f32, key: Option<u64>, paint: Rc<dyn Fn(&mut PixmapMut, Rect, Transform)> },
+    Custom {
+        width: f32,
+        height: f32,
+        key: Option<u64>,
+        paint: Rc<dyn Fn(&mut PixmapMut, Rect, Transform)>,
+    },
     /// Clips its child to `max_height`, keeping the child's `center`th child centered in the view
     /// as far as the content's ends allow
     /// `offset`: how far layout moved the child (logical px, filled in by layout)
-    Scroll { max_height: f32, center: Option<usize>, offset: f32 },
+    Scroll {
+        max_height: f32,
+        center: Option<usize>,
+        offset: f32,
+    },
 }
 
 /// One node's own paint, for damage tracking.
@@ -266,15 +286,7 @@ impl Node {
         Self::overlay(style, vec![content, bar.align(Align::Fill, Align::End)])
     }
     pub fn label(style: Style, text: impl Into<String>) -> Self {
-        let spec = LabelSpec {
-            text: text.into(),
-            xalign: 0.5,
-            wrap: false,
-            ellipsize: false,
-            max_width_chars: None,
-            line_height: None,
-            max_lines: None,
-        };
+        let spec = LabelSpec { text: text.into(), xalign: 0.5, wrap: false, ellipsize: false, max_width_chars: None, line_height: None, max_lines: None };
         Self::new(Kind::Label(spec), style)
     }
     pub fn icon(style: Style, name: &'static str, size: f32) -> Self {
@@ -665,13 +677,7 @@ impl Node {
         let b = self.style.border;
         let p = self.style.padding;
         let r = self.rect;
-        Rect::from_xywh(
-            r.x() + b.left + p.left,
-            r.y() + b.top + p.top,
-            (r.width() - self.frame_h()).max(0.0),
-            (r.height() - self.frame_v()).max(0.0),
-        )
-        .unwrap_or(r)
+        Rect::from_xywh(r.x() + b.left + p.left, r.y() + b.top + p.top, (r.width() - self.frame_h()).max(0.0), (r.height() - self.frame_v()).max(0.0)).unwrap_or(r)
     }
 
     /// Bounding box of everything painted, shadows and outlines included (None: paints nothing).
@@ -1169,7 +1175,8 @@ pub(crate) fn blurred(pm: &mut PixmapMut, bounds: Rect, radius: f32, color: Colo
     let (ox, oy) = ((dev.left() - pad).floor(), (dev.top() - pad).floor());
     let (w, h) = ((dev.width() + pad * 2.0).ceil() as u32 + 1, (dev.height() + pad * 2.0).ceil() as u32 + 1);
     let c = color.to_color_u8();
-    let key = hash(&(content, w, h, (dev.left() - ox).to_bits(), (dev.top() - oy).to_bits(), radius.to_bits(), scale.to_bits(), [c.red(), c.green(), c.blue(), c.alpha()]));
+    let key =
+        hash(&(content, w, h, (dev.left() - ox).to_bits(), (dev.top() - oy).to_bits(), radius.to_bits(), scale.to_bits(), [c.red(), c.green(), c.blue(), c.alpha()]));
     let layer = match SHADOWS.with(|s| s.borrow_mut().get(key)) {
         Some(l) => l,
         None => {
@@ -1435,10 +1442,15 @@ pub fn trim_caches() {
     BLURRED.with(|b| {
         let mut b = b.borrow_mut();
         let mut kept = 0;
-        let mut sources: Vec<_> = b.sources.drain(..).rev().take_while(|s| {
-            kept += s.1.0.data().len();
-            kept <= KEPT_SOURCES
-        }).collect();
+        let mut sources: Vec<_> = b
+            .sources
+            .drain(..)
+            .rev()
+            .take_while(|s| {
+                kept += s.1.0.data().len();
+                kept <= KEPT_SOURCES
+            })
+            .collect();
         sources.reverse();
         *b = Blurred { img: b.img, sources, ..Blurred::default() };
     });
@@ -1591,7 +1603,6 @@ impl Img {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

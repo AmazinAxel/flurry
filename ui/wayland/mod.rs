@@ -188,9 +188,7 @@ pub fn connect() -> bool {
         qh: qh.clone(),
     };
     let locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().filter_map(std::env::var_os).find(|v| !v.is_empty()).unwrap_or_else(|| "C".into());
-    c0.compose = compose::Table::new_from_locale(&c0.xkb_ctx, &locale, compose::COMPILE_NO_FLAGS)
-        .ok()
-        .map(|t| compose::State::new(&t, compose::STATE_NO_FLAGS));
+    c0.compose = compose::Table::new_from_locale(&c0.xkb_ctx, &locale, compose::COMPILE_NO_FLAGS).ok().map(|t| compose::State::new(&t, compose::STATE_NO_FLAGS));
     globals.contents().with_list(|list| {
         for g in list.iter().filter(|g| g.interface == "wl_output") {
             let wl: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), &qh, g.name);
@@ -315,8 +313,7 @@ fn handle(ev: Ev) {
         }
         Ev::OutputGone(o) => {
             // its lock surfaces die with it (alive() false), so a replug gets fresh ones
-            let gone: Vec<Rc<Inner>> =
-                SURFACES.with(|m| m.borrow().values().filter_map(Weak::upgrade).filter(|s| s.output.as_ref() == Some(&o)).collect());
+            let gone: Vec<Rc<Inner>> = SURFACES.with(|m| m.borrow().values().filter_map(Weak::upgrade).filter(|s| s.output.as_ref() == Some(&o)).collect());
             for s in gone {
                 s.destroy_role();
             }

@@ -1,4 +1,4 @@
-// Desktop entries + fuzzy query.
+// Desktop entries + name-prefix query.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -48,7 +48,8 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>, seen: &mut Ha
         let is_dir = e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && p.is_dir()));
         if is_dir {
             walk(base, &p, out, seen, ino);
-        } else if p.extension().is_some_and(|x| x == "desktop") && p.is_file() /* a FIFO would block the read */ {
+        } else if p.extension().is_some_and(|x| x == "desktop") && p.is_file() {
+            // is_file: a FIFO would block the read
             let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('/', "-");
             out.push((rel, p));
         }
@@ -164,78 +165,21 @@ fn scan() -> (Vec<App>, Option<OwnedFd>) {
     (apps, ino)
 }
 
-/// GNOME Shell's fuzzy score; -10 when `pattern` doesn't match (or is empty).
-pub fn fuzzy(pattern: &str, s: &str) -> i32 {
-    let (pattern, s) = (pattern.as_bytes(), s.as_bytes());
-    match best_match(pattern, s).filter(|_| s.len() >= pattern.len()) {
-        Some(score) => 100 + score - (s.len() - pattern.len()) as i32,
-        None => -10,
-    }
+/// Whether `s` starts with `prefix`, ASCII case-insensitively.
+pub fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.as_bytes().get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
-/// Character boundary bonus: lower->Upper, or an alphanumeric after anything else.
-fn bonus(cur: u8, prev: u8) -> i32 {
-    let mut score = 0;
-    if cur.is_ascii_uppercase() && prev.is_ascii_lowercase() {
-        score += 30;
+/// The first `limit` apps whose name starts with `term`, shortest name first (ties keep scan order).
+pub fn query(term: &str, limit: usize) -> Vec<App> {
+    if term.is_empty() {
+        return vec![];
     }
-    if cur.is_ascii_alphanumeric() && !prev.is_ascii_alphanumeric() {
-        score += 30;
-    }
-    score
-}
-
-/// The best sum of per-character scores over every way of matching `pattern` in order (the
-/// GNOME Shell recursive matcher, as an O(n·m) DP). After the first character, a match right
-/// where the previous one left off gets +15, and its boundary bonus sees no previous character.
-/// `Option`'s order (None below any Some) makes `max` the best of either.
-fn best_match(pattern: &[u8], s: &[u8]) -> Option<i32> {
-    let (&first, tail) = pattern.split_first()?;
-    let n = s.len();
-    let eq = |c: u8, p: u8| c.eq_ignore_ascii_case(&p);
-    let prev = |j: usize| if j > 0 { s[j - 1] } else { 0 };
-    // next[st]: best score of the rest of the pattern within s[st..]
-    let mut next: Vec<Option<i32>> = vec![Some(0); n + 1];
-    let mut cur = vec![None; n + 1];
-    for &p in tail.iter().rev() {
-        cur[n] = None;
-        // best over matches at j > st (a jump: the real previous character counts)
-        let mut later: Option<i32> = None;
-        for st in (0..n).rev() {
-            let rest = if eq(s[st], p) { next[st + 1] } else { None };
-            cur[st] = rest.map(|v| v + 15 + bonus(s[st], 0)).max(later);
-            later = later.max(rest.map(|v| v + bonus(s[st], prev(st))));
-        }
-        std::mem::swap(&mut next, &mut cur);
-    }
-    let mut best = None;
-    for j in 0..n {
-        if eq(s[j], first)
-            && let Some(v) = next[j + 1]
-        {
-            let c = if j > 0 { bonus(s[j], s[j - 1]) } else { 15 };
-            best = best.max(Some(v + c + (-5 * j as i32).max(-15)));
-        }
-    }
-    best
-}
-
-/// Twice GNOME's name*2 + executable*0.5 + keywords*0.5 (integral), the program scored by its file
-/// name: a /nix/store hash in its path would match anything.
-fn score(term: &str, a: &App) -> i32 {
-    let program = a.executable.split_whitespace().next().unwrap_or_default();
-    let program = program.rsplit('/').next().unwrap_or_default();
-    let kw = a.keywords.iter().map(|k| fuzzy(term, k)).fold(0, i32::max);
-    fuzzy(term, &a.name) * 4 + fuzzy(term, program) + kw
-}
-
-/// The best `limit` matches with their scores, best first.
-pub fn fuzzy_query(term: &str, limit: usize) -> Vec<(i32, App)> {
     APPS.with(|a| {
         let apps = a.borrow();
-        let mut hits: Vec<(i32, &App)> = apps.iter().map(|a| (score(term, a), a)).filter(|(s, _)| *s > 0).collect();
-        hits.sort_by_key(|h| std::cmp::Reverse(h.0)); // stable: ties keep scan order
-        hits.into_iter().take(limit).map(|(s, a)| (s, a.clone())).collect()
+        let mut hits: Vec<&App> = apps.iter().filter(|a| starts_with_ci(&a.name, term)).collect();
+        hits.sort_by_key(|a| a.name.len());
+        hits.into_iter().take(limit).cloned().collect()
     })
 }
 
@@ -351,47 +295,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fuzzy_prefers_prefix_and_separators() {
-        assert!(fuzzy("fo", "Foot") > fuzzy("fo", "Info Tool"));
-        assert_eq!(fuzzy("zz", "Foot"), -10);
-        assert_eq!(fuzzy("", "x"), -10);
-    }
-
-    /// the original recursive matcher: the DP must score exactly like it
-    fn recurse(pattern: &[u8], s: &[u8], score: i32, first: bool) -> Option<i32> {
-        if pattern.is_empty() {
-            return Some(score);
-        }
-        let mut best: Option<i32> = None;
-        let mut offset = 0;
-        while let Some(i) = s[offset..].iter().position(|c| c.eq_ignore_ascii_case(&pattern[0])) {
-            offset += i;
-            let jump = if first { (-5 * offset as i32).max(-15) } else { 0 };
-            let c = match (first, offset) {
-                (true, 0) => 15,
-                (false, 0) => 15 + bonus(s[0], 0),
-                _ => bonus(s[offset], s[offset - 1]),
-            } + jump;
-            let Some(sub) = recurse(&pattern[1..], &s[offset + 1..], c, false) else { break };
-            best = best.max(Some(sub));
-            offset += 1;
-        }
-        best.map(|b| score + b)
-    }
-
-    #[test]
-    fn dp_matches_recursive_scores() {
-        let words = ["Foot", "Info Tool", "fooBar foo", "GNOME Terminal", "aaaa", "a-b_c d", "xFxOxO", "Firefox Web Browser", "f"];
-        let pats = ["f", "fo", "foo", "aa", "ter", "bc", "fx", "ob", "zz", "FOO", "web"];
-        for w in words {
-            for p in pats {
-                let want = if w.len() < p.len() { None } else { recurse(p.as_bytes(), w.as_bytes(), 0, true) };
-                assert_eq!(best_match(p.as_bytes(), w.as_bytes()).filter(|_| w.len() >= p.len()), want, "{p} in {w}");
-            }
-        }
-    }
-
-    #[test]
     fn desktop_entry_filters() {
         let d = vec!["sway".to_string()];
         assert!(parse("[Desktop Entry]\nName=A\nExec=a\nNoDisplay=true\n", &d).is_none());
@@ -413,10 +316,10 @@ mod tests {
     }
 
     #[test]
-    fn single_letter_query_filters() {
+    fn query_matches_name_prefix() {
         let app = |n: &str| App { name: n.into(), ..Default::default() };
-        APPS.with(|a| *a.borrow_mut() = vec![app("Zed"), app("Foot"), app("Info")]);
-        let names: Vec<String> = fuzzy_query("f", 5).into_iter().map(|(_, a)| a.name).collect();
-        assert_eq!(names, ["Foot", "Info"]);
+        APPS.with(|a| *a.borrow_mut() = vec![app("Zed"), app("Foot Server"), app("Info"), app("foot")]);
+        let names: Vec<String> = query("f", 5).into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["foot", "Foot Server"]);
     }
 }

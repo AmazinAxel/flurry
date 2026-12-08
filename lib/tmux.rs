@@ -5,7 +5,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use crate::lib::apps::{fuzzy, launch, shell_line};
+use crate::lib::apps::{launch, shell_line, starts_with_ci};
 use crate::lib::process::output;
 use crate::settings::{TERMINAL, TMUX_HOSTS};
 use crate::ui::runtime;
@@ -81,17 +81,12 @@ pub fn refresh<F: FnOnce() + Copy + 'static>(changed: F) {
     }
 }
 
-/// Hands each match to `hit`, scored like apps: the name counts 4x, the host ("tmux" locally) once.
-pub fn query(term: &str, mut hit: impl FnMut(i32, Session)) {
+/// Hands each session whose name starts with `term` to `hit`.
+pub fn query(term: &str, mut hit: impl FnMut(Session)) {
     SOURCES.with(|s| {
         for (i, (names, _)) in s.borrow().iter().enumerate().filter(|(_, (n, _))| !n.is_empty()) {
-            let host = host(i);
-            let h = fuzzy(term, host.unwrap_or("tmux"));
-            for n in names {
-                let score = fuzzy(term, n) * 4 + h;
-                if score > 0 {
-                    hit(score, Session { host, name: n.clone() });
-                }
+            for n in names.iter().filter(|n| starts_with_ci(n, term)) {
+                hit(Session { host: host(i), name: n.clone() });
             }
         }
     })

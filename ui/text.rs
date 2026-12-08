@@ -62,8 +62,7 @@ mod ffi {
 
     pub type MoveFn = extern "C" fn(*mut hb_draw_funcs, *mut c_void, *mut c_void, f32, f32, *mut c_void);
     pub type QuadFn = extern "C" fn(*mut hb_draw_funcs, *mut c_void, *mut c_void, f32, f32, f32, f32, *mut c_void);
-    pub type CubicFn =
-        extern "C" fn(*mut hb_draw_funcs, *mut c_void, *mut c_void, f32, f32, f32, f32, f32, f32, *mut c_void);
+    pub type CubicFn = extern "C" fn(*mut hb_draw_funcs, *mut c_void, *mut c_void, f32, f32, f32, f32, f32, f32, *mut c_void);
     pub type CloseFn = extern "C" fn(*mut hb_draw_funcs, *mut c_void, *mut c_void, *mut c_void);
 
     pub const HB_DIRECTION_LTR: c_uint = 4;
@@ -202,10 +201,7 @@ extern "C" fn quad_to(_: *mut hb_draw_funcs, d: *mut c_void, _: *mut c_void, cx:
     unsafe { &mut *d.cast::<PathBuilder>() }.quad_to(cx, -cy, x, -y);
 }
 #[allow(clippy::too_many_arguments)]
-extern "C" fn cubic_to(
-    _: *mut hb_draw_funcs, d: *mut c_void, _: *mut c_void, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32,
-    _: *mut c_void,
-) {
+extern "C" fn cubic_to(_: *mut hb_draw_funcs, d: *mut c_void, _: *mut c_void, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32, _: *mut c_void) {
     unsafe { &mut *d.cast::<PathBuilder>() }.cubic_to(ax, -ay, bx, -by, x, -y);
 }
 extern "C" fn close(_: *mut hb_draw_funcs, d: *mut c_void, _: *mut c_void, _: *mut c_void) {
@@ -278,7 +274,12 @@ fn family(name: &'static str, weight: i32) -> Rc<Family> {
     let rows = font_rows().iter().filter(|r| r.0 == name);
     let nearest = rows.clone().map(|r| r.1).min_by_key(|w| (w - weight).abs());
     // the CSS weight fc_weight came from
-    let wght = match weight { ..=80 => 400.0, 81..=100 => 500.0, 101..=180 => 600.0, _ => 700.0 };
+    let wght = match weight {
+        ..=80 => 400.0,
+        81..=100 => 500.0,
+        101..=180 => 600.0,
+        _ => 700.0,
+    };
     let rows = rows.filter(|r| Some(r.1) == nearest);
     let faces = rows.filter_map(|&(_, _, file, index, bold)| Some((open_face(file, index, wght)?, bold))).collect();
     let fam = Rc::new(Family { faces });
@@ -298,7 +299,11 @@ pub struct Font {
 impl Font {
     /// fontconfig weight
     fn fc_weight(&self) -> i32 {
-        match self.weight { 0..=449 => 80, 450..=599 => 100, _ => 200 }
+        match self.weight {
+            0..=449 => 80,
+            450..=599 => 100,
+            _ => 200,
+        }
     }
 }
 
@@ -423,14 +428,7 @@ fn shape_face(f: &Face, idx: usize, size: f32, s: &str, base: usize, out: &mut V
             let infos = std::slice::from_raw_parts(infos, n.min(m) as usize);
             let pos = std::slice::from_raw_parts(pos, n.min(m) as usize);
             for (info, p) in infos.iter().zip(pos) {
-                out.push((
-                    idx,
-                    info.codepoint,
-                    p.x_advance as f32 * scale,
-                    p.x_offset as f32 * scale,
-                    -p.y_offset as f32 * scale,
-                    base + info.cluster as usize,
-                ));
+                out.push((idx, info.codepoint, p.x_advance as f32 * scale, p.x_offset as f32 * scale, -p.y_offset as f32 * scale, base + info.cluster as usize));
             }
         }
         hb_buffer_destroy(buf);
@@ -472,7 +470,14 @@ pub fn width_uncached(text: &str, font: &Font) -> f32 {
 /// `factor` on top; past `max_lines` lines the rest is cut and the last kept line ellipsized.
 #[allow(clippy::too_many_arguments)]
 pub fn layout_spaced(
-    text: &str, font: &Font, max_width: Option<f32>, wrap: Wrap, ellipsize: bool, px: Option<f32>, factor: Option<f32>, max_lines: Option<usize>,
+    text: &str,
+    font: &Font,
+    max_width: Option<f32>,
+    wrap: Wrap,
+    ellipsize: bool,
+    px: Option<f32>,
+    factor: Option<f32>,
+    max_lines: Option<usize>,
 ) -> Rc<Layout> {
     let key = crate::ui::node::hash(&(
         text,

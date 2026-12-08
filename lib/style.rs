@@ -5,29 +5,65 @@ use tiny_skia::Color;
 use crate::ui::node::{Shadow, Sides, Style, alpha, hex, rgba, shadow};
 use crate::ui::text::Font;
 
-pub fn dark1() -> Color { hex(0x2e3440) }
-pub fn dark2() -> Color { hex(0x3b4252) }
-pub fn dark4() -> Color { hex(0x4c566a) }
-pub fn light1() -> Color { hex(0xeceff4) }
-pub fn light3() -> Color { hex(0xd8dee9) }
-pub fn red() -> Color { hex(0xbf616a) }
-pub fn orange() -> Color { hex(0xd08770) }
-pub fn yellow() -> Color { hex(0xebcb8b) }
-pub fn green() -> Color { hex(0xa3be8c) }
-pub fn purple() -> Color { hex(0xb48ead) }
-pub fn blue1() -> Color { hex(0xb5d2d9) }
-pub fn blue2() -> Color { hex(0x81a1c1) }
-pub fn blue3() -> Color { hex(0x5e81ac) }
-pub fn blue4() -> Color { hex(0x8fbcbb) }
+pub fn dark1() -> Color {
+    hex(0x2e3440)
+}
+pub fn dark2() -> Color {
+    hex(0x3b4252)
+}
+pub fn dark4() -> Color {
+    hex(0x4c566a)
+}
+pub fn light1() -> Color {
+    hex(0xeceff4)
+}
+pub fn light3() -> Color {
+    hex(0xd8dee9)
+}
+pub fn red() -> Color {
+    hex(0xbf616a)
+}
+pub fn orange() -> Color {
+    hex(0xd08770)
+}
+pub fn yellow() -> Color {
+    hex(0xebcb8b)
+}
+pub fn green() -> Color {
+    hex(0xa3be8c)
+}
+pub fn purple() -> Color {
+    hex(0xb48ead)
+}
+pub fn blue1() -> Color {
+    hex(0xb5d2d9)
+}
+pub fn blue2() -> Color {
+    hex(0x81a1c1)
+}
+pub fn blue3() -> Color {
+    hex(0x5e81ac)
+}
+pub fn blue4() -> Color {
+    hex(0x8fbcbb)
+}
 /// White at 70%: every text entry's text and placeholder (Graphite entry, cabin.css `input`)
-pub fn entry_text() -> Color { rgba(255, 255, 255, 0.7) }
+pub fn entry_text() -> Color {
+    rgba(255, 255, 255, 0.7)
+}
 /// White at 4%: button and entry fill (cabin.css --glass)
-pub fn glass() -> Color { rgba(255, 255, 255, 0.04) }
+pub fn glass() -> Color {
+    rgba(255, 255, 255, 0.04)
+}
 /// White at 11% (0x1c): the faint ring of anything over an image (cabin.css --edge). Plain widgets use dark4
-pub fn edge() -> Color { rgba(255, 255, 255, 0x1c as f32 / 255.0) }
+pub fn edge() -> Color {
+    rgba(255, 255, 255, 0x1c as f32 / 255.0)
+}
 /// dark1 at 60% over a wallpaper (cabin.css --tint): light text keeps WCAG contrast on any image
 /// (3:1 big, 4.5:1 body). Wallpaper headers and the lockscreen panel
-pub fn tint() -> Color { alpha(dark1(), 0.6) }
+pub fn tint() -> Color {
+    alpha(dark1(), 0.6)
+}
 
 /// Every border's width.
 pub const BORDER: f32 = 3.0;
@@ -71,19 +107,12 @@ pub const IOSEVKA: &str = "Iosevka Nerd Font Mono";
 
 /// `window`: Sora 16px, @light1, text/icon bloom.
 pub fn window() -> Style {
-    Style {
-        color: light1(),
-        font: font(SORA, 16.0),
-        text_shadow: Some(own_bloom()),
-        icon_shadow: Some(own_bloom()),
-        ..Style::default()
-    }
+    Style { color: light1(), font: font(SORA, 16.0), text_shadow: Some(own_bloom()), icon_shadow: Some(own_bloom()), ..Style::default() }
 }
 
 /// `.statusElement`
 pub fn status_element(base: &Style) -> Style {
-    Style { background: Some(dark1()), margin: Sides::all(SPACE_L), ..base.inherit() }
-        .border(Sides::all(BORDER), blue3())
+    Style { background: Some(dark1()), margin: Sides::all(SPACE_L), ..base.inherit() }.border(Sides::all(BORDER), blue3())
 }
 
 /// `.widgetBackground`
@@ -126,4 +155,3 @@ pub fn focus_outline(mut s: Style) -> Style {
     s.outline = Some((BORDER, 0.0, blue2()));
     s
 }
-

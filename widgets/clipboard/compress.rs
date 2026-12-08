@@ -11,10 +11,10 @@ use crate::lib::inputControl::{Opts, input_control};
 use crate::lib::process::{exec, spawn_lines};
 use crate::lib::style::*;
 use crate::ui::node::{Align, Node, TRANSPARENT, levelbar};
-use crate::ui::wayland::Anchor;
-use crate::ui::window::{self, Spec, Win};
 use crate::ui::runtime;
 use crate::ui::state::global_state;
+use crate::ui::wayland::Anchor;
+use crate::ui::window::{self, Spec, Win};
 
 const TARGETS: [u32; 5] = [10, 20, 50, 100, 500]; // MB
 
@@ -98,8 +98,27 @@ fn compress() {
             let duration: f64 = d.trim().parse().ok().filter(|d: &f64| *d > 0.0).ok_or_else(|| d.clone())?;
             let vb = ((limit * 7_600_000.0 / duration - 128_000.0).round() as i64).max(100_000);
             let args = [
-                "-protocol_whitelist", "file", "-i", &source, "-c:v", "libx264", "-preset", "veryfast", "-b:v", &vb.to_string(), "-maxrate", &vb.to_string(), "-bufsize",
-                &(vb * 2).to_string(), "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", &out,
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                &source,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-b:v",
+                &vb.to_string(),
+                "-maxrate",
+                &vb.to_string(),
+                "-bufsize",
+                &(vb * 2).to_string(),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                &out,
             ]
             .iter()
             .map(|s| s.to_string())

@@ -138,11 +138,15 @@ pub fn pass_save() {
         move |focus: Option<&str>| {
             let base = window();
             let generated = generated().peek();
-            let content = Node::vbox(base.inherit(), SPACE_S, vec![
-                plain_entry(&base, &site, "site", focus == Some("site")),
-                plain_entry(&base, &user, "user", focus == Some("user")),
-                plain_entry_bordered(&base, &pass, "pass", if generated { blue2() } else { dark4() }, focus == Some("pass")),
-            ]);
+            let content = Node::vbox(
+                base.inherit(),
+                SPACE_S,
+                vec![
+                    plain_entry(&base, &site, "site", focus == Some("site")),
+                    plain_entry(&base, &user, "user", focus == Some("user")),
+                    plain_entry_bordered(&base, &pass, "pass", if generated { blue2() } else { dark4() }, focus == Some("pass")),
+                ],
+            );
             let header = Node::label(header_style(&base), "Password");
             Node::hbox(base.inherit(), 0.0, vec![background_section(&base, header, Some(content), 300.0, 400.0)]).align(Align::Center, Align::Center)
         }
@@ -170,16 +174,20 @@ pub fn pass_save() {
             true
         })
     };
-    let w = input_control("passSave", build, Opts {
-        on_show: Some(reset),
-        focus: Some("site"),
-        entries: vec![
-            EntryBinding { id: "site", entry: site, on_activate: Some(goto("user")), on_key: None },
-            EntryBinding { id: "user", entry: user, on_activate: Some(goto("pass")), on_key: None },
-            EntryBinding { id: "pass", entry: pass, on_activate: Some(save), on_key: Some(tab) },
-        ],
-        ..Default::default()
-    });
+    let w = input_control(
+        "passSave",
+        build,
+        Opts {
+            on_show: Some(reset),
+            focus: Some("site"),
+            entries: vec![
+                EntryBinding { id: "site", entry: site, on_activate: Some(goto("user")), on_key: None },
+                EntryBinding { id: "user", entry: user, on_activate: Some(goto("pass")), on_key: None },
+                EntryBinding { id: "pass", entry: pass, on_activate: Some(save), on_key: Some(tab) },
+            ],
+            ..Default::default()
+        },
+    );
     w.watch(&generated());
 }
 

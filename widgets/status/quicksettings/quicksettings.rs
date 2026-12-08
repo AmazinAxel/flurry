@@ -70,15 +70,13 @@ fn slider(base: &Style, value: f64) -> Node {
 
 pub fn quick_settings(base: &Style, focus: Option<&str>) -> Node {
     let vol = audio::default_speaker().map(|s| s.volume).unwrap_or(0.0);
-    let mut rows = vec![Node::hbox(base.inherit(), 0.0, vec![
-        Node::icon(icon_style(base), volume_icon(), ICON).align(Align::Fill, Align::Center),
-        slider(base, vol),
-    ])];
+    let mut rows = vec![Node::hbox(base.inherit(), 0.0, vec![Node::icon(icon_style(base), volume_icon(), ICON).align(Align::Fill, Align::Center), slider(base, vol)])];
     if brightness::available() {
-        rows.push(Node::hbox(base.inherit(), 0.0, vec![
-            Node::icon(icon_style(base), brightness::icon(brightness().peek()), ICON).align(Align::Fill, Align::Center),
-            slider(base, brightness().peek()),
-        ]));
+        rows.push(Node::hbox(
+            base.inherit(),
+            0.0,
+            vec![Node::icon(icon_style(base), brightness::icon(brightness().peek()), ICON).align(Align::Fill, Align::Center), slider(base, brightness().peek())],
+        ));
     }
     let sel = selected().peek();
     let sinks: Vec<Node> = sound::listed()
@@ -109,7 +107,11 @@ pub fn quick_settings(base: &Style, focus: Option<&str>) -> Node {
 pub fn activate(id: &str, shift: bool) -> bool {
     let Some(name) = id.strip_prefix("sink:") else { return false };
     let Some(sp) = sound::listed().into_iter().find(|s| s.name == name) else { return false };
-    if shift { sound::toggle_sink(&sp) } else { apply_selection(&[name.to_string()]) }
+    if shift {
+        sound::toggle_sink(&sp)
+    } else {
+        apply_selection(&[name.to_string()])
+    }
     true
 }
 

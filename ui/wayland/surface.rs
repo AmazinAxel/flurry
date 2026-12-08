@@ -774,11 +774,23 @@ impl Inner {
         }
         let (_, nw) = node.measure_w();
         let nw = nw + node.style.margin.h();
-        let w = if stretch_w { 0 } else if self.fixed.0 > 0 { self.fixed.0 } else { nw.ceil().max(1.0) as u32 };
+        let w = if stretch_w {
+            0
+        } else if self.fixed.0 > 0 {
+            self.fixed.0
+        } else {
+            nw.ceil().max(1.0) as u32
+        };
         let width_for_h = if stretch_w { self.size.get().0 as f32 } else { w as f32 };
         let (_, nh) = node.measure_h(width_for_h - node.style.margin.h());
         let nh = nh + node.style.margin.v();
-        let h = if stretch_h { 0 } else if self.fixed.1 > 0 { self.fixed.1 } else { nh.ceil().max(1.0) as u32 };
+        let h = if stretch_h {
+            0
+        } else if self.fixed.1 > 0 {
+            self.fixed.1
+        } else {
+            nh.ceil().max(1.0) as u32
+        };
         Some((w, h))
     }
 
@@ -1014,10 +1026,7 @@ impl Inner {
 }
 
 impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ObjectId> for Wl {
-    fn event(
-        _: &mut Self, l: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ev: zwlr_layer_surface_v1::Event, id: &ObjectId, _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+    fn event(_: &mut Self, l: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ev: zwlr_layer_surface_v1::Event, id: &ObjectId, _: &Connection, _: &QueueHandle<Self>) {
         let Some(s) = surface(id) else { return };
         let id = id.clone();
         match ev {
@@ -1095,10 +1104,11 @@ mod tests {
             .collect();
         let list = Node::vbox(Style::default(), 0.0, rows);
         let sc = Node::scroll(Style::default(), 300.0, center, list);
-        Node::vbox(Style { padding: Sides::all(16.0), background: Some(Color::from_rgba8(20, 20, 30, 230)), ..Default::default() }, 0.0, vec![
-            Node::label(Style::default(), "header"),
-            sc,
-        ])
+        Node::vbox(
+            Style { padding: Sides::all(16.0), background: Some(Color::from_rgba8(20, 20, 30, 230)), ..Default::default() },
+            0.0,
+            vec![Node::label(Style::default(), "header"), sc],
+        )
     }
 
     fn full(n: &mut Node, ts: Transform, w: u32, h: u32) -> tiny_skia::Pixmap {
@@ -1113,7 +1123,21 @@ mod tests {
         let (w, h) = (500, 800);
         let ts = Transform::from_scale(2.0, 2.0);
         // selection moves, scrolls (centered, then clamped at the ends), text changes
-        let frames = [(0, None, "a"), (1, None, "a"), (1, None, "b"), (5, Some(5), "b"), (5, Some(5), "b"), (2, Some(5), "c"), (6, Some(6), "c"), (7, Some(7), "c"), (8, Some(8), "c"), (11, Some(11), "c"), (4, Some(4), "c"), (3, Some(3), "d"), (0, Some(0), "d")];
+        let frames = [
+            (0, None, "a"),
+            (1, None, "a"),
+            (1, None, "b"),
+            (5, Some(5), "b"),
+            (5, Some(5), "b"),
+            (2, Some(5), "c"),
+            (6, Some(6), "c"),
+            (7, Some(7), "c"),
+            (8, Some(8), "c"),
+            (11, Some(11), "c"),
+            (4, Some(4), "c"),
+            (3, Some(3), "d"),
+            (0, Some(0), "d"),
+        ];
         let mut damage = Damage::default();
         // double buffered like the surface: each frame paints the buffer not shown
         let mut bufs: [(tiny_skia::Pixmap, u64); 2] = std::array::from_fn(|_| (tiny_skia::Pixmap::new(w, h).unwrap(), 0));
@@ -1148,7 +1172,14 @@ mod tests {
                 }
             }
             if let Some(i) = got.data().iter().zip(want.data()).position(|(a, b)| a != b) {
-                panic!("frame {n} differs at px {} ({}, {}) got {:?} want {:?} (repaint {repaint:?})", i / 4, (i / 4) % w as usize, (i / 4) / w as usize, &got.data()[i / 4 * 4..i / 4 * 4 + 4], &want.data()[i / 4 * 4..i / 4 * 4 + 4]);
+                panic!(
+                    "frame {n} differs at px {} ({}, {}) got {:?} want {:?} (repaint {repaint:?})",
+                    i / 4,
+                    (i / 4) % w as usize,
+                    (i / 4) / w as usize,
+                    &got.data()[i / 4 * 4..i / 4 * 4 + 4],
+                    &want.data()[i / 4 * 4..i / 4 * 4 + 4]
+                );
             }
             *held = n as u64 + 1;
             damage.commit(n as u64 + 1, items, (w, h), changed);
