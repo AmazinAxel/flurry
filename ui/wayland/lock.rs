@@ -62,8 +62,12 @@ pub fn unlock() {
 
 impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ObjectId> for Wl {
     fn event(
-        _: &mut Self, l: &ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ev: ext_session_lock_surface_v1::Event, id: &ObjectId,
-        _: &Connection, _: &QueueHandle<Self>,
+        _: &mut Self,
+        l: &ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        ev: ext_session_lock_surface_v1::Event,
+        id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
     ) {
         if let ext_session_lock_surface_v1::Event::Configure { serial, width, height } = ev {
             l.ack_configure(serial);

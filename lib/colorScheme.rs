@@ -90,10 +90,7 @@ pub fn toggle_theme() {
     let theme = if dark_mode { dark_theme } else { light_theme };
     if let Some(bus) = dbus::session() {
         const IFACE: &str = "/org/gnome/desktop/interface/";
-        let set = dconf_changeset(&[
-            (&format!("{IFACE}color-scheme"), if dark_mode { "prefer-dark" } else { "prefer-light" }),
-            (&format!("{IFACE}gtk-theme"), theme),
-        ]);
+        let set = dconf_changeset(&[(&format!("{IFACE}color-scheme"), if dark_mode { "prefer-dark" } else { "prefer-light" }), (&format!("{IFACE}gtk-theme"), theme)]);
         bus.send(method("ca.desrt.dconf", "/ca/desrt/dconf/Writer/user", "ca.desrt.dconf.Writer", "Change").append1(set));
         let sig = if dark_mode { libc::SIGUSR1 } else { libc::SIGUSR2 };
         for u in units {

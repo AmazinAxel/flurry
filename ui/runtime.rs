@@ -2,8 +2,8 @@
 // and a tiny executor for async handlers. Nothing wakes up unless an fd is readable or a timer is
 // due.
 
-use std::cell::{Cell, RefCell};
 use std::any::TypeId;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
 use std::os::fd::RawFd;
@@ -558,4 +558,3 @@ pub fn guard(f: impl FnOnce()) {
         eprintln!("flurry: handler panicked: {msg}");
     }
 }
-

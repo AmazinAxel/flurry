@@ -140,10 +140,8 @@ pub async fn output(argv: &[&str], stdin: Option<&[u8]>) -> Option<Output> {
     }
     let out = Rc::new(RefCell::new((Vec::new(), Vec::new())));
     let (o, e) = (out.clone(), out.clone());
-    let pipes = vec![
-        pipe(child.stdout.take()?.into(), move |b| append(&mut o.borrow_mut().0, b)),
-        pipe(child.stderr.take()?.into(), move |b| append(&mut e.borrow_mut().1, b)),
-    ];
+    let pipes =
+        vec![pipe(child.stdout.take()?.into(), move |b| append(&mut o.borrow_mut().0, b)), pipe(child.stderr.take()?.into(), move |b| append(&mut e.borrow_mut().1, b))];
     let (tx, rx) = runtime::oneshot();
     supervise(child, Rc::new(pidfd), pipes, move |code| tx.send(code));
     let code = rx.await.unwrap_or(-1);
@@ -258,9 +256,7 @@ fn lines(cb: impl Fn(&str) + 'static) -> impl FnMut(&[u8]) + 'static {
     }
 }
 
-pub fn spawn_lines(
-    argv: &[&str], stdout: impl Fn(&str) + 'static, stderr: impl Fn(&str) + 'static, exit: impl FnOnce(i32) + 'static,
-) -> Option<Proc> {
+pub fn spawn_lines(argv: &[&str], stdout: impl Fn(&str) + 'static, stderr: impl Fn(&str) + 'static, exit: impl FnOnce(i32) + 'static) -> Option<Proc> {
     let mut c = command(argv)?;
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // long-lived helpers (gpu-screen-recorder, ffmpeg) must not outlive the shell; a shell that

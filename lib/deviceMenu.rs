@@ -90,7 +90,8 @@ impl FocusMemory {
 
 pub fn separator(base: &Style) -> Node {
     // as wide as a focused button's outline; the buttons above end SPACE_S + BORDER short of this margin too
-    let s = Style { margin: Sides::trbl(SPACE_M + BORDER, SPACE_S - BORDER, SPACE_M, SPACE_S - BORDER), min_height: BORDER, background: Some(light3()), ..base.inherit() };
+    let s =
+        Style { margin: Sides::trbl(SPACE_M + BORDER, SPACE_S - BORDER, SPACE_M, SPACE_S - BORDER), min_height: BORDER, background: Some(light3()), ..base.inherit() };
     Node::hbox(s, 0.0, vec![])
 }
 

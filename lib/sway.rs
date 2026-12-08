@@ -212,7 +212,6 @@ fn read_events() {
     }
 }
 
-
 /// Next/previous workspace from `cur` (the tracked focused one), clamped to 1-9; `take` moves the
 /// focused window along.
 pub fn step_workspace(cur: i64, forward: bool, take: bool) {

@@ -3,8 +3,8 @@
 // (square caps, mitered joins) on a 16-unit grid, drawn at a whole number of device pixels per unit
 // on a whole pixel, so every unit is the same width and horizontal and vertical edges stay crisp.
 
-use std::f32::consts::{FRAC_1_SQRT_2 as S, SQRT_2 as R2};
 use std::cell::RefCell;
+use std::f32::consts::{FRAC_1_SQRT_2 as S, SQRT_2 as R2};
 
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapMut, Point, Transform};
 
@@ -87,12 +87,7 @@ const SLASH_OFF: f32 = 5.0 * R2 - 6.0;
 const SLASH_A: (f32, f32) = (1.0 + R2 + SLASH_OFF, 1.0 + R2);
 const SLASH_B: (f32, f32) = (15.0 - R2, 15.0 - R2 - SLASH_OFF);
 const SLASH: Shape = lit(&[L(SLASH_A, SLASH_B)]);
-const SLASH_GAP: Part = E(&[
-    (SLASH_A.0 - 6.0 * S, SLASH_A.1),
-    (SLASH_A.0, SLASH_A.1 - 6.0 * S),
-    (SLASH_B.0 + 6.0 * S, SLASH_B.1),
-    (SLASH_B.0, SLASH_B.1 + 6.0 * S),
-]);
+const SLASH_GAP: Part = E(&[(SLASH_A.0 - 6.0 * S, SLASH_A.1), (SLASH_A.0, SLASH_A.1 - 6.0 * S), (SLASH_B.0 + 6.0 * S, SLASH_B.1), (SLASH_B.0, SLASH_B.1 + 6.0 * S)]);
 
 // Volume: speaker and two bands fanning right, the first band's ends 2 in front of the mouth (x 6) and
 // its flat at x 9: the apex sits where both hold, so every flat is on a whole unit.
@@ -193,13 +188,7 @@ static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // one band, 2 thick, square outside, widening inward along a 45deg step into flat 4 wide cups
     ("headphones", &[lit(&[P(&[(1, 15), (1, 1), (15, 1), (15, 15), (11, 15), (11, 9), (13, 7), (13, 3), (3, 3), (3, 7), (5, 9), (5, 15)])])]),
     // 14x10, like the upright objects turned: three 2x2 keys over a 6 wide space bar, 2 from each other and the frame
-    ("keyboard", &[lit(&[
-        R(1, 3, 14, 10),
-        H(3, 5, 2, 2),
-        H(7, 5, 2, 2),
-        H(11, 5, 2, 2),
-        H(5, 9, 6, 2),
-    ])]),
+    ("keyboard", &[lit(&[R(1, 3, 14, 10), H(3, 5, 2, 2), H(7, 5, 2, 2), H(11, 5, 2, 2), H(5, 9, 6, 2)])]),
     // 12x14: a centered 2x4 keyhole slot, 2 under the shackle's opening and 2 above the bottom
     ("lock", &[lit(&[R(4, 1, 8, 2), R(4, 1, 2, 6), R(10, 1, 2, 6), R(2, 7, 12, 8), H(7, 9, 2, 4)])]),
     ("mic", &[lit(&MIC)]),
@@ -232,7 +221,6 @@ static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
 fn index(name: &str) -> Option<usize> {
     ICONS.binary_search_by(|(n, _)| n.cmp(&name)).ok()
 }
-
 
 /// A shape as one path in grid units: fills wound clockwise so overlaps unite, cuts counterclockwise so
 /// they subtract (nonzero rule; a cut lies within one fill), each split into its parts outside every edge
@@ -310,7 +298,10 @@ fn part(p: &Part) -> Vec<Point> {
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);
             let l = dx.hypot(dy);
             let (dx, dy) = (dx / l, dy / l);
-            ([(a.0 - dx - dy, a.1 - dy + dx), (b.0 + dx - dy, b.1 + dy + dx), (b.0 + dx + dy, b.1 + dy - dx), (a.0 - dx + dy, a.1 - dy - dx)].iter().map(pt).collect(), false)
+            (
+                [(a.0 - dx - dy, a.1 - dy + dx), (b.0 + dx - dy, b.1 + dy + dx), (b.0 + dx + dy, b.1 + dy - dx), (a.0 - dx + dy, a.1 - dy - dx)].iter().map(pt).collect(),
+                false,
+            )
         }
     };
     // y points down: a positive shoelace area is clockwise on screen
@@ -387,7 +378,6 @@ mod tests {
             assert_eq!(index(n), Some(i));
         }
     }
-
 
     fn seg_dist(p: Point, a: Point, b: Point) -> f32 {
         let (dx, dy) = (b.x - a.x, b.y - a.y);
@@ -655,7 +645,13 @@ mod tests {
             let (w, h, near) = (u(x1 - x0), u(y1 - y0), |a: f32, b: f32| (a - b).abs() <= 1.0 / K as f32);
             let fan = name.starts_with("wifi") || name.starts_with("volume") || *name == "bluetooth-on";
             let inside = fan || (u(x0) >= 1.0 - 1.0 / K as f32 && u(y0) >= 1.0 - 1.0 / K as f32 && u(x1) <= 15.0 + 1.0 / K as f32 && u(y1) <= 15.0 + 1.0 / K as f32);
-            let sized = if UPRIGHT.contains(name) { near(w, 10.0) && near(h, 14.0) } else if *name == "keyboard" { near(w, 14.0) && near(h, 10.0) } else { true };
+            let sized = if UPRIGHT.contains(name) {
+                near(w, 10.0) && near(h, 14.0)
+            } else if *name == "keyboard" {
+                near(w, 14.0) && near(h, 10.0)
+            } else {
+                true
+            };
             if !inside || !sized {
                 bad.push(format!("{name}: {w:.2}x{h:.2} at ({:.2}, {:.2})", u(x0), u(y0)));
             }

@@ -20,9 +20,9 @@ use crate::ui::node::{Align, Kind, LabelSpec, Node, Sides, Style, alpha, rgba};
 use crate::ui::runtime::{self, Timer};
 use crate::ui::state::global_state;
 use crate::ui::wayland::{self, KeyEvent, Keymode, LockEvent, Surface};
-use wayland_client::protocol::wl_output::WlOutput;
 use crate::ui::window;
 use crate::widgets::status::modules::statusIcons::battery_percent;
+use wayland_client::protocol::wl_output::WlOutput;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Failed {
