@@ -242,6 +242,10 @@ Example (lock):
 - the brightness core's 45° faces are 0.0531 farther out than a regular octagon's.
 - the Bluetooth dots poke 0.0711 past the box (exactly 2 from the crossing puts them there).
 - Wi-Fi and volume fans use the full 16.
+- discord (brand mark, amazinaxel.com): traced from the Discord logo with straight edges at any angle
+  (still no curves), fractional vertices, ears under 2 tall, diamond eyes, no smile slit. Fewest
+  segments that keep the silhouette; 14 wide, centered. Brand marks follow the brand, not rules 3,
+  6-9, 17, 19 and 23.
 
 ## 12. Verification (required for every icon, with numbers)
 
