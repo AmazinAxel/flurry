@@ -5,17 +5,17 @@ use std::cmp::Reverse;
 
 use xkbcommon::xkb::Keysym;
 
-use crate::lib::menuState::{current, focus_menu};
-use crate::lib::menuWindow::watch_in;
 use crate::lib::dbus::{Path, prop_str};
 use crate::lib::deviceMenu::{DeviceMenu, FocusMemory, Trailing, aside_row, device_menu, device_row, indicator};
-use crate::lib::vpn;
 use crate::lib::iwd::{self, DEVICE, KNOWN_NETWORK, NETWORK, STATION};
-use crate::lib::searchDialog::plain_entry;
-use crate::lib::style::{SPACE_L, SPACE_S};
-use crate::lib::wired::{self, WIRED_ICON};
-use crate::lib::streamingMode::streaming_mode;
+use crate::lib::menuState::{current, focus_menu};
+use crate::lib::menuWindow::watch_in;
 use crate::lib::notifySend::notify_send;
+use crate::lib::searchDialog::plain_entry;
+use crate::lib::streamingMode::streaming_mode;
+use crate::lib::style::{SPACE_L, SPACE_S};
+use crate::lib::vpn;
+use crate::lib::wired::{self, WIRED_ICON};
 use crate::ui::entry::{self, Entry, EntryRef, Secret};
 use crate::ui::node::{Align, Node, Sides, Style};
 use crate::ui::runtime;
@@ -294,7 +294,7 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
         let id = row_id(&path);
         let s = aside_row(base, path == conn && path != joining, path == joining, focus == Some(id.as_str()));
         let lock = if net.security != "open" { Trailing::Icon("lock") } else { Trailing::None };
-        rows.push(device_row(s, id, Some(LEVEL_ICONS[net.level]),net.ssid, lock));
+        rows.push(device_row(s, id, Some(LEVEL_ICONS[net.level]), net.ssid, lock));
         if let Some((p, e)) = &pw
             && *p == path
         {

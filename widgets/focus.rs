@@ -132,11 +132,11 @@ pub fn focus_task() -> Rc<Win> {
         let start = break_start().peek();
         let progress = start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0 / WAIT_MS as f64);
         // the bar overlays the card's bottom edge, so the card keeps its size
-        Node::vbox(base.inherit(), 0.0, vec![Node::bottom_bar(
-            l,
-            Node::label(text, focus_text().peek()),
-            levelbar(&base, progress, blue3(), TRANSPARENT, 6.0).show(start.is_some()),
-        )])
+        Node::vbox(
+            base.inherit(),
+            0.0,
+            vec![Node::bottom_bar(l, Node::label(text, focus_text().peek()), levelbar(&base, progress, blue3(), TRANSPARENT, 6.0).show(start.is_some()))],
+        )
     });
     let fw = Rc::downgrade(&w);
     focus_text().subscribe(move || {
@@ -162,9 +162,7 @@ pub fn focus_task() -> Rc<Win> {
 fn grayscale(on: bool) {
     let path = crate::lib::xdg::runtime_dir().map(|d| format!("{d}/flurry-gray.icc"));
     match path {
-        Some(p) if on && std::fs::write(&p, gray_icc()).is_ok() => {
-            crate::lib::sway::command(&format!("output * color_profile icc {p}"))
-        }
+        Some(p) if on && std::fs::write(&p, gray_icc()).is_ok() => crate::lib::sway::command(&format!("output * color_profile icc {p}")),
         _ => crate::lib::sway::command("output * color_profile gamma22"),
     }
 }

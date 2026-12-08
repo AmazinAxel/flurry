@@ -303,11 +303,7 @@ impl Entry {
     }
 
     fn display(&self) -> String {
-        if self.password {
-            self.invisible_char.map(|c| std::iter::repeat_n(c, self.text.chars().count()).collect()).unwrap_or_default()
-        } else {
-            self.text.clone()
-        }
+        if self.password { self.invisible_char.map(|c| std::iter::repeat_n(c, self.text.chars().count()).collect()).unwrap_or_default() } else { self.text.clone() }
     }
 
     fn display_index(&self, byte: usize) -> usize {

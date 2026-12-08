@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-pub use dbus::{Message, Path};
 pub use dbus::arg::{PropMap, RefArg, Variant};
 use dbus::channel::{BusType, Channel};
 use dbus::message::MessageType;
+pub use dbus::{Message, Path};
 
 use crate::ui::runtime;
 
@@ -95,9 +95,7 @@ impl SignalFilter {
             want.is_some() && got.as_deref() == want
         });
         let arg0 = if self.arg0.is_some() || self.arg0namespace.is_some() { m.get1::<&str>() } else { None };
-        let ns = self.arg0namespace.as_deref().is_none_or(|ns| {
-            arg0.is_some_and(|a| a.strip_prefix(ns).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
-        });
+        let ns = self.arg0namespace.as_deref().is_none_or(|ns| arg0.is_some_and(|a| a.strip_prefix(ns).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))));
         sender
             && ns
             && eq(&self.arg0, arg0)
@@ -126,14 +124,7 @@ fn get(slot: &'static std::thread::LocalKey<RefCell<Option<Rc<Bus>>>>, kind: Bus
     }
     let mut ch = Channel::get_private(kind).ok()?;
     ch.set_watch_enabled(true);
-    let bus = Rc::new(Bus {
-        ch,
-        replies: Rc::default(),
-        signals: RefCell::default(),
-        methods: RefCell::default(),
-        owners: Rc::default(),
-        rules: RefCell::default(),
-    });
+    let bus = Rc::new(Bus { ch, replies: Rc::default(), signals: RefCell::default(), methods: RefCell::default(), owners: Rc::default(), rules: RefCell::default() });
     let fd = bus.ch.watch().fd;
     let weak = Rc::downgrade(&bus);
     runtime::watch(fd, move || {
@@ -196,37 +187,27 @@ impl Bus {
                         *o = new.into();
                     }
                     let owners = self.owners.borrow();
-                    let handlers: Vec<Handler> =
-                        self.signals.borrow().iter().filter(|(f, _)| f.matches(&msg, &owners)).map(|(_, h)| h.clone()).collect();
+                    let handlers: Vec<Handler> = self.signals.borrow().iter().filter(|(f, _)| f.matches(&msg, &owners)).map(|(_, h)| h.clone()).collect();
                     drop(owners);
                     for h in handlers {
                         h(&msg);
                     }
                 }
                 MessageType::MethodCall => {
-                    let key = (
-                        msg.interface().map(|i| i.to_string()).unwrap_or_default(),
-                        msg.member().map(|m| m.to_string()).unwrap_or_default(),
-                    );
+                    let key = (msg.interface().map(|i| i.to_string()).unwrap_or_default(), msg.member().map(|m| m.to_string()).unwrap_or_default());
                     let handler = self.methods.borrow().get(&key).cloned();
                     let reply = match handler {
                         Some(h) => {
                             DEFERRED.with(|d| d.set(false));
                             let r = h(&msg);
                             match r {
-                                None if !DEFERRED.with(|d| d.replace(false)) => Some(Message::error(
-                                    &msg,
-                                    &"org.freedesktop.DBus.Error.InvalidArgs".into(),
-                                    c"invalid arguments",
-                                )),
+                                None if !DEFERRED.with(|d| d.replace(false)) => {
+                                    Some(Message::error(&msg, &"org.freedesktop.DBus.Error.InvalidArgs".into(), c"invalid arguments"))
+                                }
                                 r => r,
                             }
                         }
-                        None => Some(Message::error(
-                            &msg,
-                            &"org.freedesktop.DBus.Error.UnknownMethod".into(),
-                            c"unknown method",
-                        )),
+                        None => Some(Message::error(&msg, &"org.freedesktop.DBus.Error.UnknownMethod".into(), c"unknown method")),
                     };
                     if let Some(r) = reply
                         && !msg.get_no_reply()
@@ -315,16 +296,13 @@ impl Bus {
         let (appeared, vanished) = (Rc::new(appeared), Rc::new(vanished));
         let want = name.to_string();
         let (a, v) = (appeared.clone(), vanished.clone());
-        self.subscribe(
-            SignalFilter { arg0: Some(name.into()), ..SignalFilter::name_owner_changed() },
-            move |m| {
-                if let Ok((n, _old, new)) = m.read3::<&str, &str, &str>()
-                    && n == want
-                {
-                    if new.is_empty() { v() } else { a() }
-                }
-            },
-        );
+        self.subscribe(SignalFilter { arg0: Some(name.into()), ..SignalFilter::name_owner_changed() }, move |m| {
+            if let Ok((n, _old, new)) = m.read3::<&str, &str, &str>()
+                && n == want
+            {
+                if new.is_empty() { v() } else { a() }
+            }
+        });
         let msg = method(DBUS, "/org/freedesktop/DBus", DBUS, "NameHasOwner").append1(name);
         self.call_cb(msg, move |r| match r.ok().and_then(|m| m.read1::<bool>().ok()) {
             Some(true) => appeared(),

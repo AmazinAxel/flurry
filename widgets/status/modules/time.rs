@@ -34,9 +34,9 @@ pub fn clock(base: &Style, size: f32, gap: f32) -> Node {
 /// Month over day over weekday, rows `gap` apart.
 pub fn date(base: &Style, size: f32, day_size: f32, gap: f32) -> Node {
     let b = (DIGIT_BEARING, DIGIT_BEARING);
-    Node::vbox(base.inherit(), gap, vec![
-        row(base, format_now("%m"), size, 400, b),
-        row(base, format_now("%d"), size, 400, b),
-        row(base, format_now("%a"), day_size, 400, DAY_BEARING),
-    ])
+    Node::vbox(
+        base.inherit(),
+        gap,
+        vec![row(base, format_now("%m"), size, 400, b), row(base, format_now("%d"), size, 400, b), row(base, format_now("%a"), day_size, 400, DAY_BEARING)],
+    )
 }

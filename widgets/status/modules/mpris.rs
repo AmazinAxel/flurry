@@ -180,40 +180,34 @@ pub fn control(member: &'static str) {
 pub fn start() {
     let Some(bus) = dbus::session() else { return };
     const DBUS: &str = "org.freedesktop.DBus";
-    bus.subscribe(
-        SignalFilter { arg0namespace: Some("org.mpris.MediaPlayer2".into()), ..SignalFilter::name_owner_changed() },
-        |m| {
-            if let Ok((name, _, new)) = m.read3::<&str, &str, &str>() {
-                set(name, new);
-            }
-        },
-    );
+    bus.subscribe(SignalFilter { arg0namespace: Some("org.mpris.MediaPlayer2".into()), ..SignalFilter::name_owner_changed() }, |m| {
+        if let Ok((name, _, new)) = m.read3::<&str, &str, &str>() {
+            set(name, new);
+        }
+    });
     // applied to the players owned by the sender's unique name
-    bus.subscribe(
-        SignalFilter { path: Some(PATH.into()), ..SignalFilter::properties_changed(None) },
-        |m| {
-            let Ok((iface, changed, invalidated)) = m.read3::<&str, PropMap, Vec<String>>() else { return };
-            let Some(sender) = m.sender() else { return };
-            if iface != PLAYER {
-                return;
-            }
-            // one connection can own several player names
-            let stale: Vec<String> = PLAYERS.with(|p| {
-                let mut p = p.borrow_mut();
-                p.iter_mut()
-                    .filter(|(_, pl)| pl.owner == *sender)
-                    .filter_map(|(name, pl)| {
-                        apply(pl, &changed);
-                        invalidated.iter().any(|k| k == "PlaybackStatus" || k == "Metadata" || k == "Volume").then(|| name.clone())
-                    })
-                    .collect()
-            });
-            for name in stale {
-                refresh(name, None);
-            }
-            publish();
-        },
-    );
+    bus.subscribe(SignalFilter { path: Some(PATH.into()), ..SignalFilter::properties_changed(None) }, |m| {
+        let Ok((iface, changed, invalidated)) = m.read3::<&str, PropMap, Vec<String>>() else { return };
+        let Some(sender) = m.sender() else { return };
+        if iface != PLAYER {
+            return;
+        }
+        // one connection can own several player names
+        let stale: Vec<String> = PLAYERS.with(|p| {
+            let mut p = p.borrow_mut();
+            p.iter_mut()
+                .filter(|(_, pl)| pl.owner == *sender)
+                .filter_map(|(name, pl)| {
+                    apply(pl, &changed);
+                    invalidated.iter().any(|k| k == "PlaybackStatus" || k == "Metadata" || k == "Volume").then(|| name.clone())
+                })
+                .collect()
+        });
+        for name in stale {
+            refresh(name, None);
+        }
+        publish();
+    });
     bus.call_cb(method(DBUS, "/org/freedesktop/DBus", DBUS, "ListNames"), |r| {
         let Some(names) = r.ok().and_then(|m| m.read1::<Vec<String>>().ok()) else { return };
         for n in names.into_iter().filter(|n| n.starts_with("org.mpris.MediaPlayer2.")) {

@@ -63,16 +63,13 @@ pub fn start() {
         }
     });
     let Some(bus) = dbus::system() else { return };
-    bus.subscribe(
-        SignalFilter { path: Some(PATH.into()), ..SignalFilter::properties_changed(Some(DEST)) },
-        |m| {
-            if let Ok((iface, p)) = m.read2::<&str, PropMap>()
-                && iface == IFACE
-            {
-                apply(&p);
-            }
-        },
-    );
+    bus.subscribe(SignalFilter { path: Some(PATH.into()), ..SignalFilter::properties_changed(Some(DEST)) }, |m| {
+        if let Ok((iface, p)) = m.read2::<&str, PropMap>()
+            && iface == IFACE
+        {
+            apply(&p);
+        }
+    });
     bus.call_cb(get_all(DEST, PATH, IFACE), |r| {
         if let Some(p) = r.ok().and_then(|m| m.read1::<PropMap>().ok()) {
             apply(&p);

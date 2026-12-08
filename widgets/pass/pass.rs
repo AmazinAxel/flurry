@@ -100,19 +100,22 @@ pub fn strip_login(line: &str) -> Option<String> {
 }
 
 pub fn pass() {
-    let w = search_dialog("pass", SearchSpec {
-        search: Box::new(search),
-        activate: Rc::new(|n: &String| copy_pair(n)),
-        shift_activate: None,
-        row: Box::new(|n, s| {
-            let mut l = s.inherit();
-            l.color = light3();
-            l.font.weight = 700;
-            Node::label(l, n.clone()).xalign(0.0).align(Align::Fill, Align::Center)
-        }),
-        sensitive: None,
-        on_show: Some(Rc::new(load_entries)),
-    });
+    let w = search_dialog(
+        "pass",
+        SearchSpec {
+            search: Box::new(search),
+            activate: Rc::new(|n: &String| copy_pair(n)),
+            shift_activate: None,
+            row: Box::new(|n, s| {
+                let mut l = s.inherit();
+                l.color = light3();
+                l.font.weight = 700;
+                Node::label(l, n.clone()).xalign(0.0).align(Align::Fill, Align::Center)
+            }),
+            sensitive: None,
+            on_show: Some(Rc::new(load_entries)),
+        },
+    );
     // the store's names don't stay in memory while hidden
     let v = w.visibility.clone();
     w.visibility.subscribe(move || {

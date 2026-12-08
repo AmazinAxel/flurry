@@ -20,10 +20,7 @@ type PngDecoder<'a> = zune_png::PngDecoder<Cursor<'a>>;
 
 /// Palette and tRNS expanded, 16-bit cut to 8: Luma, LumaA, RGB or RGBA.
 fn png_reader(bytes: &[u8], max: u64) -> Option<PngDecoder<'_>> {
-    let opts = zune_jpeg::zune_core::options::DecoderOptions::default()
-        .png_set_strip_to_8bit(true)
-        .set_max_width(1 << 15)
-        .set_max_height(1 << 15);
+    let opts = zune_jpeg::zune_core::options::DecoderOptions::default().png_set_strip_to_8bit(true).set_max_width(1 << 15).set_max_height(1 << 15);
     let mut d = zune_png::PngDecoder::new_with_options(Cursor::new(bytes), opts);
     d.decode_headers().ok()?;
     let (w, h) = d.dimensions()?;
@@ -208,7 +205,9 @@ fn decode_pixels(bytes: &[u8], max: u64) -> Option<(Vec<u8>, u32, u32)> {
 /// The upright size (EXIF orientation 5-8 swaps it) from the header alone, of any size.
 pub fn dims(bytes: &[u8]) -> Option<(u32, u32)> {
     match bytes {
-        [0x89, b'P', b'N', b'G', ..] if bytes.len() >= 24 => Some((u32::from_be_bytes(bytes[16..20].try_into().ok()?), u32::from_be_bytes(bytes[20..24].try_into().ok()?))),
+        [0x89, b'P', b'N', b'G', ..] if bytes.len() >= 24 => {
+            Some((u32::from_be_bytes(bytes[16..20].try_into().ok()?), u32::from_be_bytes(bytes[20..24].try_into().ok()?)))
+        }
         [0xff, 0xd8, ..] => {
             let (w, h, o) = jpeg_dims(&mut jpeg_decoder(bytes), u64::MAX)?;
             Some(if o >= 5 { (h, w) } else { (w, h) })
@@ -220,9 +219,7 @@ pub fn dims(bytes: &[u8]) -> Option<(u32, u32)> {
 /// Decodes upright as premultiplied RGBA (at most `max` pixels) into the `w`x`h` buffer `alloc`
 /// provides, shrunk to the size `fit` picks for the upright size when that is smaller. Straight
 /// into the buffer, with no intermediate copy, when nothing needs transforming.
-pub fn decode_into<T: AsMut<[u8]>>(
-    bytes: &[u8], max: u64, fit: impl Fn(u32, u32) -> (u32, u32), alloc: impl FnOnce(u32, u32) -> Option<T>,
-) -> Option<T> {
+pub fn decode_into<T: AsMut<[u8]>>(bytes: &[u8], max: u64, fit: impl Fn(u32, u32) -> (u32, u32), alloc: impl FnOnce(u32, u32) -> Option<T>) -> Option<T> {
     let target = |w: u32, h: u32| {
         let (tw, th) = fit(w, h);
         (tw.clamp(1, w), th.clamp(1, h))

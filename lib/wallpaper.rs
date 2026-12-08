@@ -174,15 +174,7 @@ pub fn picture(style: Style, blur: f32) -> Node {
 }
 
 pub fn wallpaper_window() -> Rc<Win> {
-    let spec = Spec {
-        name: "wallpaper",
-        layer: Layer::Background,
-        anchor: Anchor::all(),
-        exclusive: -1,
-        input: false,
-        per_monitor: true,
-        ..Default::default()
-    };
+    let spec = Spec { name: "wallpaper", layer: Layer::Background, anchor: Anchor::all(), exclusive: -1, input: false, per_monitor: true, ..Default::default() };
     let w = Win::new(spec, |_| Node::label(Style::default(), ""));
     let apply = |w: &Rc<Win>| {
         if let Some(cur) = current().peek() {

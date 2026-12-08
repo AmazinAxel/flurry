@@ -8,8 +8,8 @@ use std::rc::Rc;
 use tiny_skia::Pixmap;
 use xkbcommon::xkb::Keysym;
 
-use crate::lib::backgroundSection::background_section;
 use crate::lib::apps::launch;
+use crate::lib::backgroundSection::background_section;
 use crate::lib::clipboard::{Entry, copy_entry, entry_file};
 use crate::lib::inputControl::{EntryBinding, Opts, input_control};
 use crate::lib::searchDialog::search_entry;
@@ -208,7 +208,28 @@ fn request_thumb(item: &Item) {
                 // local files only: a crafted video can't make ffmpeg fetch URLs. Raw RGBA (PAM),
                 // already at the thumbnail size: no PNG encode and decode in between. One decoder thread: frame
                 // threads hold the first frame back until several are queued (~50ms on one keyframe)
-                let argv = ["ffmpeg", "-v", "error", "-protocol_whitelist", "file", "-threads", "1", "-skip_frame", "nokey", "-i", &src, "-vf", &scale, "-frames:v", "1", "-f", "image2pipe", "-c:v", "pam", "-"];
+                let argv = [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-threads",
+                    "1",
+                    "-skip_frame",
+                    "nokey",
+                    "-i",
+                    &src,
+                    "-vf",
+                    &scale,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-c:v",
+                    "pam",
+                    "-",
+                ];
                 parse_pam(read_output(&argv, 5000)?)
             } else {
                 load_scaled(&std::fs::read(&src).ok()?, k)
@@ -444,10 +465,25 @@ pub fn clipboard() {
     let e = entry::new("");
     e.borrow_mut().on_change = Some(Rc::new(|text: &str| {
         QUERY.with(|q| *q.borrow_mut() = text.to_lowercase());
-        select_top(false);
-        if let Some(w) = window::get("clipboard") {
-            w.redraw();
+        // one pass: the top row, and whether it's the only one
+        let (top, count) = with_visible_rows(|rows| (rows.first().map(|r| r.id), rows.len()));
+        if text.is_empty() || count != 1 {
+            SELECTED.with(|s| s.set(top));
+            if let Some(w) = window::get("clipboard") {
+                w.redraw();
+            }
+            return;
         }
+        // a lone match is copied without Enter, unpainted: queued ahead of the key's redraw, which then
+        // finds the window unmapped. On idle: the entry is borrowed here, and hiding clears it.
+        runtime::idle_once(|| {
+            // a later key in the same batch may have changed the query (that one redrew)
+            let shown = window::get("clipboard").is_some_and(|w| w.visible());
+            let typed = QUERY.with(|q| !q.borrow().is_empty());
+            if let Some(item) = with_visible_rows(|rows| (rows.len() == 1).then(|| rows[0].clone())).filter(|_| shown && typed) {
+                activate(&item);
+            }
+        });
     }));
     let ec = e.clone();
     let build = move |_: Option<&str>| {
@@ -486,53 +522,57 @@ pub fn clipboard() {
         background_section(&base, header, Some(scroll), CARD_HEIGHT, CARD_WIDTH)
     };
     let ctrl = |k: Keysym, f: fn()| -> (Keysym, crate::lib::inputControl::Action) { (k, Rc::new(f)) };
-    let w = input_control("clipboard", build, Opts {
-        // rows and thumbnails are already made (as entries land): nothing to wait for
-        on_show: Some(Rc::new(|| {
-            select_top(false);
-            request_thumbs();
-        })),
-        focus: Some("entry"),
-        actions: vec![
-            ctrl(Keysym::Return, || {
-                if let Some(i) = selected_item() {
-                    activate(&i);
+    let w = input_control(
+        "clipboard",
+        build,
+        Opts {
+            // rows and thumbnails are already made (as entries land): nothing to wait for
+            on_show: Some(Rc::new(|| {
+                select_top(false);
+                request_thumbs();
+            })),
+            focus: Some("entry"),
+            actions: vec![
+                ctrl(Keysym::Return, || {
+                    if let Some(i) = selected_item() {
+                        activate(&i);
+                    }
+                }),
+                ctrl(Keysym::Up, || move_selection(-1)),
+                ctrl(Keysym::Down, || move_selection(1)),
+            ],
+            ctrl_actions: vec![
+                ctrl(Keysym::k, || move_selection(-1)),
+                ctrl(Keysym::j, || move_selection(1)),
+                ctrl(Keysym::c, || {
+                    // copy 2nd recent entry
+                    if let Some(i) = with_visible_rows(|rows| rows.get(1).map(|r| (*r).clone())) {
+                        activate(&i);
+                    }
+                }),
+                ctrl(Keysym::e, || with_file(Some(|f| !is_video(f)), |f, _| launch(&with_prefix(&["swappy", "-f"], f)))),
+                ctrl(Keysym::g, || with_file(None, |f, _| launch(&with_prefix(crate::settings::IMAGE_VIEWER, f)))),
+                ctrl(Keysym::m, || with_file(Some(is_video), |f, id| open_compress(&f, id))),
+                ctrl(Keysym::n, || with_file(None, |f, _| show_in_file_manager(&f))),
+            ],
+            on_key: Some(Rc::new(|ev| {
+                // Ctrl+digit copies that row, counted from the top whatever is scrolled into view
+                if let Some(d) = ev.digit.filter(|_| ev.ctrl && !ev.alt) {
+                    if let Some(i) = with_visible_rows(|rows| rows.get(usize::from(d) - 1).map(|r| (*r).clone())) {
+                        activate(&i);
+                    }
+                    return true;
                 }
-            }),
-            ctrl(Keysym::Up, || move_selection(-1)),
-            ctrl(Keysym::Down, || move_selection(1)),
-        ],
-        ctrl_actions: vec![
-            ctrl(Keysym::k, || move_selection(-1)),
-            ctrl(Keysym::j, || move_selection(1)),
-            ctrl(Keysym::c, || {
-                // copy 2nd recent entry
-                if let Some(i) = with_visible_rows(|rows| rows.get(1).map(|r| (*r).clone())) {
-                    activate(&i);
+                // Shift too: plain Ctrl+W sits next to Ctrl+E (edit), a roll onto it wiped the history
+                let hit = ev.ctrl && ev.shift && ev.lower() == Keysym::w;
+                if hit {
+                    wipe();
                 }
-            }),
-            ctrl(Keysym::e, || with_file(Some(|f| !is_video(f)), |f, _| launch(&with_prefix(&["swappy", "-f"], f)))),
-            ctrl(Keysym::g, || with_file(None, |f, _| launch(&with_prefix(crate::settings::IMAGE_VIEWER, f)))),
-            ctrl(Keysym::m, || with_file(Some(is_video), |f, id| open_compress(&f, id))),
-            ctrl(Keysym::n, || with_file(None, |f, _| show_in_file_manager(&f))),
-        ],
-        on_key: Some(Rc::new(|ev| {
-            // Ctrl+digit copies that row, counted from the top whatever is scrolled into view
-            if let Some(d) = ev.digit.filter(|_| ev.ctrl && !ev.alt) {
-                if let Some(i) = with_visible_rows(|rows| rows.get(usize::from(d) - 1).map(|r| (*r).clone())) {
-                    activate(&i);
-                }
-                return true;
-            }
-            // Shift too: plain Ctrl+W sits next to Ctrl+E (edit), a roll onto it wiped the history
-            let hit = ev.ctrl && ev.shift && ev.lower() == Keysym::w;
-            if hit {
-                wipe();
-            }
-            hit
-        })),
-        entries: vec![EntryBinding { id: "entry", entry: e, on_activate: None, on_key: None }],
-    });
+                hit
+            })),
+            entries: vec![EntryBinding { id: "entry", entry: e, on_activate: None, on_key: None }],
+        },
+    );
     w.watch(&streaming_mode());
     streaming_mode().subscribe(|| {
         request_thumbs(); // rows themselves just redraw (watched above): no refetch gap

@@ -69,14 +69,18 @@ impl Verifier {
             }
         });
         let w = Rc::downgrade(&v);
-        bus.watch_name(NAME, || {}, move || {
-            // a restarted fprintd holds no claim of ours
-            let Some(v) = w.upgrade() else { return };
-            let claimed = v.device.borrow().is_some();
-            if claimed {
-                v.fail();
-            }
-        });
+        bus.watch_name(
+            NAME,
+            || {},
+            move || {
+                // a restarted fprintd holds no claim of ours
+                let Some(v) = w.upgrade() else { return };
+                let claimed = v.device.borrow().is_some();
+                if claimed {
+                    v.fail();
+                }
+            },
+        );
         Some(v)
     }
 

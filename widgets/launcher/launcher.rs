@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use crate::lib::apps::{App, exec_argv, fuzzy_query, launch, reload_if_changed};
+use crate::lib::apps::{App, exec_argv, launch, query, reload_if_changed};
 use crate::lib::searchDialog::{SearchSpec, rerun, search_dialog};
 use crate::lib::style::*;
 use crate::lib::tmux::{self, Session};
@@ -43,35 +43,38 @@ fn search(text: &str) -> Vec<Item> {
     if text.is_empty() {
         return vec![];
     }
-    let mut hits: Vec<(i32, Item)> = fuzzy_query(text, 5).into_iter().map(|(s, a)| (s, Item::App(a))).collect();
-    tmux::query(text, |s, t| hits.push((s, Item::Tmux(t))));
-    hits.sort_by_key(|h| std::cmp::Reverse(h.0)); // stable: apps first on ties
-    hits.into_iter().take(5).map(|h| h.1).collect()
+    let mut hits: Vec<Item> = query(text, 5).into_iter().map(Item::App).collect();
+    tmux::query(text, |t| hits.push(Item::Tmux(t)));
+    hits.truncate(5);
+    hits
 }
 
 pub fn launcher() {
-    search_dialog("launcher", SearchSpec {
-        search: Box::new(search),
-        activate: Rc::new(launch_item),
-        shift_activate: Some(Rc::new(break_launch)),
-        row: Box::new(|i, s| {
-            let mut l = s.inherit();
-            l.color = light3();
-            l.font.weight = 700;
-            let text = match i {
-                Item::App(a) => a.name.clone(),
-                Item::Tmux(t) => format!("{}: {}", t.host.unwrap_or("tmux"), t.name),
-            };
-            // app icons are not drawn; their 32px slot keeps the row height
-            let mut n = Node::label(l, text).xalign(0.0).align(Align::Fill, Align::Center);
-            n.style.min_height = 32.0;
-            n
-        }),
-        sensitive: Some(Box::new(|i| !(focus() && blockable(i)))),
-        on_show: Some(Rc::new(|| {
-            reload_if_changed();
-            // after the shown frame is flushed: its spawns never delay it
-            crate::ui::runtime::after_flush(|| tmux::refresh(|| rerun("launcher")));
-        })),
-    });
+    search_dialog(
+        "launcher",
+        SearchSpec {
+            search: Box::new(search),
+            activate: Rc::new(launch_item),
+            shift_activate: Some(Rc::new(break_launch)),
+            row: Box::new(|i, s| {
+                let mut l = s.inherit();
+                l.color = light3();
+                l.font.weight = 700;
+                let text = match i {
+                    Item::App(a) => a.name.clone(),
+                    Item::Tmux(t) => format!("{}: {}", t.host.unwrap_or("tmux"), t.name),
+                };
+                // app icons are not drawn; their 32px slot keeps the row height
+                let mut n = Node::label(l, text).xalign(0.0).align(Align::Fill, Align::Center);
+                n.style.min_height = 32.0;
+                n
+            }),
+            sensitive: Some(Box::new(|i| !(focus() && blockable(i)))),
+            on_show: Some(Rc::new(|| {
+                reload_if_changed();
+                // after the shown frame is flushed: its spawns never delay it
+                crate::ui::runtime::after_flush(|| tmux::refresh(|| rerun("launcher")));
+            })),
+        },
+    );
 }

@@ -46,9 +46,8 @@ fn refresh() {
     let list = notifd::newest(|n| !hidden(n), MAX_SHOWN);
     if !list.is_empty() && HEIGHT_STALE.with(|s| s.replace(false)) {
         // usable area (bars excluded) of the visible workspaces
-        let h = sway::workspaces().and_then(|ws| {
-            ws.arr().iter().filter(|w| w.get("visible").bool() == Some(true)).filter_map(|w| w.get("rect").get("height").int()).min()
-        });
+        let h =
+            sway::workspaces().and_then(|ws| ws.arr().iter().filter(|w| w.get("visible").bool() == Some(true)).filter_map(|w| w.get("rect").get("height").int()).min());
         MAX_HEIGHT.with(|m| m.set(h.map_or(f32::MAX, |h| (h as f32 - SPACE_L).max(0.0))));
     }
     shown().set(list);
@@ -90,7 +89,15 @@ fn item(base: &Style, n: &Notification) -> Node {
         kids.push(Node::hbox(s, SPACE_S, buttons));
     }
     // less on top: the line box already adds space over the text
-    Node::vbox(card, 0.0, vec![Node::hbox(Style { padding: Sides::trbl(SPACE_L - SPACE_S, SPACE_L, SPACE_L - SPACE_S, SPACE_L), ..base.inherit() }, 0.0, vec![Node::vbox(base.inherit(), SPACE_S, kids)])])
+    Node::vbox(
+        card,
+        0.0,
+        vec![Node::hbox(
+            Style { padding: Sides::trbl(SPACE_L - SPACE_S, SPACE_L, SPACE_L - SPACE_S, SPACE_L), ..base.inherit() },
+            0.0,
+            vec![Node::vbox(base.inherit(), SPACE_S, kids)],
+        )],
+    )
 }
 
 pub fn notifications() {

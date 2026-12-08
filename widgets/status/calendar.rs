@@ -92,7 +92,8 @@ pub fn calendar(base: &Style) -> Node {
     cal.background = None;
     // digits sit high in their line box (descender room below): 1px of the bottom padding moves on top
     let pad = SPACE_M - BORDER;
-    let cell = Style { padding: Sides { top: pad + 1.0, bottom: pad - 1.0, ..Sides::all(pad) }, ..cal.inherit() }.border(Sides::all(BORDER), tiny_skia::Color::TRANSPARENT);
+    let cell =
+        Style { padding: Sides { top: pad + 1.0, bottom: pad - 1.0, ..Sides::all(pad) }, ..cal.inherit() }.border(Sides::all(BORDER), tiny_skia::Color::TRANSPARENT);
 
     // "October 2026", centered, bold
     let mut header = cal.inherit();

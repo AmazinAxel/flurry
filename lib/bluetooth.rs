@@ -191,7 +191,12 @@ fn removed(path: &str, ifaces: &[String]) {
 pub fn start() {
     let Some(bus) = dbus::system() else { return };
     bus.subscribe(
-        SignalFilter { sender: Some(BLUEZ.into()), interface: Some("org.freedesktop.DBus.ObjectManager".into()), member: Some("InterfacesAdded".into()), ..Default::default() },
+        SignalFilter {
+            sender: Some(BLUEZ.into()),
+            interface: Some("org.freedesktop.DBus.ObjectManager".into()),
+            member: Some("InterfacesAdded".into()),
+            ..Default::default()
+        },
         |m| {
             if let Ok((path, ifaces)) = m.read2::<dbus::Path<'static>, HashMap<String, PropMap>>() {
                 apply_all(&path, &ifaces);
@@ -199,21 +204,23 @@ pub fn start() {
         },
     );
     bus.subscribe(
-        SignalFilter { sender: Some(BLUEZ.into()), interface: Some("org.freedesktop.DBus.ObjectManager".into()), member: Some("InterfacesRemoved".into()), ..Default::default() },
+        SignalFilter {
+            sender: Some(BLUEZ.into()),
+            interface: Some("org.freedesktop.DBus.ObjectManager".into()),
+            member: Some("InterfacesRemoved".into()),
+            ..Default::default()
+        },
         |m| {
             if let Ok((path, ifaces)) = m.read2::<dbus::Path<'static>, Vec<String>>() {
                 removed(&path, &ifaces);
             }
         },
     );
-    bus.subscribe(
-        SignalFilter::properties_changed(Some(BLUEZ)),
-        |m| {
-            if let (Some(path), Ok((iface, props))) = (m.path(), m.read2::<&str, PropMap>()) {
-                apply(&path, iface, &props);
-            }
-        },
-    );
+    bus.subscribe(SignalFilter::properties_changed(Some(BLUEZ)), |m| {
+        if let (Some(path), Ok((iface, props))) = (m.path(), m.read2::<&str, PropMap>()) {
+            apply(&path, iface, &props);
+        }
+    });
     export_agent(&bus);
     let b2 = bus.clone();
     bus.watch_name(

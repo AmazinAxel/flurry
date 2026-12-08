@@ -136,7 +136,8 @@ fn wire() {
 
 pub fn toggle_sink(s: &Sink) {
     let current = selected().peek();
-    let next: Vec<String> = if current.contains(&s.name) { current.into_iter().filter(|n| *n != s.name).collect() } else { current.into_iter().chain([s.name.clone()]).collect() };
+    let next: Vec<String> =
+        if current.contains(&s.name) { current.into_iter().filter(|n| *n != s.name).collect() } else { current.into_iter().chain([s.name.clone()]).collect() };
     apply_selection(&next);
 }
 

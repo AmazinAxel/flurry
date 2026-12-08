@@ -4,7 +4,11 @@ use crate::lib::mediaPlayer::{is_playing, playlist, song, volume as mpd_volume};
 use crate::lib::menuWindow::GAP;
 use crate::lib::style::*;
 use crate::ui::node::{Align, Node, Sides, Style, TRANSPARENT, levelbar};
-use crate::widgets::status::modules::{mpris::{self, track}, statusIcons::status, time::{self, DAY_INK, DIGIT_BEARING}};
+use crate::widgets::status::modules::{
+    mpris::{self, track},
+    statusIcons::status,
+    time::{self, DAY_INK, DIGIT_BEARING},
+};
 use crate::widgets::status::quicksettings::quicksettings::quick_settings;
 
 /// Ink height of the clock and date; the group is centered in the wallpaper's width.
@@ -49,10 +53,11 @@ fn media(base: &Style) -> Node {
         t.font.weight = 700;
         let a = Style { font: font(SORA, 18.0), ..base.inherit() };
         let show_artist = !artist.is_empty();
-        Node::vbox(Style { padding: Sides::vh(SPACE_M, SPACE_L), ..base.inherit() }, SPACE_S, vec![
-            Node::label(t, title).xalign(0.0).ellipsize(),
-            Node::label(a, artist).xalign(0.0).ellipsize().show(show_artist),
-        ])
+        Node::vbox(
+            Style { padding: Sides::vh(SPACE_M, SPACE_L), ..base.inherit() },
+            SPACE_S,
+            vec![Node::label(t, title).xalign(0.0).ellipsize(), Node::label(a, artist).xalign(0.0).ellipsize().show(show_artist)],
+        )
         .expand(true, false)
         .align(Align::Fill, Align::Center)
     };

@@ -166,11 +166,7 @@ impl Win {
                         // the last hidden window gone and nothing modal (keys, a dim) up, only the bar: the
                         // caches go too (never while another hidden window could reopen on them)
                         let busy = |w: &Win| {
-                            if w.visible() {
-                                w.spec.borrow().keymode != Keymode::None || w.spec.borrow().dim.is_some()
-                            } else {
-                                !w.surfaces.borrow().is_empty()
-                            }
+                            if w.visible() { w.spec.borrow().keymode != Keymode::None || w.spec.borrow().dim.is_some() } else { !w.surfaces.borrow().is_empty() }
                         };
                         if !WINDOWS.with(|ws| ws.borrow().values().any(|w| busy(w))) {
                             super::node::trim_caches();
@@ -205,11 +201,8 @@ impl Win {
 
     fn sync_outputs(self: &Rc<Self>) {
         let spec = self.spec.borrow().clone();
-        let wanted: Vec<(Option<ObjectId>, Option<WlOutput>)> = if spec.per_monitor {
-            wayland::outputs().into_iter().map(|o| (Some(o.wl.id()), Some(o.wl))).collect()
-        } else {
-            vec![(None, None)]
-        };
+        let wanted: Vec<(Option<ObjectId>, Option<WlOutput>)> =
+            if spec.per_monitor { wayland::outputs().into_iter().map(|o| (Some(o.wl.id()), Some(o.wl))).collect() } else { vec![(None, None)] };
         self.surfaces.borrow_mut().retain(|(k, s)| s.alive() && wanted.iter().any(|(w, _)| w == k));
         for (key, output) in wanted {
             if self.surfaces.borrow().iter().any(|(k, _)| *k == key) {

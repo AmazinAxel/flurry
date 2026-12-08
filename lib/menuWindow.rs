@@ -4,21 +4,21 @@ use std::rc::Rc;
 
 use xkbcommon::xkb::Keysym;
 
-use crate::lib::menuState::{close_menu, current};
-use crate::lib::inputControl::modal;
-use crate::lib::wrapFocus::wrap_focus;
 use crate::lib::backgroundSection::background_section;
+use crate::lib::inputControl::modal;
+use crate::lib::menuState::{close_menu, current};
+use crate::lib::scrollStep::scroll_step;
 use crate::lib::style::*;
+use crate::lib::wrapFocus::wrap_focus;
+use crate::lib::{audio, mediaPlayer};
 use crate::ui::node::{Node, Sides, Style};
+use crate::ui::state::State;
 use crate::ui::wayland::{Anchor, Keymode, PointerEvent};
 use crate::ui::window::{Spec, Win};
-use crate::lib::{audio, mediaPlayer};
-use crate::lib::scrollStep::scroll_step;
-use crate::ui::state::State;
+use crate::widgets::status::modules::mpris;
 use crate::widgets::status::quicksettings::quicksettings as qs;
 use crate::widgets::status::status::{MediaSource, media_source, quickstatus};
 use crate::widgets::status::{bluetooth, calendar, network};
-use crate::widgets::status::modules::mpris;
 
 /// Spacing unit inside the cards; also the wallpaper's inner padding.
 pub const GAP: f32 = SPACE_L;
@@ -223,4 +223,3 @@ pub fn menu_window() -> Rc<Win> {
     });
     w
 }
-

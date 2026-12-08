@@ -9,7 +9,7 @@ mod widgets;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 
-use lib::{menuState, mediaPlayer, streamingMode::streaming_mode, xdg};
+use lib::{mediaPlayer, menuState, streamingMode::streaming_mode, xdg};
 use ui::{runtime, window};
 use widgets::{clipboard, focus, lockscreen::lockscreen, notifications::notifications as notifs, record::service, sideview, status};
 

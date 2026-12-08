@@ -1,4 +1,4 @@
-// Search entry + result rows dialog, shared by launcher and pass.
+// Search entry + result rows dialog, shared by launcher and pass. A lone result runs by itself.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -103,10 +103,26 @@ pub fn search_dialog<T: Clone + 'static>(name: &'static str, spec: SearchSpec<T>
         entry.borrow_mut().on_change = Some(Rc::new(move |text: &str| {
             let list = (spec.search)(text);
             selected.set(0);
+            let sensitive = |t: &T| spec.sensitive.as_ref().is_none_or(|f| f(t));
+            let lone = list.len() == 1 && sensitive(&list[0]);
             *items.borrow_mut() = list;
-            if let Some(w) = window::get(name) {
-                w.redraw();
+            if !lone {
+                if let Some(w) = window::get(name) {
+                    w.redraw();
+                }
+                return;
             }
+            // a lone result runs without Enter, unpainted: queued ahead of the key's redraw, which then
+            // finds the window unmapped. On idle: the entry is borrowed here, and hiding clears it.
+            let (items, spec) = (items.clone(), spec.clone());
+            crate::ui::runtime::idle(move || {
+                // a later key in the same batch may have changed the results (that one redrew)
+                let only = items.borrow().first().cloned().filter(|_| items.borrow().len() == 1);
+                let shown = window::get(name).is_some_and(|w| w.visible());
+                if let Some(t) = only.filter(|t| shown && spec.sensitive.as_ref().is_none_or(|f| f(t))) {
+                    (spec.activate)(&t);
+                }
+            });
         }));
     }
 
@@ -185,11 +201,15 @@ pub fn search_dialog<T: Clone + 'static>(name: &'static str, spec: SearchSpec<T>
         })
     };
 
-    input_control(name, build, Opts {
-        on_show: spec.on_show.clone(),
-        on_key: Some(on_key),
-        focus: Some("entry"),
-        entries: vec![EntryBinding { id: "entry", entry, on_activate: Some(activate), on_key: None }],
-        ..Default::default()
-    })
+    input_control(
+        name,
+        build,
+        Opts {
+            on_show: spec.on_show.clone(),
+            on_key: Some(on_key),
+            focus: Some("entry"),
+            entries: vec![EntryBinding { id: "entry", entry, on_activate: Some(activate), on_key: None }],
+            ..Default::default()
+        },
+    )
 }

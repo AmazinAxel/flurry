@@ -264,14 +264,11 @@ pub async fn connect(network: &str, passphrase: Option<Secret>) -> Result<(), Op
 /// Called once at launch; keeps the station state live across iwd restarts.
 pub fn start() {
     let Some(bus) = dbus::system() else { return };
-    bus.subscribe(
-        SignalFilter::properties_changed(Some(IWD)),
-        |m| {
-            if let (Some(path), Ok((iface, changed))) = (m.path(), m.read2::<&str, PropMap>()) {
-                on_properties(&path, iface, changed);
-            }
-        },
-    );
+    bus.subscribe(SignalFilter::properties_changed(Some(IWD)), |m| {
+        if let (Some(path), Ok((iface, changed))) = (m.path(), m.read2::<&str, PropMap>()) {
+            on_properties(&path, iface, changed);
+        }
+    });
     bus.subscribe(SignalFilter { sender: Some(IWD.into()), interface: Some("org.freedesktop.DBus.ObjectManager".into()), ..Default::default() }, |m| {
         let added = m.read2::<dbus::Path, HashMap<String, PropMap>>().ok().map(|(_, i)| i.into_keys().collect::<Vec<_>>());
         let ifaces = added.or_else(|| m.read2::<dbus::Path, Vec<String>>().ok().map(|(_, i)| i)).unwrap_or_default();

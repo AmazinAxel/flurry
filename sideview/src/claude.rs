@@ -95,7 +95,8 @@ fn find_bin() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let user = std::env::var("USER").unwrap_or_default();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let profiles = [Some(PathBuf::from(format!("/etc/profiles/per-user/{user}/bin"))), home.as_ref().map(|h| h.join(".nix-profile/bin")), home.map(|h| h.join(".local/bin"))];
+    let profiles =
+        [Some(PathBuf::from(format!("/etc/profiles/per-user/{user}/bin"))), home.as_ref().map(|h| h.join(".nix-profile/bin")), home.map(|h| h.join(".local/bin"))];
     std::env::split_paths(&path)
         .chain(profiles.into_iter().flatten())
         .map(|d| d.join("claude"))

@@ -30,14 +30,20 @@ pub fn record_menu() {
         },
         Opts {
             actions: vec![
-                (Keysym::space, Rc::new(|| {
-                    start_rec();
-                    hide();
-                })),
-                (Keysym::c, Rc::new(|| {
-                    save_clip();
-                    hide();
-                })),
+                (
+                    Keysym::space,
+                    Rc::new(|| {
+                        start_rec();
+                        hide();
+                    }),
+                ),
+                (
+                    Keysym::c,
+                    Rc::new(|| {
+                        save_clip();
+                        hide();
+                    }),
+                ),
                 (Keysym::r, Rc::new(|| rec_mic().set(!rec_mic().peek()))),
                 (Keysym::q, Rc::new(|| rec_quality().set(if rec_quality().peek() == "Medium" { "Ultra" } else { "Medium" }))),
             ],

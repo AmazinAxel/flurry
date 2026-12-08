@@ -180,10 +180,13 @@ pub fn blink_mute_led(on: bool) {
 }
 
 fn blink_tick(lit: bool) {
-    BLINK.set(Some((runtime::timeout(BLINK_MS, move || {
-        blink_tick(!lit);
-        mute_led();
-    }), !lit)));
+    BLINK.set(Some((
+        runtime::timeout(BLINK_MS, move || {
+            blink_tick(!lit);
+            mute_led();
+        }),
+        !lit,
+    )));
 }
 
 /// Mute LED (laptops' hda::mute) follows the default sink (or blinks); a no-op where it doesn't exist or isn't writable.
@@ -586,9 +589,10 @@ fn apply(sink: &Sink, channels: Option<Vec<f32>>, mute: Option<bool>) {
     settled().set(true);
     let channels = channels.as_deref();
     with(|p| {
-        let route = sink.device.zip(sink.profile_device).and_then(|(dev, pd)| {
-            p.devices.get(&dev).and_then(|(proxy, routes)| routes.iter().find(|r| r.device == pd).map(|r| (*proxy, *r)))
-        });
+        let route = sink
+            .device
+            .zip(sink.profile_device)
+            .and_then(|(dev, pd)| p.devices.get(&dev).and_then(|(proxy, routes)| routes.iter().find(|r| r.device == pd).map(|r| (*proxy, *r))));
         if let Some((dev, r)) = route {
             p.conn.send(dev, pw::PARAMS_SET, |w| {
                 w.id(pw::PARAM_ROUTE).int(0).object(pw::OBJECT_ROUTE, pw::PARAM_ROUTE, |w| {

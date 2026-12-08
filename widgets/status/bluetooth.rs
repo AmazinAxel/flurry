@@ -4,10 +4,10 @@ use std::cell::Cell;
 
 use xkbcommon::xkb::Keysym;
 
-use crate::lib::menuState::{current, focus_menu};
 use crate::lib::bluetooth::{self as bt, Device, bt as bt_state};
 use crate::lib::deviceMenu::{DeviceMenu, FocusMemory, Trailing, aside_row, device_menu, device_row};
 use crate::lib::json;
+use crate::lib::menuState::{current, focus_menu};
 use crate::ui::node::{Node, Style};
 use crate::ui::runtime::{self, Timer};
 use crate::ui::state::global_state;
@@ -118,7 +118,6 @@ pub fn focus_target() -> Option<String> {
     focus_device().map(|d| row_id(&d))
 }
 
-
 /// A confirmation nobody can answer (menu closed) is rejected.
 fn reject_unseen() {
     if current().peek() != Some("bluetooth") && bt_state().with(|b| b.pairing.as_ref().is_some_and(|p| p.confirm)) {
@@ -181,18 +180,10 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
                 _ if d.connected && d.battery >= 0.0 => Trailing::Label(format!("{}%", (d.battery * 100.0).round() as i64)),
                 _ => Trailing::None,
             };
-            device_row(s, id, Some(icon(d)),name_substitute(&d.alias), trailing)
+            device_row(s, id, Some(icon(d)), name_substitute(&d.alias), trailing)
         })
         .collect();
-    device_menu(DeviceMenu {
-        base,
-        powered: b.powered(),
-        power_icon: "bluetooth",
-        scanning: b.discovering(),
-        focus,
-        rows,
-        left: None,
-    })
+    device_menu(DeviceMenu { base, powered: b.powered(), power_icon: "bluetooth", scanning: b.discovering(), focus, rows, left: None })
 }
 
 fn device_by_id(id: &str) -> Option<Device> {
@@ -330,4 +321,3 @@ pub fn key(id: &str, ev: &KeyEvent) -> bool {
     }
     true
 }
-
