@@ -81,11 +81,17 @@ pub fn refresh<F: FnOnce() + Copy + 'static>(changed: F) {
     }
 }
 
-/// Hands each session whose name starts with `term` to `hit`.
+/// A session matches by prefix of its name or of its shown "host: name" (local: "tmux: name");
+/// a remote one also as "tmux: name", so "tmux" lists every host's sessions.
+fn matches(host: Option<&str>, name: &str, term: &str) -> bool {
+    starts_with_ci(name, term) || [Some("tmux"), host].into_iter().flatten().any(|w| starts_with_ci(&format!("{w}: {name}"), term))
+}
+
+/// Hands each session matching `term` to `hit`.
 pub fn query(term: &str, mut hit: impl FnMut(Session)) {
     SOURCES.with(|s| {
         for (i, (names, _)) in s.borrow().iter().enumerate().filter(|(_, (n, _))| !n.is_empty()) {
-            for n in names.iter().filter(|n| starts_with_ci(n, term)) {
+            for n in names.iter().filter(|n| matches(host(i), n, term)) {
                 hit(Session { host: host(i), name: n.clone() });
             }
         }
