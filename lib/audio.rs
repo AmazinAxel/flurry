@@ -638,6 +638,9 @@ pub fn set_volume(sink: &Sink, volume: f64) {
 /// Volume keys on the default speaker: `delta` steps (unmuting, clamped to 0-100%), or None toggles mute
 /// (muting drops volume to 0, unmuting raises it to 100%).
 /// False when nothing changed (no default, or already at the end).
+/// System volume key step; mpd volume keys (mediaPlayer::step_volume) use the same.
+pub const VOLUME_STEP: f64 = 0.05;
+
 pub fn step_volume(delta: Option<f64>) -> bool {
     let Some(s) = default_speaker().filter(Sink::known) else { return false };
     let Some(d) = delta else {

@@ -48,13 +48,15 @@ fn request(cmd: &str, arg: Option<&str>) {
             "toggle" => mediaPlayer::play_pause(),
             "nextPlaylist" => mediaPlayer::chng_playlist(true),
             "prevPlaylist" => mediaPlayer::chng_playlist(false),
+            "volUp" => mediaPlayer::step_volume(true),
+            "volDown" => mediaPlayer::step_volume(false),
             _ => {}
         },
         "brightness" => lib::brightness::step(arg == Some("up")),
         "volume" => {
             let delta = match arg {
-                Some("up") => Some(0.05),
-                Some("down") => Some(-0.05),
+                Some("up") => Some(lib::audio::VOLUME_STEP),
+                Some("down") => Some(-lib::audio::VOLUME_STEP),
                 Some("mute") => None,
                 _ => return,
             };
