@@ -266,6 +266,14 @@ pub fn chng_playlist(next: bool) {
     });
 }
 
+/// Relative mpd volume step in percent (shift+volume keys), same size as the system volume step.
+pub fn step_volume(up: bool) {
+    let n = (crate::lib::audio::VOLUME_STEP * 100.0).round() as i64 * if up { 1 } else { -1 };
+    queued(async move {
+        cmd(&format!("volume {n}")).await;
+    });
+}
+
 /// Quickstatus media block scroll: accumulate and send whole volume steps.
 pub fn media_scroll(dy: f64, wheel: bool) {
     let step = crate::lib::scrollStep::scroll_step(dy, wheel, 5.0, 0.6);
