@@ -229,11 +229,13 @@ thread_local! {
     static TERMINAL_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Opens the terminal setting, floating when the focused workspace holds other apps.
-pub fn open_terminal() {
+/// Opens the terminal setting, floating when the focused workspace holds other apps; `args`
+/// (whitespace-split, no quoting) are appended: the command it runs.
+pub fn open_terminal(args: &str) {
     use crate::settings::{TERMINAL, TERMINAL_FLOATING};
     let float = TERMINAL_FLOATS.with(std::cell::Cell::get);
-    let argv: Vec<String> = (if float { TERMINAL_FLOATING } else { TERMINAL }).iter().map(|s| s.to_string()).collect();
+    let base = if float { TERMINAL_FLOATING } else { TERMINAL };
+    let argv: Vec<String> = base.iter().copied().chain(args.split_whitespace()).map(String::from).collect();
     crate::lib::apps::launch(&argv);
 }
 
