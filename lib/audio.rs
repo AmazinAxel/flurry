@@ -18,7 +18,7 @@ pub struct Sink {
     pub name: String,
     pub description: String,
     pub serial: u64,
-    /// cubic, max over channels
+    /// slider position (`to_slider` of the cubic max over channels): 0 is silent, anything above is audible
     pub volume: f64,
     pub mute: bool,
     channels: Vec<f32>,
@@ -53,7 +53,7 @@ impl Sink {
 
     fn set_props(&mut self, channels: Option<Vec<f32>>, mute: Option<bool>) {
         if let Some(c) = channels {
-            self.volume = c.iter().fold(0.0f32, |a, b| a.max(b.cbrt())) as f64;
+            self.volume = to_slider(peak(&c), floor(&self.name));
             self.channels = c;
         }
         if let Some(m) = mute {
@@ -612,16 +612,41 @@ fn apply(sink: &Sink, channels: Option<Vec<f32>>, mute: Option<bool>) {
     });
 }
 
+/// Lowest audible cubic volume on Bluetooth sinks (others keep the full range): some go silent below a few AVRCP steps while
+/// still reporting a nonzero, unmuted volume. The slider maps (0, 1] onto [FLOOR, 1], so its
+/// smallest nonzero step is audible and anything quieter reads as 0 (muted).
+const FLOOR: f64 = 0.05;
+
+/// Cubic max over channels.
+fn peak(channels: &[f32]) -> f64 {
+    channels.iter().fold(0.0f32, |a, b| a.max(b.cbrt())) as f64
+}
+
+fn floor(name: &str) -> f64 {
+    if name.starts_with("bluez_output") { FLOOR } else { 0.0 }
+}
+
+fn to_slider(cubic: f64, floor: f64) -> f64 {
+    // == 0.0 for floorless sinks: a true 0 stays 0, not the minimum step
+    if cubic == 0.0 || cubic < floor { 0.0 } else { ((cubic - floor) / (1.0 - floor)).max(1e-3) }
+}
+
+fn from_slider(v: f64, floor: f64) -> f64 {
+    if v <= 0.0 { 0.0 } else { floor + v * (1.0 - floor) }
+}
+
 pub fn set_volume(sink: &Sink, volume: f64) {
     let v = volume.clamp(0.0, 1.0);
+    let target = from_slider(v, floor(&sink.name));
+    let max = peak(&sink.channels);
     let channels: Vec<f32> = if sink.channels.is_empty() {
-        vec![v.powi(3) as f32; 2]
+        vec![target.powi(3) as f32; 2]
     } else {
         sink.channels
             .iter()
             .map(|c| {
                 let cur = c.cbrt() as f64;
-                let nv = if sink.volume == 0.0 { v } else { cur * v / sink.volume };
+                let nv = if max == 0.0 { target } else { cur * target / max };
                 nv.powi(3) as f32
             })
             .collect()
@@ -714,9 +739,9 @@ mod tests {
         assert!(!s.known(), "a new node's 1.0 is not its volume yet");
         s.set_route_props(Some(vec![0.027, 0.027]), Some(false));
         assert!(s.known());
-        assert!((s.volume - 0.3).abs() < 1e-3);
+        assert!((s.volume - to_slider(0.3, 0.0)).abs() < 1e-3);
         s.set_node_props(Some(vec![1.0, 1.0]), None);
-        assert!((s.volume - 0.3).abs() < 1e-3, "node Props never override the Route");
+        assert!((s.volume - to_slider(0.3, 0.0)).abs() < 1e-3, "node Props never override the Route");
     }
 
     #[test]
@@ -724,7 +749,7 @@ mod tests {
         let mut s = Sink::default();
         s.set_node_props(Some(vec![0.125, 0.125]), Some(false));
         assert!(s.known());
-        assert!((s.volume - 0.5).abs() < 1e-3);
+        assert!((s.volume - to_slider(0.5, 0.0)).abs() < 1e-3);
     }
 
     /// Against the session's PipeWire (`cargo test live_pipewire -- --ignored --nocapture`):
