@@ -63,7 +63,7 @@ in {
           terminal = lib.mkOption {
             type = nullOr (submodule {
               options = {
-                command = lib.mkOption { type = listOf str; description = "argv of `nop flurry terminal`."; };
+                command = lib.mkOption { type = listOf str; description = "argv of `nop flurry terminal [cmd args]`; the words after `terminal` are appended."; };
                 floating = lib.mkOption { type = listOf str; default = []; description = "argv used instead when the focused workspace has other windows; empty never floats."; };
                 tiledWith = lib.mkOption { type = listOf str; default = []; description = "app_id prefixes that don't count as other windows (the terminal's own, a file manager)."; };
               };
