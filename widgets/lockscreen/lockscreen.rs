@@ -63,7 +63,7 @@ thread_local! {
 global_state! {
     pub fn locked() -> bool = false;
     fn auth_failed() -> Failed = Failed::None;
-    /// the reader is (or is about to be again) listening: false turns the clock white
+    /// false (white clock) only once fingerprint mismatches ran out this lock
     fn fprint_ready() -> bool = true;
     /// a password check is running: the clock dims, so a pressed Enter always shows
     fn checking() -> bool = false;
@@ -193,6 +193,9 @@ fn failure_backoff(n: u32) -> Option<Duration> {
 
 fn handle_keys(ev: &KeyEvent) {
     fprint_kick();
+    if auth_failed().peek() == Failed::Fprint {
+        auth_failed().set(Failed::None);
+    }
     if DISPLAY_OFF.with(Cell::get) {
         set_display(true);
         return;
@@ -424,12 +427,13 @@ struct Fprint {
     reader: Rc<fprintd::Verifier>,
     /// verifies that ended on an unenrolled finger, this lock
     mismatches: Cell<u32>,
-    flash: RefCell<Option<Timer>>,
     /// next delay after a failure (no reader, device busy or resuming, fprintd gone...)
     backoff: Cell<u64>,
     wait: RefCell<Option<Timer>>,
     /// when the system last woke: a reader just resumed reports a spurious bad scan or mismatch
     woke: Cell<Option<Instant>>,
+    /// no Listening yet since the wake: the noise window restarts at the first one
+    rearm: Cell<bool>,
 }
 
 impl Fprint {
@@ -460,6 +464,10 @@ impl Fprint {
         }
         match ev {
             fprintd::Event::Listening => {
+                // the reader may take seconds to come back: its noise follows its first Listening
+                if self.rearm.replace(false) {
+                    self.woke.set(Some(Instant::now()));
+                }
                 self.backoff.set(FPRINT_BACKOFF_MIN);
                 fprint_ready().set(true);
             }
@@ -485,13 +493,10 @@ impl Fprint {
         }
     }
 
-    /// back off instead of spinning: 250ms doubling to 60s. Only a repeated failure turns the
-    /// clock white: a single one (a reader still resuming) is retried before it would show.
+    /// back off instead of spinning: 250ms doubling to 60s. Invisible: a reader still resuming
+    /// (or briefly gone) is no action, so the clock keeps its color.
     fn schedule(self: &Rc<Self>) {
         let ms = self.backoff.get();
-        if ms > FPRINT_BACKOFF_MIN {
-            fprint_ready().set(false);
-        }
         self.backoff.set(next_fprint_backoff(ms));
         let me = self.clone();
         let t = runtime::timeout(ms, move || {
@@ -518,16 +523,8 @@ impl Fprint {
         }
         // a typed password is kept: a palm brushing the reader mid-typing (or a reader just reset
         // by a resume) must not silently empty it, leaving Enter to do nothing
-        if let Some(t) = self.flash.borrow_mut().take() {
-            t.cancel();
-        }
+        // orange until the next action (a key, a sleep): no timer flipping it back
         auth_failed().set(Failed::Fprint);
-        let t = runtime::timeout(400, || {
-            if auth_failed().peek() == Failed::Fprint {
-                auth_failed().set(Failed::None);
-            }
-        });
-        *self.flash.borrow_mut() = Some(t);
     }
 }
 
@@ -551,10 +548,10 @@ pub fn start() {
         let f = Rc::new(Fprint {
             reader,
             mismatches: Cell::new(0),
-            flash: RefCell::default(),
             backoff: Cell::new(FPRINT_BACKOFF_MIN),
             wait: RefCell::default(),
             woke: Cell::new(None),
+            rearm: Cell::new(false),
         });
         FPRINT.with(|s| *s.borrow_mut() = Some(f.clone()));
         // locked before fprintd answered (a restarted shell relocking)
@@ -596,10 +593,12 @@ pub fn start() {
         // released before the suspend cancels the verify, verifying again on wake
         if let Some(f) = FPRINT.with(|f| f.borrow().clone()) {
             f.woke.set((!sleeping().peek()).then(Instant::now));
+            f.rearm.set(!sleeping().peek());
             f.sync();
         }
         if !sleeping().peek() {
             inhibit_sleep(REASON);
+            pam::warm("flurry-auth"); // the first check after a wake skips loading PAM cold
         } else if is_locked() {
             release_sleep();
         } else {
