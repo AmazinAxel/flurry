@@ -130,6 +130,23 @@ fn c_password(p: Secret) -> Option<Secret> {
     Some(Secret::new(c))
 }
 
+/// Loads `service`'s modules (pam_start + pam_end, no authentication, nothing logged) on a worker
+/// thread, so the first check after a wake doesn't wait on a cold page cache.
+pub fn warm(service: &str) {
+    let service = CString::new(service).unwrap_or_default();
+    let user = USER.with(Clone::clone);
+    let _ = std::thread::Builder::new().spawn(move || {
+        extern "C" fn none(_: c_int, _: *mut *const PamMessage, _: *mut *mut PamResponse, _: *mut c_void) -> c_int {
+            19 // PAM_CONV_ERR: never asked, pam_authenticate isn't called
+        }
+        let c = PamConv { conv: none, data: std::ptr::null_mut() };
+        let mut h = std::ptr::null_mut();
+        if unsafe { pam_start(service.as_ptr(), user.as_ptr(), &c, &mut h) } == 0 {
+            unsafe { pam_end(h, 0) };
+        }
+    });
+}
+
 /// Runs PAM `service` for the current user; `on_event` receives conversation messages and the result.
 pub fn authenticate(service: &str, password: Secret, on_event: impl Fn(Event) + 'static) {
     let mut fds = [0; 2];

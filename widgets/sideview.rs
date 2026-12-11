@@ -148,6 +148,7 @@ fn watch_stdout(out: ChildStdout) {
             match l.split_once(' ') {
                 None if l == "mapped" && visible() => {
                     MAPPED.with(|m| m.set(true));
+                    window::drop_hidden_dims();
                     sync_dim();
                 }
                 None if l == "closed" && visible() => hide_sideview(),

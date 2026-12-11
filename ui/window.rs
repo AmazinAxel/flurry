@@ -75,6 +75,18 @@ thread_local! {
     static WINDOWS: RefCell<HashMap<&'static str, Rc<Win>>> = RefCell::default();
 }
 
+/// Another client mapped a surface on the same layer (the sideview): the surfaces hidden dim windows
+/// keep would stack under it, so they go, and the next show stacks (and dims) above it.
+pub fn drop_hidden_dims() {
+    let hidden: Vec<Rc<Win>> = WINDOWS.with(|w| w.borrow().values().filter(|w| !w.visible() && w.spec.borrow().dim.is_some()).cloned().collect());
+    for w in hidden {
+        if let Some(t) = w.reap.take() {
+            t.cancel();
+        }
+        drop(w.surfaces.take());
+    }
+}
+
 pub fn get(name: &str) -> Option<Rc<Win>> {
     WINDOWS.with(|w| w.borrow().get(name).cloned())
 }
