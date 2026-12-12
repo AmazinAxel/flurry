@@ -136,7 +136,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    // first frame: wallpaper + focus menu
+    // first frame: wallpaper
     lib::time::start();
     lib::wallpaper::random_wallpaper();
     lib::wallpaper::wallpaper_window();
@@ -155,7 +155,6 @@ fn main() {
     widgets::launcher::launcher::launcher();
     widgets::pass::pass::pass();
     widgets::pass::passSave::pass_save();
-    window::set_visible("focusMenu", true);
     serve_bindings();
 
     // services once the first frame has gone out: it never waits on them
@@ -184,7 +183,7 @@ fn main() {
         service::start_clipping_service();
         unsafe { libc::malloc_trim(0) };
     };
-    match window::get("focusMenu") {
+    match window::get("wallpaper") {
         Some(w) => w.after_commit(start),
         None => runtime::idle(start),
     }

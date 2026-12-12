@@ -406,11 +406,7 @@ fn unlock_screen() {
 }
 
 fn prepare_unlock() {
-    // the focus menu is what unlocking uncovers, already up and redrawn for the new wallpaper
-    if let Some(w) = window::get("focusMenu") {
-        w.set_keymode(Keymode::None);
-        w.show();
-    }
+    // unlocking uncovers the desktop, redrawn for the new wallpaper
     wallpaper::random_wallpaper();
 }
 
