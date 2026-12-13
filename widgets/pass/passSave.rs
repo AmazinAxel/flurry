@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use xkbcommon::xkb::Keysym;
@@ -49,36 +49,34 @@ pub fn random_password(length: usize) -> Option<String> {
 
 global_state! {
     fn generated() -> bool = false;
+    /// the existing entry an Enter was refused for: the next Enter on it overwrites (its field turns orange)
+    fn confirm() -> Option<String> = None;
 }
 
 thread_local! {
     /// a save is running: the dialog stays up, a second Enter does nothing
     static SAVING: Cell<bool> = const { Cell::new(false) };
-    /// the existing entry an Enter was refused for: the next Enter on it overwrites
-    static CONFIRM: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// The settings' sync argv, when its program is installed.
 async fn sync() {
     let argv = crate::settings::PASS_SYNC_COMMAND;
     if argv.first().is_some_and(|p| crate::lib::apps::in_path(p)) && exec(argv).await.is_err() {
-        notify_send("Pass", "Pass sync failed", "", vec![]);
+        notify_send("Pass", "warning", "Pass sync failed", vec![]);
     }
 }
 
 pub fn pass_save() {
-    let site = entry::new("Website");
-    let user = entry::new("Username");
-    let pass = entry::new("Password");
+    let site = entry::new("");
+    let user = entry::new("");
+    let pass = entry::new("");
     pass.borrow_mut().password = true;
 
     let generate = {
         let pass = pass.clone();
         Rc::new(move || {
-            let Some(mut p) = random_password(20) else {
-                notify_send("Pass", "No randomness for a password", "", vec![]);
-                return;
-            };
+            // no randomness from the kernel: nothing happens
+            let Some(mut p) = random_password(20) else { return };
             pass.borrow_mut().set_text(&p);
             generated().set(true);
             copy_sensitive(&p);
@@ -99,12 +97,11 @@ pub fn pass_save() {
             }
             // overwriting an entry takes a second Enter
             let exists = std::path::Path::new(&format!("{}/{s}.gpg", super::pass::store())).exists();
-            if exists && CONFIRM.with(|c| c.borrow().as_deref() != Some(&s)) {
-                notify_send("Pass", &format!("{s} exists"), "Press Enter again to overwrite it", vec![]);
-                CONFIRM.with(|c| *c.borrow_mut() = Some(s));
+            if exists && confirm().peek().as_deref() != Some(s.as_str()) {
+                confirm().set(Some(s));
                 return;
             }
-            CONFIRM.with(|c| c.borrow_mut().take());
+            confirm().set(None);
             SAVING.with(|b| b.set(true));
             // wiped on drop
             let p = pass.borrow_mut().take_secret();
@@ -124,9 +121,8 @@ pub fn pass_save() {
                         drop(p);
                         sync().await;
                     }
-                    o => {
-                        let err = o.map(|o| o.stderr.trim().to_string()).unwrap_or_else(|| "pass could not be started".into());
-                        notify_send("Pass", "Unable to save password", &err, vec![]);
+                    _ => {
+                        notify_send("Pass", "warning", "Can't save password", vec![]);
                     }
                 }
             });
@@ -142,12 +138,13 @@ pub fn pass_save() {
                 base.inherit(),
                 SPACE_S,
                 vec![
-                    plain_entry(&base, &site, "site", focus == Some("site")),
-                    plain_entry(&base, &user, "user", focus == Some("user")),
-                    plain_entry_bordered(&base, &pass, "pass", if generated { blue2() } else { dark4() }, focus == Some("pass")),
+                    plain_entry_bordered(&base, &site, "site", "link", if confirm().peek().is_some() { orange() } else { dark4() }, focus == Some("site")),
+                    plain_entry(&base, &user, "user", "person", focus == Some("user")),
+                    plain_entry_bordered(&base, &pass, "pass", "lock", if generated { blue2() } else { dark4() }, focus == Some("pass")),
                 ],
             );
-            let header = Node::label(header_style(&base), "Password");
+            // no title: the wallpaper strip alone, the fields' icons say what this is
+            let header = Node::label(header_style(&base), "");
             Node::hbox(base.inherit(), 0.0, vec![background_section(&base, header, Some(content), 300.0, 400.0)]).align(Align::Center, Align::Center)
         }
     };
@@ -162,7 +159,7 @@ pub fn pass_save() {
     // input_control clears the entries on show and hide
     let reset = Rc::new(|| {
         generated().set(false);
-        CONFIRM.with(|c| c.borrow_mut().take());
+        confirm().set(None);
     });
     let tab = {
         let generate = generate;
@@ -174,6 +171,14 @@ pub fn pass_save() {
             true
         })
     };
+    // editing the name drops a pending overwrite (and its orange) at once; the key still edits
+    let edit_site = Rc::new(|ev: &crate::ui::wayland::KeyEvent| {
+        let edits = ev.ch.is_some() || ev.ctrl || [Keysym::BackSpace, Keysym::Delete].contains(&ev.sym);
+        if edits && confirm().peek().is_some() {
+            confirm().set(None);
+        }
+        false
+    });
     let w = input_control(
         "passSave",
         build,
@@ -181,7 +186,7 @@ pub fn pass_save() {
             on_show: Some(reset),
             focus: Some("site"),
             entries: vec![
-                EntryBinding { id: "site", entry: site, on_activate: Some(goto("user")), on_key: None },
+                EntryBinding { id: "site", entry: site, on_activate: Some(goto("user")), on_key: Some(edit_site) },
                 EntryBinding { id: "user", entry: user, on_activate: Some(goto("pass")), on_key: None },
                 EntryBinding { id: "pass", entry: pass, on_activate: Some(save), on_key: Some(tab) },
             ],
@@ -189,6 +194,7 @@ pub fn pass_save() {
         },
     );
     w.watch(&generated());
+    w.watch(&confirm());
 }
 
 #[cfg(test)]

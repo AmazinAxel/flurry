@@ -32,6 +32,8 @@ pub struct Notification {
     pub desktop_entry: String,
     /// urgency hint 2
     pub critical: bool,
+    /// flurry's own (send_local): an icon name shows the card as that icon, oversized, beside large text
+    pub icon: &'static str,
     /// sent by flurry itself (send_local)
     pub local: bool,
     /// unique bus name of the D-Bus client that sent it ("" when local): only it may close it
@@ -226,7 +228,7 @@ fn next_id() -> u32 {
 
 /// Adds a notification (the Notify method body); returns its id. `sender` is "" for local ones.
 #[allow(clippy::too_many_arguments)]
-fn add(app_name: &str, replaces_id: u32, summary: &str, body: &str, actions: Vec<(String, String)>, hints: Hints, expire_timeout: i32, sender: &str) -> u32 {
+fn add(app_name: &str, icon: &'static str, replaces_id: u32, summary: &str, body: &str, actions: Vec<(String, String)>, hints: Hints, expire_timeout: i32, sender: &str) -> u32 {
     // a D-Bus client can't take over a local one (its actions would run under the client's label);
     // any client may replace another's: `notify-send -r` connects anew (a new unique name) each time
     let replaced = replaces_id != 0 && NOTIFS.with(|n| n.borrow().map.get(&replaces_id).is_some_and(|x| !x.local || sender.is_empty()));
@@ -242,6 +244,7 @@ fn add(app_name: &str, replaces_id: u32, summary: &str, body: &str, actions: Vec
     let n = Notification {
         id,
         app_name: cap(app_name),
+        icon,
         summary: cap(summary),
         body: cap(body),
         actions,
@@ -276,13 +279,20 @@ fn add(app_name: &str, replaces_id: u32, summary: &str, body: &str, actions: Vec
 }
 
 /// notify-send replacement for flurry's own notifications; `on_action` gets the invoked action id.
-pub fn send_local(app_name: &str, summary: &str, body: &str, actions: &[(String, String)], on_action: impl Fn(&str) + 'static) -> u32 {
+pub fn send_local(app_name: &str, icon: &'static str, summary: &str, actions: &[(String, String)], on_action: impl Fn(&str) + 'static) -> u32 {
     // registered before add() so a handler sees it if the notification is hidden right away
     let id = free_id();
     LOCAL_ACTIONS.with(|a| a.borrow_mut().insert(id, Rc::new(on_action)));
-    let got = add(app_name, 0, summary, body, actions.to_vec(), Hints::default(), -1, "");
+    let got = add(app_name, icon, 0, summary, "", actions.to_vec(), Hints::default(), -1, "");
     debug_assert_eq!(got, id);
     got
+}
+
+/// Replaces the summary of local notification `id` in place (same card, actions and handler), if it's
+/// still up.
+pub fn update_local(id: u32, summary: &str) {
+    let Some(n) = get(id).filter(|n| n.local) else { return };
+    add(&n.app_name, n.icon, id, summary, "", n.actions, Hints::default(), -1, "");
 }
 
 /// Method handlers return None on bad arguments: dbus.rs answers InvalidArgs.
@@ -299,7 +309,7 @@ pub fn start() {
         let actions = read_actions(&mut it)?;
         let hints = read_hints(&mut it)?;
         let timeout: i32 = it.read().ok()?;
-        let id = add(app, replaces, summary, body, actions, hints, timeout, &sender);
+        let id = add(app, "", replaces, summary, body, actions, hints, timeout, &sender);
         Some(m.method_return().append1(id))
     });
     bus.export(IFACE, "CloseNotification", |m| {
@@ -336,17 +346,17 @@ mod tests {
     #[test]
     fn ids_skip_used_and_wrap() {
         NEXT_ID.with(|n| n.set(u32::MAX));
-        let a = add("t", 0, "a", "", vec![], Hints::default(), -1, "");
+        let a = add("t", "", 0, "a", "", vec![], Hints::default(), -1, "");
         assert_eq!(a, u32::MAX);
         assert_eq!(free_id(), 1);
         NEXT_ID.with(|n| n.set(a));
         assert_eq!(next_id(), 1, "in-use id skipped");
         // a D-Bus client can't replace a local one
-        assert_ne!(add("t", a, "b", "", vec![], Hints::default(), -1, ":1.5"), a);
-        assert_eq!(add("t", a, "c", "", vec![], Hints::default(), -1, ""), a);
+        assert_ne!(add("t", "", a, "b", "", vec![], Hints::default(), -1, ":1.5"), a);
+        assert_eq!(add("t", "", a, "c", "", vec![], Hints::default(), -1, ""), a);
         // but may replace another client's (notify-send -r reconnects)
-        let d = add("t", 0, "d", "", vec![], Hints::default(), -1, ":1.6");
-        assert_eq!(add("t", d, "e", "", vec![], Hints::default(), -1, ":1.7"), d);
+        let d = add("t", "", 0, "d", "", vec![], Hints::default(), -1, ":1.6");
+        assert_eq!(add("t", "", d, "e", "", vec![], Hints::default(), -1, ":1.7"), d);
         assert_eq!(newest(|_| true, 1)[0].summary, "e");
     }
 

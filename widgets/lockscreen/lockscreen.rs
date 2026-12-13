@@ -375,7 +375,7 @@ pub fn lock_screen() {
     if !wayland::lock(on_lock_event) {
         if fresh && !wayland::is_locking() {
             set_marker(false); // refused
-            crate::lib::notifySend::notify_send("Lock", "The screen could not be locked", "", Vec::new());
+            crate::lib::notifySend::notify_send("Lock", "warning", "Can't lock screen", Vec::new());
         }
         // refused, or already locked: a pending action/display-off must not fire on a later lock.
         // Still locking: Locked will run them.
@@ -525,10 +525,9 @@ impl Fprint {
 }
 
 pub fn start() {
-    // without it every password fails: say so now, not at the first unlock
+    // without it every password fails: say so now (in the log), not at the first unlock
     if !std::path::Path::new("/etc/pam.d/flurry-auth").exists() {
         eprintln!("flurry: /etc/pam.d/flurry-auth is missing: unlocking needs security.pam.services.flurry-auth");
-        crate::lib::notifySend::notify_send("Lock", "PAM service flurry-auth is missing", "Unlocking will fail: set security.pam.services.flurry-auth", Vec::new());
     }
     logind::on_lock(lock_screen);
     fprintd::available(|yes| {

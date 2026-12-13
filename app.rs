@@ -125,6 +125,10 @@ fn parse_request(line: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn main() {
+    // weekday and month names (strftime) in the user's language: libc starts in the C locale
+    unsafe {
+        libc::setlocale(libc::LC_TIME, c"".as_ptr());
+    }
     // big temporaries (paint layers, decodes) straight from/back to the kernel: glibc's adaptive
     // threshold otherwise moves them onto the heap after the first free, where they stay resident
     unsafe {

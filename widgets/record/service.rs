@@ -1,7 +1,6 @@
 // gpu-screen-recorder: manual recordings and the always-on replay clipper.
 
 use std::cell::RefCell;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::lib::battery::battery;
@@ -25,7 +24,6 @@ thread_local! {
 global_state! {
     pub fn is_rec() -> bool = false;
     pub fn rec_mic() -> bool = false;
-    pub fn rec_quality() -> &'static str = "Ultra";
 }
 
 fn videos() -> String {
@@ -40,20 +38,8 @@ fn locked() -> bool {
     crate::widgets::lockscreen::lockscreen::locked().peek()
 }
 
-/// Keeps the last stderr line, the likely reason for a failure.
-fn keep_last(into: &Rc<RefCell<String>>) -> impl Fn(&str) + 'static {
-    let into = into.clone();
-    move |l: &str| {
-        let l = l.trim();
-        if !l.is_empty() {
-            *into.borrow_mut() = l.chars().take(200).collect();
-        }
-    }
-}
-
-fn report(title: &str, stderr: &str, code: i32) {
-    let reason = if stderr.is_empty() { format!("exit code {code}") } else { stderr.to_string() };
-    notify_send("Recorder", title, &reason, vec![]);
+fn report(title: &'static str) {
+    notify_send("Recorder", "warning", title, vec![]);
 }
 
 fn stop_clipper() {
@@ -74,11 +60,9 @@ fn sync_clipper(restart: bool) {
     }
     let Some(monitor) = sway::focused_output() else { return };
     let clips = format!("{}/Clips", videos());
-    let err = Rc::new(RefCell::new(String::new()));
     let started = Instant::now();
     let exit = {
-        let err = err.clone();
-        move |code| {
+        move |_| {
             // still listed: it died on its own, not stopped by us
             let died = CLIPPER.with(|c| c.borrow_mut().take_if(|(p, _)| p.exited()).is_some());
             if !died {
@@ -87,12 +71,12 @@ fn sync_clipper(restart: bool) {
             if started.elapsed() >= MIN_RUN {
                 sync_clipper(false);
             } else {
-                report("Replay clipper stopped", &err.borrow(), code);
+                report("Replay clipper stopped");
             }
         }
     };
     let argv = ["gpu-screen-recorder", "-a", audio_sources(), "-q", "medium", "-w", &monitor, "-o", &clips, "-f", "30", "-r", "30", "-c", "mp4", "-v", "no"];
-    if let Some(p) = process::spawn_lines(&argv, copy_uri, keep_last(&err), exit) {
+    if let Some(p) = process::spawn_lines(&argv, copy_uri, |_| {}, exit) {
         CLIPPER.with(|c| *c.borrow_mut() = Some((p, monitor)));
     }
 }
@@ -123,11 +107,8 @@ pub fn start_rec() {
     let Some(monitor) = sway::focused_output() else { return };
     stop_clipper();
     let file = format!("{}/Captures/{}.mp4", videos(), format(now_secs() as i64, "%Y-%m-%d_%H-%M-%S"));
-    let q = rec_quality().peek().to_lowercase();
-    let err = Rc::new(RefCell::new(String::new()));
     let exit = {
-        let err = err.clone();
-        move |code| {
+        move |_| {
             let Some((_, file)) = REC.with(|r| r.borrow_mut().take()) else { return };
             // stop_rec clears is_rec before signalling; still set means it ended on its own
             let stopped = !is_rec().peek();
@@ -135,13 +116,13 @@ pub fn start_rec() {
             if stopped && std::fs::metadata(&file).is_ok_and(|m| m.len() > 0) {
                 copy_uri(&file);
             } else {
-                report("Recording failed", &err.borrow(), code);
+                report("Recording failed");
             }
             sync_clipper(false);
         }
     };
-    let argv = ["gpu-screen-recorder", "-a", audio_sources(), "-q", &q, "-w", &monitor, "-o", &file, "-v", "no"];
-    match process::spawn_lines(&argv, |_| {}, keep_last(&err), exit) {
+    let argv = ["gpu-screen-recorder", "-a", audio_sources(), "-q", "ultra", "-w", &monitor, "-o", &file, "-v", "no"];
+    match process::spawn_lines(&argv, |_| {}, |_| {}, exit) {
         Some(p) => {
             REC.with(|r| *r.borrow_mut() = Some((p, file)));
             is_rec().set(true);

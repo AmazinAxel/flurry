@@ -190,10 +190,18 @@ R(x, y, w, h) = filled rectangle, H(x, y, w, h) = cutout, polygons are vertex li
   - band hole: (3.0503,7.0503) (5.1005,5) (10.8995,5) (12.9497,7.0503) (11.5355,8.4645) (10.0711,7)
     (5.9289,7) (4.4645,8.4645)
 - bell-off, mic-off, wifi-off: the base icon with rule 29's slash and gap.
+- battery-warning: battery-full with a "!" cut out: H(7,5,2,4) H(7,11,2,2)
+- octagon (warning): rule 26 with c (8,8), r 7: corners 2.8995 either side of each flat's middle
+- warning: the octagon minus battery-warning's "!": H(7,3,2,6) H(7,11,2,2). Ink 146, the one solid over 132: the
+  "!" matches battery-warning's, and a 14x14 octagon can't lose more without breaking rule 24.
+- person: R(5,1,6,6), polygon (2,15) (2,11) (4,9) (12,9) (14,11) (14,15)
+- link (wide, 14x10): C (1,3) (7,3) (7,5) (3,5) (3,11) (7,11) (7,13) (1,13), its mirror about x 8, R(5,7,6,2)
+- trash (amazinaxel.com): R(5,1,6,2) R(1,3,14,2), polygon (3,7) (5,7) (5,13) (11,13) (11,7) (13,7) (13,15) (3,15)
 
 Ink coverage (filled area in square units; `cargo test sizes -- --nocapture` prints it) runs from 60
-to 132. Solid objects: phone 132, battery-full 128, vpn 121, lock 120, keyboard 116, pause 112, mouse 110,
-speaker 104, headphones 104, wired 104. Glyphs and shaped objects: volume 66 to 82, mic 84, mic-off
+to 132. Solid objects: warning 146, phone 132, battery-full 128, vpn 121, lock 120, battery-warning 116,
+keyboard 116, pause 112, mouse 110, person 104,
+speaker 104, headphones 104, wired 104. Glyphs and shaped objects: trash 84, link 84, volume 66 to 82, mic 84, mic-off
 78, bluetooth 73 (on: 82), play 70.5, refresh 67, bell-off 66, brightness 62 to 64, Wi-Fi 60 to 61.
 A new solid object MUST land in 100 to 132, a new glyph or shaped object in 60 to 85. Sole floor
 below 60: a glyph that is nothing but 2-thick lines at its full class size can't get heavier without

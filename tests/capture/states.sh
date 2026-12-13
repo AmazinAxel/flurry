@@ -19,6 +19,8 @@ key -k Return; shot focusTask
 
 req toggleStatus; shot status
 req toggleStreamingMode; shot status-streaming
+req toggleWifi; shot wifi-streaming
+req closeMenu; req toggleStatus
 req toggleStreamingMode
 req closeMenu
 
@@ -41,7 +43,7 @@ toggle passSave; key 'example.org'; key -k Return; key 'me'; shot passSave
 key -k Escape
 
 req record; shot recordMenu
-key q; key r; shot recordMenu-toggled
+key r; shot recordMenu-toggled
 key -k Escape
 
 toggle powermenu; shot powermenu
