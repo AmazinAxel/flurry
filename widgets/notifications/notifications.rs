@@ -60,8 +60,8 @@ fn collapse_lines(text: &str) -> String {
 
 /// Card width, margins included.
 const CARD_W: f32 = 280.0;
-/// Icon size on flurry's own cards: 4 px per grid unit.
-const HERO_ICON: f32 = 64.0;
+/// Icon size on flurry's own cards: 3 px per grid unit, its 14 unit glyphs about the 28 px text's line height.
+const HERO_ICON: f32 = 48.0;
 /// The most text beside it: what the card leaves past its margins, border, padding, the icon and the gap.
 /// Set as the text's width, so its lines wrap the same when measured as when drawn.
 const HERO_TEXT: f32 = CARD_W - SPACE_L - SWAY_GAP - 2.0 * (BORDER + SPACE_L) - HERO_ICON - SPACE_L;
