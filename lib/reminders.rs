@@ -95,8 +95,9 @@ fn check() {
             // its end checks again, with the size
             rescan();
         } else if let Some(dir) = downloads_dir() {
+            let label = tilde(&dir);
             let argv: Vec<String> = settings::FILE_MANAGER.iter().map(|s| s.to_string()).chain([dir]).collect();
-            let id = notifySend::notify_send("Cleanup", "Empty Downloads", "", vec![(1, "View folder".into(), argv)]);
+            let id = notifySend::notify_send("Cleanup", "trash", &size_text(DOWNLOADS_SIZE.with(Cell::get)), vec![(1, label, argv)]);
             DOWNLOADS_NOTE.with(|n| n.set(Some((id, now))));
         }
     }
@@ -107,7 +108,7 @@ fn check() {
 }
 
 fn send_sync() {
-    let id = notifd::send_local("Sync", "Sync system", "", &[("1".into(), "Update & Sync".into())], |action| {
+    let id = notifd::send_local("Sync", "refresh", "", &[("1".into(), "Sync".into())], |action| {
         if action != "1" {
             return;
         }
@@ -195,4 +196,36 @@ fn watch(ino: Option<OwnedFd>) {
         STALE.with(|s| s.set(true));
         runtime::idle_once(check);
     });
+}
+
+/// `bytes` in SI units, one decimal under 10 ("1.0GB", "12GB", "340MB"): numbers and unit symbols
+/// read the same in any language.
+fn size_text(bytes: u64) -> String {
+    let units = [("GB", 1e9), ("MB", 1e6), ("kB", 1e3)];
+    let b = bytes as f64;
+    let (unit, scale) = units.into_iter().find(|&(_, s)| b >= s).unwrap_or(("B", 1.0));
+    let v = b / scale;
+    if v < 10.0 && scale > 1.0 { format!("{v:.1}{unit}") } else { format!("{v:.0}{unit}") }
+}
+
+/// `path` with the home directory shown as ~.
+fn tilde(path: &str) -> String {
+    let home = xdg::home_dir();
+    match path.strip_prefix(home.trim_end_matches('/')) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size_text;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(size_text(1_000_000_000), "1.0GB");
+        assert_eq!(size_text(12_400_000_000), "12GB");
+        assert_eq!(size_text(340_000_000), "340MB");
+        assert_eq!(size_text(999), "999B");
+    }
 }

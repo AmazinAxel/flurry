@@ -10,7 +10,6 @@ use crate::lib::deviceMenu::{DeviceMenu, FocusMemory, Trailing, aside_row, devic
 use crate::lib::iwd::{self, DEVICE, KNOWN_NETWORK, NETWORK, STATION};
 use crate::lib::menuState::{current, focus_menu};
 use crate::lib::menuWindow::watch_in;
-use crate::lib::notifySend::notify_send;
 use crate::lib::searchDialog::plain_entry;
 use crate::lib::streamingMode::streaming_mode;
 use crate::lib::style::{SPACE_L, SPACE_S};
@@ -228,17 +227,13 @@ async fn scan() {
     }
 }
 
-/// Connects to `path`; a failure (e.g. a wrong password) shows as a notification, the menu having
-/// no inline error.
+/// Connects to `path`; a failure (e.g. a wrong password) is silent: the network just stays unjoined.
 fn join(path: &str, passphrase: Option<Secret>) {
     PENDING.with(|p| *p.borrow_mut() = path.to_string());
     connecting().set(path.to_string());
     let path = path.to_string();
     runtime::spawn(async move {
-        if let Err(Some(e)) = iwd::connect(&path, passphrase).await {
-            let ssid = nets().with(|l| l.iter().find(|(p, _)| *p == path).map(|(_, n)| n.ssid.clone())).unwrap_or_default();
-            notify_send("Wi-Fi", &format!("Could not connect to {ssid}"), &e, vec![]);
-        }
+        let _ = iwd::connect(&path, passphrase).await;
         if PENDING.with(|p| *p.borrow() == path) {
             PENDING.with(|p| p.borrow_mut().clear());
         }
@@ -284,7 +279,7 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
         return Node::vbox(base.inherit(), SPACE_L, vec![wired, tunnel]).expand(true, false);
     }
     if streaming_mode().peek() {
-        return Node::label(base.inherit(), "Streaming mode enabled").align(Align::Center, Align::Fill).expand(true, false);
+        return Node::icon(base.inherit(), "bell-off", 48.0).align(Align::Center, Align::Center).expand(true, false);
     }
     let on = iwd::powered().peek();
     let (conn, joining) = (connected().peek(), connecting().peek());
@@ -298,7 +293,7 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
         if let Some((p, e)) = &pw
             && *p == path
         {
-            let mut entry = plain_entry(base, e, "wifi-password", focus == Some("wifi-password"));
+            let mut entry = plain_entry(base, e, "wifi-password", "lock", focus == Some("wifi-password"));
             entry.style.margin = Sides::all(SPACE_S);
             rows.push(entry);
         }
@@ -360,7 +355,7 @@ pub fn activate(id: &str) -> Option<Option<String>> {
                     close_password();
                     return Some(None);
                 }
-                let e = entry::new("Password");
+                let e = entry::new("");
                 e.borrow_mut().password = true;
                 PASSWORD.with(|p| *p.borrow_mut() = Some((path, e)));
                 return Some(Some("wifi-password".into()));

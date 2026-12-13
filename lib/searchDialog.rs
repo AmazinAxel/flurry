@@ -9,7 +9,7 @@ use crate::lib::backgroundSection::background_section;
 use crate::lib::inputControl::{EntryBinding, Opts, input_control};
 use crate::lib::style::*;
 use crate::ui::entry::{self, EntryRef, Look};
-use crate::ui::node::{Node, Sides, Style, rgba};
+use crate::ui::node::{Align, Node, Sides, Style, rgba};
 use crate::ui::window::{self, Win};
 
 pub struct SearchSpec<T> {
@@ -32,12 +32,12 @@ pub fn search_entry(base: &Style, entry: &EntryRef) -> Node {
 }
 
 /// Graphite `entry` (passSave fields, wifi password) with flurry's square corners.
-pub fn plain_entry(base: &Style, e: &EntryRef, id: &'static str, focused: bool) -> Node {
-    plain_entry_bordered(base, e, id, dark4(), focused)
+pub fn plain_entry(base: &Style, e: &EntryRef, id: &'static str, icon: &'static str, focused: bool) -> Node {
+    plain_entry_bordered(base, e, id, icon, dark4(), focused)
 }
 
-/// `plain_entry` with another border color.
-pub fn plain_entry_bordered(base: &Style, e: &EntryRef, id: &'static str, border: tiny_skia::Color, focused: bool) -> Node {
+/// `plain_entry` with another border color. `icon` (none if "") leads the field in place of a text label.
+pub fn plain_entry_bordered(base: &Style, e: &EntryRef, id: &'static str, icon: &'static str, border: tiny_skia::Color, focused: bool) -> Node {
     let mut s = base.inherit();
     s.min_height = 36.0;
     s.padding = Sides::vh(0.0, SPACE_M);
@@ -45,7 +45,12 @@ pub fn plain_entry_bordered(base: &Style, e: &EntryRef, id: &'static str, border
     s = s.border(Sides::all(BORDER), border);
     // Graphite entry text; :focus-within never matches (GTK does not consider layer windows active)
     s.color = entry_text();
-    Node::hbox(s.clone(), 0.0, vec![entry::text_node(e, s.inherit(), look(&s, focused))]).focusable(id).expand(true, false)
+    let mut kids = vec![];
+    if !icon.is_empty() {
+        kids.push(Node::icon(s.inherit(), icon, 16.0).align(Align::Start, Align::Center));
+    }
+    kids.push(entry::text_node(e, s.inherit(), look(&s, focused)).expand(true, false));
+    Node::hbox(s.clone(), SPACE_M, kids).focusable(id).expand(true, false)
 }
 
 /// Entry text in the style's color, with the Graphite selection; the caret while typing goes there.

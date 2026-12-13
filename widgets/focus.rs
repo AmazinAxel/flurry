@@ -72,13 +72,24 @@ pub fn start_break(argv: Vec<String>) {
                 crate::lib::notifd::dismiss(id);
             }
         });
-        let t = runtime::timeout((RUN_SECS - WARN_SECS) * 1000, || {
-            let id = crate::lib::notifySend::notify_send("Focus", &format!("App closing in {WARN_SECS}s"), "", vec![]);
-            CLOSING_NOTIF.with(|n| n.set(id));
-        });
+        let t = runtime::timeout((RUN_SECS - WARN_SECS) * 1000, || countdown(WARN_SECS));
         BREAK_TIMERS.with(|x| x.borrow_mut().push(t));
     });
     BREAK_TIMERS.with(|x| x.borrow_mut().push(t));
+}
+
+/// The closing warning: a warning icon over the seconds left ("15s", "14s", ...), one card counted down
+/// in place each second until the app closes.
+fn countdown(left: u64) {
+    let text = format!("{left}s");
+    match CLOSING_NOTIF.with(Cell::get) {
+        0 => CLOSING_NOTIF.with(|n| n.set(crate::lib::notifySend::notify_send("Focus", "warning", &text, vec![]))),
+        id => crate::lib::notifd::update_local(id, &text),
+    }
+    if left > 1 {
+        let t = runtime::timeout(1000, move || countdown(left - 1));
+        BREAK_TIMERS.with(|x| x.borrow_mut().push(t));
+    }
 }
 
 pub fn toggle_focus() {

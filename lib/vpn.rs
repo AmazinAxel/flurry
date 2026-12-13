@@ -55,8 +55,8 @@ fn job_removed(unit: &str, m: &dbus::Message) {
     }
     if result != "done" {
         settle();
-        let failed = if want { "Could not connect" } else { "Could not disconnect" };
-        notify_send("VPN", failed, &format!("{unit}: {result}"), vec![]);
+        let failed = if want { "Can't connect to VPN" } else { "Can't disconnect from VPN" };
+        notify_send("VPN", "warning", failed, vec![]);
     } else if LINK.get() != want {
         // the unit finished without moving the link
         settle();
@@ -80,14 +80,14 @@ pub fn toggle() {
     }
     let want = !on().peek();
     // restart, not start: the unit may still be active with its link downed by hand
-    let (member, failed) = if want { ("RestartUnit", "Could not connect") } else { ("StopUnit", "Could not disconnect") };
+    let (member, failed) = if want { ("RestartUnit", "Can't connect to VPN") } else { ("StopUnit", "Can't disconnect from VPN") };
     let msg = method("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", member).append2(unit, "replace");
     PENDING.set(Some(want));
     on().set(want);
     bus.call_cb(msg, move |r| {
-        if let Err(e) = r {
+        if r.is_err() {
             settle();
-            notify_send("VPN", failed, &e, vec![]);
+            notify_send("VPN", "warning", failed, vec![]);
         }
     });
 }

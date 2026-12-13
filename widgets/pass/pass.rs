@@ -76,7 +76,6 @@ fn copy_pair(name: &str) {
         let mut out = match exec(&["pass", "show", "--", &name]).await {
             Ok(o) => o,
             Err(mut e) => {
-                crate::lib::notifySend::notify_send("Pass", "pass show failed", e.trim(), vec![]);
                 crate::ui::entry::wipe(&mut e);
                 return;
             }

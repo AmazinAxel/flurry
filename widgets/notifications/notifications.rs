@@ -58,6 +58,33 @@ fn collapse_lines(text: &str) -> String {
     text.split('\n').map(|l| l.trim_end_matches('\r')).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n")
 }
 
+/// Card width, margins included.
+const CARD_W: f32 = 280.0;
+/// Icon size on flurry's own cards: 4 px per grid unit.
+const HERO_ICON: f32 = 64.0;
+/// The most text beside it: what the card leaves past its margins, border, padding, the icon and the gap.
+/// Set as the text's width, so its lines wrap the same when measured as when drawn.
+const HERO_TEXT: f32 = CARD_W - SPACE_L - SWAY_GAP - 2.0 * (BORDER + SPACE_L) - HERO_ICON - SPACE_L;
+
+/// A card flurry sent itself: its icon oversized beside its summary in large type, vertically centered,
+/// the pair centered across the card (the icon alone when there's no text).
+fn hero(base: &Style, n: &Notification) -> Node {
+    let icon = Node::icon(base.inherit(), n.icon, HERO_ICON).align(Align::Center, Align::Center);
+    let summary = collapse_lines(&n.summary);
+    let mut kids = vec![icon];
+    if !summary.trim().is_empty() {
+        let mut big = base.inherit();
+        // a value (12%, 15s, 1.0GB) at full size; a message (an error, in English) a step down so it wraps by word
+        big.font.size = if summary.chars().count() <= 8 { 28.0 } else { 20.0 };
+        big.font.family = SORA;
+        big.font.weight = 700;
+        // as wide as its longest line, up to the room left: short text keeps the pair narrow and centered
+        let line = crate::ui::text::layout(&summary, &big.font, None, crate::ui::text::Wrap::None, false).width().ceil();
+        kids.push(Node::label(big, summary).wrap(1.0).max_lines(3).xalign(0.0).size(line.min(HERO_TEXT), 0.0).align(Align::Start, Align::Center));
+    }
+    Node::hbox(base.inherit(), SPACE_L, kids).align(Align::Center, Align::Center).expand(true, false)
+}
+
 fn item(base: &Style, n: &Notification) -> Node {
     let mut card = status_element(base);
     card.margin = Sides::trbl(SWAY_GAP, SWAY_GAP, 0.0, SPACE_L);
@@ -70,10 +97,12 @@ fn item(base: &Style, n: &Notification) -> Node {
     summary.font.family = SORA;
     summary.font.weight = 700;
     let mut kids = vec![];
-    if !n.summary.trim().is_empty() {
+    if !n.icon.is_empty() {
+        kids.push(hero(base, n));
+    } else if !n.summary.trim().is_empty() {
         kids.push(Node::label(summary, collapse_lines(&n.summary)).wrap(30.0).max_lines(SUMMARY_LINES).xalign(0.0).align(Align::Start, Align::Fill));
     }
-    if !n.body.trim().is_empty() {
+    if n.icon.is_empty() && !n.body.trim().is_empty() {
         kids.push(Node::label(base.inherit(), collapse_lines(&n.body)).wrap(30.0).max_lines(BODY_LINES).xalign(0.0));
     }
     if !n.actions.is_empty() {
@@ -93,7 +122,8 @@ fn item(base: &Style, n: &Notification) -> Node {
         card,
         0.0,
         vec![Node::hbox(
-            Style { padding: Sides::trbl(SPACE_L - SPACE_S, SPACE_L, SPACE_L - SPACE_S, SPACE_L), ..base.inherit() },
+            // buttons sit as far from the bottom as from the sides (and from what's over them, the row's padding)
+            Style { padding: Sides::trbl(SPACE_L - SPACE_S, SPACE_L, if n.actions.is_empty() { SPACE_L - SPACE_S } else { SPACE_L }, SPACE_L), ..base.inherit() },
             0.0,
             vec![Node::vbox(base.inherit(), SPACE_S, kids)],
         )],
@@ -166,6 +196,60 @@ pub fn invoke_oldest_notification(i: usize) {
 
 #[cfg(test)]
 mod tests {
+    /// flurry's own cards, side by side over the wallpaper's blue:
+    /// `FLURRY_CARDS=cards.png cargo test cards -- --ignored`.
+    #[test]
+    #[ignore = "writes a PNG to $FLURRY_CARDS"]
+    fn cards() {
+        use crate::lib::notifd;
+        use tiny_skia::{Color, Pixmap, Transform};
+        let out = std::env::var("FLURRY_CARDS").expect("FLURRY_CARDS");
+        let one = |a: (u32, String)| vec![(a.0.to_string(), a.1)];
+        let sent = [
+            ("Cleanup", "trash", "1.0GB", one((1, "~/Downloads".into()))),
+            ("Sync", "refresh", "", one((1, "Sync".into()))),
+            ("Battery", "battery-warning", "12%", vec![]),
+            ("Battery", "warning", "Sleeping...", vec![]),
+            ("Focus", "warning", "15s", vec![]),
+            ("VPN", "warning", "Can't connect to VPN", vec![]),
+            ("VPN", "warning", "Can't disconnect from VPN", vec![]),
+            ("Recorder", "warning", "Recording failed", vec![]),
+            ("Recorder", "warning", "Replay clipper stopped", vec![]),
+            ("Compress", "warning", "Compression failed", vec![]),
+            ("Pass", "warning", "Can't save password", vec![]),
+            ("Pass", "warning", "Pass sync failed", vec![]),
+            ("Lock", "warning", "Can't lock screen", vec![]),
+        ];
+        for (app, icon, summary, actions) in sent.iter().rev() {
+            notifd::send_local(app, icon, summary, actions, |_| {});
+        }
+        let base = crate::lib::style::window();
+        let mut cards: Vec<_> = notifd::newest(|n| n.local, usize::MAX).iter().map(|n| super::item(&base, n)).collect();
+        const COLS: usize = 4;
+        let gap = 16.0f32;
+        let cw = cards.iter().map(|c| c.measure_w().1).fold(0.0, f32::max);
+        let heights: Vec<f32> = cards.iter().map(|c| c.measure_h(cw).1).collect();
+        let row_h: Vec<f32> = heights.chunks(COLS).map(|r| r.iter().cloned().fold(0.0, f32::max)).collect();
+        let w = (COLS as f32 * (cw + gap) + gap) as u32;
+        let h = (row_h.iter().sum::<f32>() + gap * (row_h.len() as f32 + 1.0)) as u32;
+        let mut pm = Pixmap::new(w, h).unwrap();
+        pm.fill(Color::from_rgba8(0x43, 0x4c, 0x5e, 0xff));
+        let mut y = gap;
+        for (r, row) in cards.chunks_mut(COLS).enumerate() {
+            for (i, c) in row.iter_mut().enumerate() {
+                let x = gap + i as f32 * (cw + gap);
+                c.allocate(x, y, cw, heights[r * COLS + i]);
+                c.paint(&mut pm.as_mut(), Transform::identity());
+            }
+            y += row_h[r] + gap;
+        }
+        let png = crate::ui::image::encode_png::<4>(pm.width(), pm.height(), |y, row| {
+            let n = row.len();
+            row.copy_from_slice(&pm.data()[y as usize * n..(y as usize + 1) * n]);
+        });
+        std::fs::write(&out, png).unwrap();
+    }
+
     #[test]
     fn line_collapse() {
         assert_eq!(super::collapse_lines("a\n\n\r\n  \nb\r\nc"), "a\nb\nc");

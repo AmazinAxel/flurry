@@ -9,7 +9,6 @@ use crate::ui::node::{Align, Node, Style, alpha};
 fn icon_for(state: &str) -> &'static str {
     match state {
         "connected" | "roaming" => "wifi-3",
-        "connecting" | "disconnecting" => "wifi-connecting",
         _ => "wifi-off",
     }
 }

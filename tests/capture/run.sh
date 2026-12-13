@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Captures golden screenshots of flurry inside an isolated headless sway.
-# Isolation: fake HOME, own runtime dir, own session bus, mocked system bus (iwd/bluez/upower/logind),
+# Isolation: fake HOME, own runtime dir, own session bus, mocked system bus (iwd/bluez/logind), fake battery,
 # fake backlight, no pipewire, no PAM configs, fake gpu-screen-recorder. Never touches the live session.
 # usage: tests/capture/run.sh [flurry-shell] [out-dir]
 # flurry-shell: the shell binary (result/bin/flurry-shell, target/release/flurry-shell)
@@ -30,6 +30,11 @@ date +%s000 > "$H/.local/state/flurry/lastSync" # just synced: no reminder in th
 for e in github.com mail.example.org web/forum.example.net web/shop.example.com; do : > "$H/.password-store/$e.gpg"; done
 
 # Fake backlight
+# Fake battery: discharging at 45% (above the warning levels: no card in the shots)
+P=$tmp/power_supply/BAT0
+mkdir -p "$P"
+printf Battery > "$P/type"; printf 1 > "$P/present"; printf 45 > "$P/capacity"; printf Discharging > "$P/status"
+
 B=$tmp/backlight/intel_backlight
 mkdir -p "$B"
 echo 1000 > "$B/max_brightness"
@@ -78,15 +83,11 @@ export DBUS_SYSTEM_BUS_ADDRESS=unix:path=$tmp/sys
 sysmock() { dbus-send --system --print-reply --dest="$1" "$2" "${@:3}" >/dev/null; }
 
 # each mock is ready once it owns its name (calls before its main loop runs wait in the queue)
-python3 -m dbusmock --system --template upower > "$tmp/mock.log" 2>&1 &
-python3 -m dbusmock --system --template logind >> "$tmp/mock.log" 2>&1 &
+python3 -m dbusmock --system --template logind > "$tmp/mock.log" 2>&1 &
 python3 -m dbusmock --system --template bluez5 >> "$tmp/mock.log" 2>&1 &
 PYTHONPATH=$here python3 -m dbusmock --system --template "$here/iwd.py" >> "$tmp/mock.log" 2>&1 &
-for name in org.freedesktop.UPower org.freedesktop.login1 org.bluez net.connman.iwd; do gdbus wait --timeout 30 --system "$name"; done
+for name in org.freedesktop.login1 org.bluez net.connman.iwd; do gdbus wait --timeout 30 --system "$name"; done
 
-# upower display device: type=battery(2) state=discharging(2) 45% present, icon
-sysmock org.freedesktop.UPower /org/freedesktop/UPower org.freedesktop.DBus.Mock.SetupDisplayDevice \
-  uint32:2 uint32:2 double:45 double:20 double:50 double:10 int64:3600 int64:0 boolean:true string:battery-level-40-symbolic uint32:1
 sysmock org.bluez / org.bluez.Mock.AddAdapter string:hci0 string:flurry
 sysmock org.bluez / org.bluez.Mock.AddDevice string:hci0 string:11:22:33:44:55:66 string:S80A
 sysmock org.bluez / org.bluez.Mock.AddDevice string:hci0 string:AA:BB:CC:DD:EE:FF string:MOU-302
@@ -97,7 +98,7 @@ sysmock org.bluez / org.bluez.Mock.ConnectDevice string:hci0 string:11:22:33:44:
 # Sway + flurry, with sysfs/PAM faked (shot() records the real clock)
 # a sway that dies before its ready line closes the FIFO instead, so the read ends with EOF
 {
-  bwrap --die-with-parent --dev-bind / / --bind "$tmp/backlight" /sys/class/backlight --tmpfs /etc/pam.d \
+  bwrap --die-with-parent --dev-bind / / --bind "$tmp/backlight" /sys/class/backlight --bind "$tmp/power_supply" /sys/class/power_supply --tmpfs /etc/pam.d \
     env PIPEWIRE_RUNTIME_DIR="$tmp/pw" PULSE_RUNTIME_PATH="$tmp/pw" WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
     PATH="$tmp/bin:$PATH" sway -c "$tmp/sway.conf" > "$tmp/sway.log" 2>&1
   : > "$tmp/sway.ready"

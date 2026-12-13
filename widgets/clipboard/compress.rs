@@ -133,9 +133,9 @@ fn compress() {
             Ok(())
         }
         .await;
-        if let Err(e) = result {
+        if result.is_err() {
             let _ = std::fs::remove_file(&out); // a partial output
-            crate::lib::notifySend::notify_send("Compress", "Compression failed", &e, vec![]);
+            crate::lib::notifySend::notify_send("Compress", "warning", "Compression failed", vec![]);
         }
         progress().set(-1.0);
     });

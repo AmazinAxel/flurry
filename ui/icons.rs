@@ -174,11 +174,26 @@ const BELL: [Part; 3] = [R(7, 1, 2, 2), P(&[(4, 3), (12, 3), (13, 9), (15, 11), 
 //   chamfered (never rounded) where a curve would be
 // - leveled icons (Wi-Fi, volume, brightness) light parts in order and DIM the rest; "off" is SLASH
 //   over a SLASH_GAP cut
-const ICON_COUNT: usize = 30;
+// Octagon of flat distance 7 around (8, 8), the 14x14 circle (warning's): corners 7 tan 22.5deg either side of each flat's middle.
+const OCT_C: f32 = 7.0 * T;
+const OCTAGON: Part = Pf(&[
+    (8.0 - OCT_C, 1.0),
+    (8.0 + OCT_C, 1.0),
+    (15.0, 8.0 - OCT_C),
+    (15.0, 8.0 + OCT_C),
+    (8.0 + OCT_C, 15.0),
+    (8.0 - OCT_C, 15.0),
+    (1.0, 8.0 + OCT_C),
+    (1.0, 8.0 - OCT_C),
+]);
+
+const ICON_COUNT: usize = 34;
 /// Sorted by name: looked up with a binary search.
 static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // solid: a level block inside the 2 thick frame would leave only 1 unit gaps
     ("battery-full", &[lit(&[R(6, 1, 4, 2), R(3, 3, 10, 12)])]),
+    // battery-full with a 2 wide "!" cut out: a 2x4 bar over a 2x2 dot, 2 apart and 2 from the top and bottom
+    ("battery-warning", &[lit(&[R(6, 1, 4, 2), R(3, 3, 10, 12), H(7, 5, 2, 4), H(7, 11, 2, 2)])]),
     ("bell-off", &[lit(&[BELL[0], BELL[1], BELL[2], SLASH_GAP]), SLASH]),
     ("bluetooth", &[lit(&RUNE)]),
     ("bluetooth-on", &[lit(&[RUNE[0], RUNE[1], RUNE[2], RUNE[3], BT_DOTS[0], BT_DOTS[1]])]),
@@ -190,17 +205,24 @@ static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // 14x10, like the upright objects turned: three 2x2 keys over a 6 wide space bar, 2 from each other and the frame
     ("keyboard", &[lit(&[R(1, 3, 14, 10), H(3, 5, 2, 2), H(7, 5, 2, 2), H(11, 5, 2, 2), H(5, 9, 6, 2)])]),
     // 12x14: a centered 2x4 keyhole slot, 2 under the shackle's opening and 2 above the bottom
+    // 14x10: two links, C and reversed C (square corners, like the other solids), 2 apart, a
+    // bar through both openings, 2 from their arms and walls
+    ("link", &[lit(&[P(&[(1, 3), (7, 3), (7, 5), (3, 5), (3, 11), (7, 11), (7, 13), (1, 13)]), P(&[(15, 3), (9, 3), (9, 5), (13, 5), (13, 11), (9, 11), (9, 13), (15, 13)]), R(5, 7, 6, 2)])]),
     ("lock", &[lit(&[R(4, 1, 8, 2), R(4, 1, 2, 6), R(10, 1, 2, 6), R(2, 7, 12, 8), H(7, 9, 2, 4)])]),
     ("mic", &[lit(&MIC)]),
     ("mic-off", &[lit(&[MIC[0], MIC[1], MIC[2], MIC[3], MIC[4], MIC[5], SLASH_GAP]), SLASH]),
     ("mouse", &[lit(&[R(3, 1, 10, 14), H(7, 1, 2, 5), H(3, 6, 10, 2)])]),
     ("pause", &[lit(&[R(3, 1, 4, 14), R(9, 1, 4, 14)])]),
+    // 12x14: a 6x6 head 2 over shoulders chamfered 45deg into a 12 wide body
+    ("person", &[lit(&[R(5, 1, 6, 6), P(&[(2, 15), (2, 11), (4, 9), (12, 9), (14, 11), (14, 15)])])]),
     // a 10x14 slab, as wide as the other upright objects, with a 4x2 earpiece cut out
     ("phone", &[lit(&[R(3, 1, 10, 14), H(6, 3, 4, 2)])]),
     ("play", &[lit(&[P(&[(4, 1), (14, 8), (4, 15)])])]),
     ("refresh", &[lit(&REFRESH)]),
     // a 10x14 cabinet, walls 2: a 2x2 tweeter over a 6x6 woofer ring (2 thick, around a 2x2 cone), 2 apart
     ("speaker", &[lit(&[R(3, 1, 10, 14), H(7, 3, 2, 2), H(5, 7, 6, 6)]), lit(&[R(7, 9, 2, 2)])]),
+    // amazinaxel.com's: a 6 wide handle on a 14 wide lid, 2 over a U body 10 wide (2 thick walls)
+    ("trash", &[lit(&[R(5, 1, 6, 2), R(1, 3, 14, 2), P(&[(3, 7), (5, 7), (5, 13), (11, 13), (11, 7), (13, 7), (13, 15), (3, 15)])])]),
     ("volume-high", &[lit(&[SPEAKER, WAVE1, WAVE2])]),
     ("volume-low", &[lit(&[SPEAKER]), dim(&[WAVE1, WAVE2])]),
     ("volume-medium", &[lit(&[SPEAKER, WAVE1]), dim(&[WAVE2])]),
@@ -208,12 +230,13 @@ static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // a 14x14 shield (sides 7 tall, then 45deg into a square point) with Wi-Fi's dot and first band cut out,
     // 2 up: as low as whole unit flats go (their ends 2.12 from the taper)
     ("vpn", &[lit(&[P(&[(1, 1), (15, 1), (15, 8), (8, 15), (1, 8)]), C(fan(VPN, false, 0.0, 3.0)), C(fan(VPN, false, 5.0, 7.0))])]),
+    // the 14x14 octagon (a stop sign) with battery-warning's 2 wide "!": a 2x6 bar 2 under the top, a 2x2 dot 2
+    // under it and 2 over the bottom
+    ("warning", &[lit(&[OCTAGON, H(7, 3, 2, 6), H(7, 11, 2, 2)])]),
     ("wifi-0", &[dim(&[DOT, BAND1, BAND2])]),
     ("wifi-1", &[lit(&[DOT]), dim(&[BAND1, BAND2])]),
     ("wifi-2", &[lit(&[DOT, BAND1]), dim(&[BAND2])]),
     ("wifi-3", &[lit(&[DOT, BAND1, BAND2])]),
-    // scanning: the ends lit, the middle dim (the levels always light up from the dot)
-    ("wifi-connecting", &[lit(&[DOT, BAND2]), dim(&[BAND1])]),
     ("wifi-off", &[lit(&[DOT, BAND1, BAND2, SLASH_GAP]), SLASH]),
     ("wired", &[lit(&[R(5, 1, 6, 4), R(7, 5, 2, 2), R(3, 7, 10, 2), R(3, 9, 2, 2), R(11, 9, 2, 2), R(1, 11, 6, 4), R(9, 11, 6, 4)])]),
 ];
@@ -629,7 +652,7 @@ mod tests {
     /// table (with ink coverage, in square units): `cargo test sizes -- --nocapture`.
     #[test]
     fn sizes() {
-        const UPRIGHT: [&str; 6] = ["battery-full", "mouse", "pause", "phone", "play", "speaker"];
+        const UPRIGHT: [&str; 7] = ["battery-full", "battery-warning", "mouse", "pause", "phone", "play", "speaker"];
         let mut bad = Vec::new();
         const K: usize = 16;
         const N: usize = 16 * K;
@@ -647,7 +670,7 @@ mod tests {
             let inside = fan || (u(x0) >= 1.0 - 1.0 / K as f32 && u(y0) >= 1.0 - 1.0 / K as f32 && u(x1) <= 15.0 + 1.0 / K as f32 && u(y1) <= 15.0 + 1.0 / K as f32);
             let sized = if UPRIGHT.contains(name) {
                 near(w, 10.0) && near(h, 14.0)
-            } else if *name == "keyboard" {
+            } else if ["keyboard", "link"].contains(name) {
                 near(w, 14.0) && near(h, 10.0)
             } else {
                 true
