@@ -179,7 +179,6 @@ fn main() {
         status::network::start();
         status::modules::mpris::start();
         lib::sway::watch_terminal();
-        mediaPlayer::watch();
         lib::brightness::monitor();
         service::start();
         lib::apps::reload();

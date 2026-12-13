@@ -168,7 +168,8 @@ async fn cmd(cmd: &str) -> Option<Vec<String>> {
 }
 
 /// Keeps `is_playing`, `song` and `volume` in sync on a second connection parked in `idle player`.
-/// Started at launch and again by any command, so a restarted mpd is picked back up.
+/// Started by the first command, not at launch: connecting would socket-activate an unused mpd.
+/// Any later command restarts it, so a restarted mpd is picked back up.
 pub fn watch() {
     if WATCHING.replace(true) {
         return;
