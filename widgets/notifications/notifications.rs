@@ -48,7 +48,7 @@ fn refresh() {
         // usable area (bars excluded) of the visible workspaces
         let h =
             sway::workspaces().and_then(|ws| ws.arr().iter().filter(|w| w.get("visible").bool() == Some(true)).filter_map(|w| w.get("rect").get("height").int()).min());
-        MAX_HEIGHT.with(|m| m.set(h.map_or(f32::MAX, |h| (h as f32 - SPACE_L).max(0.0))));
+        MAX_HEIGHT.with(|m| m.set(h.map_or(f32::MAX, |h| h as f32)));
     }
     shown().set(list);
 }
@@ -77,12 +77,13 @@ fn hero(base: &Style, n: &Notification) -> Node {
         // a value (12%, 15s, 1.0GB) at full size; a message (an error, in English) a step down so it wraps by word
         big.font.size = if summary.chars().count() <= 8 { 28.0 } else { 20.0 };
         big.font.family = SORA;
-        big.font.weight = 700;
+        big.font.weight = 400;
         // as wide as its longest line, up to the room left: short text keeps the pair narrow and centered
         let line = crate::ui::text::layout(&summary, &big.font, None, crate::ui::text::Wrap::None, false).width().ceil();
         kids.push(Node::label(big, summary).wrap(1.0).max_lines(3).xalign(0.0).size(line.min(HERO_TEXT), 0.0).align(Align::Start, Align::Center));
     }
-    Node::hbox(base.inherit(), SPACE_L, kids).align(Align::Center, Align::Center).expand(true, false)
+    // extra room over and under, the same both ways
+    Node::hbox(Style { padding: Sides::trbl(SPACE_M, 0.0, SPACE_M, 0.0), ..base.inherit() }, SPACE_L, kids).align(Align::Center, Align::Center).expand(true, false)
 }
 
 fn item(base: &Style, n: &Notification) -> Node {
@@ -136,7 +137,7 @@ pub fn notifications() {
         let list = shown().peek();
         let cards = Node::vbox(base.inherit(), 0.0, list.iter().map(|n| item(&base, n)).collect());
         let max = MAX_HEIGHT.with(Cell::get);
-        Node::vbox(Style { padding: Sides::trbl(0.0, 0.0, SPACE_L, 0.0), ..base.inherit() }, 0.0, vec![Node::scroll(base.inherit(), max, None, cards)]).size(200.0, 0.0)
+        Node::scroll(base.inherit(), max, None, cards).size(200.0, 0.0)
     });
     let ww = w;
     shown().subscribe(move || {
@@ -227,8 +228,8 @@ mod tests {
         let mut cards: Vec<_> = notifd::newest(|n| n.local, usize::MAX).iter().map(|n| super::item(&base, n)).collect();
         const COLS: usize = 4;
         let gap = 16.0f32;
-        let cw = cards.iter().map(|c| c.measure_w().1).fold(0.0, f32::max);
-        let heights: Vec<f32> = cards.iter().map(|c| c.measure_h(cw).1).collect();
+        let cw = cards.iter().map(|c| c.outer_w().1).fold(0.0, f32::max);
+        let heights: Vec<f32> = cards.iter().map(|c| c.outer_h(cw).1).collect();
         let row_h: Vec<f32> = heights.chunks(COLS).map(|r| r.iter().cloned().fold(0.0, f32::max)).collect();
         let w = (COLS as f32 * (cw + gap) + gap) as u32;
         let h = (row_h.iter().sum::<f32>() + gap * (row_h.len() as f32 + 1.0)) as u32;
