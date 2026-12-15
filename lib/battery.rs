@@ -1,8 +1,9 @@
 // The battery, straight from sysfs (/sys/class/power_supply): no UPower. Plugging in or out and
 // charge state changes arrive as kernel uevents on a netlink socket in the poll loop; the level
 // itself has no event on most firmware, so while discharging it is read again on a timer that
-// shortens as the next warning level nears (at the fastest drain seen), and while charging every
-// MAX_WAIT_S for the bar. Below WARN, CRITICAL and DANGER a warning card shows the level; at DANGER
+// shortens as the next warning level nears (at the fastest drain seen), every
+// MIN_WAIT_S on a charger (MAX_WAIT_S once Full), and on waking. Below WARN,
+// CRITICAL and DANGER a warning card shows the level; at DANGER
 // the laptop suspends DANGER_WAIT_MS later unless plugged in by then.
 
 use std::cell::Cell;
@@ -21,7 +22,7 @@ const DANGER: u8 = 3;
 const LEVELS: [u8; 3] = [WARN, CRITICAL, DANGER];
 /// Time to find a charger between the DANGER card and the suspend.
 const DANGER_WAIT_MS: u64 = 10_000;
-/// Re-read bounds while discharging (and the interval while charging, for the bar).
+/// Re-read bounds while discharging; on a charger every MIN_WAIT_S, or MAX_WAIT_S once Full.
 const MIN_WAIT_S: f64 = 10.0;
 const MAX_WAIT_S: f64 = 120.0;
 /// Seconds per percent assumed until a drop is seen: a fast drain, so the first waits run short.
@@ -108,7 +109,9 @@ fn refresh() {
     let pct = (b.percentage * 100.0).round() as u8;
     if !b.on_battery() {
         plugged_in();
-        schedule(b.charging().then_some(MAX_WAIT_S));
+        // read again soon unless Full: on plug-in the battery often reads Not charging or Unknown first and
+        // turns Charging with no uevent of its own, which once left the bar on the old level for good
+        schedule(Some(if b.status == "Full" { MAX_WAIT_S } else { MIN_WAIT_S }));
         return;
     }
     track_drain(pct);
@@ -221,5 +224,11 @@ pub fn start() {
             }
         });
     }
+    // the level moves during a suspend with no uevent on waking
+    logind::sleeping().subscribe(|| {
+        if !logind::sleeping().peek() {
+            refresh();
+        }
+    });
     refresh();
 }
