@@ -1,6 +1,7 @@
 // Notification popups.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use crate::lib::notifd::{self, Notification};
 use crate::lib::streamingMode::streaming_mode;
@@ -9,7 +10,7 @@ use crate::lib::sway;
 use crate::ui::node::{Align, Node, Sides, Style};
 use crate::ui::state::global_state;
 use crate::ui::wayland::{Anchor, Layer};
-use crate::ui::window::{Spec, Win};
+use crate::ui::window::{self, Spec, Win};
 use crate::widgets::focus::{focus, focus_text};
 
 /// shown at once, newest first
@@ -23,8 +24,8 @@ global_state! {
 }
 
 thread_local! {
-    /// the shortest usable output height: the cards scroll past it instead of outgrowing the output
-    static MAX_HEIGHT: Cell<f32> = const { Cell::new(f32::MAX) };
+    /// usable height per output name: the cards scroll past it instead of outgrowing their output
+    static MAX_HEIGHT: RefCell<HashMap<String, f32>> = RefCell::default();
     /// workspaces or outputs changed since MAX_HEIGHT was read
     static HEIGHT_STALE: Cell<bool> = const { Cell::new(true) };
     /// a foot notification was activated; foot marks its window urgent in response
@@ -45,12 +46,23 @@ fn hidden(n: &Notification) -> bool {
 fn refresh() {
     let list = notifd::newest(|n| !hidden(n), MAX_SHOWN);
     if !list.is_empty() && HEIGHT_STALE.with(|s| s.replace(false)) {
-        // usable area (bars excluded) of the visible workspaces
-        let h =
-            sway::workspaces().and_then(|ws| ws.arr().iter().filter(|w| w.get("visible").bool() == Some(true)).filter_map(|w| w.get("rect").get("height").int()).min());
-        MAX_HEIGHT.with(|m| m.set(h.map_or(f32::MAX, |h| h as f32)));
+        let _ = read_heights();
     }
     shown().set(list);
+}
+
+/// True when they changed.
+fn read_heights() -> bool {
+    // usable area (bars and gaps excluded) of each output's visible workspace, plus the gap sway takes off
+    // either side: the cards reach the bottom of the screen
+    let heights = sway::workspaces().map_or_else(HashMap::new, |ws| {
+        ws.arr()
+            .iter()
+            .filter(|w| w.get("visible").bool() == Some(true))
+            .filter_map(|w| Some((w.get("output").str()?.to_string(), w.get("rect").get("height").int()? as f32 + 2.0 * SWAY_GAP)))
+            .collect()
+    });
+    MAX_HEIGHT.with(|m| m.replace(heights.clone()) != heights)
 }
 
 /// `text` with runs of line breaks (and blank lines) collapsed into one.
@@ -136,7 +148,7 @@ pub fn notifications() {
         let base = window();
         let list = shown().peek();
         let cards = Node::vbox(base.inherit(), 0.0, list.iter().map(|n| item(&base, n)).collect());
-        let max = MAX_HEIGHT.with(Cell::get);
+        let max = window::building_output().and_then(|o| MAX_HEIGHT.with(|m| m.borrow().get(&o).copied())).unwrap_or(f32::MAX);
         Node::scroll(base.inherit(), max, None, cards).size(200.0, 0.0)
     });
     let ww = w;
@@ -153,7 +165,16 @@ pub fn notifications() {
         Some("focus") => AWAIT_URGENT.with(|a| a.set(false)),
         _ => {}
     });
-    sway::subscribe(&["workspace", "output"], |_| HEIGHT_STALE.with(|s| s.set(true)));
+    // read again now when cards are up (a monitor plugged in under them), else when the next one shows
+    sway::subscribe(&["workspace", "output"], |_| {
+        if shown().with(Vec::is_empty) {
+            HEIGHT_STALE.with(|s| s.set(true));
+        } else if read_heights()
+            && let Some(w) = window::get("notifications")
+        {
+            w.redraw();
+        }
+    });
     notifd::on_notified(|id| {
         let Some(n) = notifd::get(id) else { return };
         // dropped unseen: expired, not dismissed by the user
