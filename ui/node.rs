@@ -512,12 +512,12 @@ impl Node {
         ((min + self.frame_v()).max(req), (nat + self.frame_v()).max(req))
     }
 
-    fn outer_w(&self) -> (f32, f32) {
+    pub(crate) fn outer_w(&self) -> (f32, f32) {
         let (a, b) = self.measure_w();
         let m = self.style.margin.h();
         (a + m, b + m)
     }
-    fn outer_h(&self, outer_width: f32) -> (f32, f32) {
+    pub(crate) fn outer_h(&self, outer_width: f32) -> (f32, f32) {
         let w = (outer_width - self.style.margin.h()).max(0.0);
         let w = match self.halign {
             Align::Fill => w,
