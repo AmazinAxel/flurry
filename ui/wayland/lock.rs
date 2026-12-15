@@ -41,11 +41,11 @@ pub fn lock_surface(output: &wl_output::WlOutput, build: BuildFn, image: Option<
         let lock = c.lock.as_ref()?;
         let wl = c.compositor.create_surface(&c.qh, ());
         let ls = lock.get_lock_surface(&wl, output, &c.qh, wl.id());
-        let scale = c.outputs.iter().find(|o| o.wl == *output).map(|o| o.scale).unwrap_or(1);
+        let scale = c.outputs.iter().find(|o| o.wl == *output).map_or(super::SCALE_ONE, |o| o.scale120());
         // subsurfaces stack in creation order: gradient, then content on top
         let gradient = Gradient::new(c, &wl, gradient);
         let content = Content::new(c, &wl);
-        Some(Inner::new(wl, Role::Lock(ls), scale, build).with_lock(content, gradient, image, output.clone()))
+        Some(Inner::new(c, wl, Role::Lock(ls), scale, build).with_lock(content, gradient, image, output.clone()))
     })?;
     Some(Surface::register(inner))
 }

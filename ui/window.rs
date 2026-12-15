@@ -25,6 +25,8 @@ pub struct Spec {
     pub dim: Option<[f32; 4]>,
     pub input: bool,
     pub per_monitor: bool,
+    /// content in a subsurface the compositor moves: `Win::slide` animates without repainting
+    pub slide: bool,
     pub width: u32,
     pub height: u32,
 }
@@ -40,6 +42,7 @@ impl Default for Spec {
             dim: None,
             input: true,
             per_monitor: false,
+            slide: false,
             width: 0,
             height: 0,
         }
@@ -53,7 +56,7 @@ pub type KeyHandler = Rc<dyn Fn(&KeyEvent)>;
 pub struct Win {
     pub spec: RefCell<Spec>,
     build: Build,
-    /// keyed by output (None: the one surface of a window that isn't per monitor)
+    /// keyed by output (None: a window that isn't per monitor, opened before any output was active)
     surfaces: RefCell<Vec<(Option<ObjectId>, Rc<Surface>)>>,
     pub focus: RefCell<Option<String>>,
     /// id'd nodes of the last render: id, rect, focusable
@@ -158,8 +161,10 @@ impl Win {
             for f in on_show {
                 f();
             }
-            // kept from the last show: back up with their last frame, repainting only what changed
-            self.surfaces.borrow_mut().retain(|(_, s)| s.alive());
+            // kept from the last show: back up with their last frame, repainting only what changed;
+            // one kept on another output than the active one goes (the window opens where the user is)
+            let wanted = self.wanted();
+            self.surfaces.borrow_mut().retain(|(k, s)| s.alive() && wanted.iter().any(|(w, _)| w == k));
             for s in self.surfaces() {
                 s.remap();
             }
@@ -211,10 +216,22 @@ impl Win {
         *self.pointer.borrow_mut() = Some(Rc::new(f));
     }
 
+    /// The outputs the window shows on: every one when per monitor, else the active (focused) one
+    /// (None: the compositor picks, while no output is known to be active).
+    fn wanted(&self) -> Vec<(Option<ObjectId>, Option<WlOutput>)> {
+        if self.spec.borrow().per_monitor {
+            wayland::outputs().into_iter().map(|o| (Some(o.wl.id()), Some(o.wl))).collect()
+        } else {
+            match wayland::active_output() {
+                Some(o) => vec![(Some(o.wl.id()), Some(o.wl))],
+                None => vec![(None, None)],
+            }
+        }
+    }
+
     fn sync_outputs(self: &Rc<Self>) {
         let spec = self.spec.borrow().clone();
-        let wanted: Vec<(Option<ObjectId>, Option<WlOutput>)> =
-            if spec.per_monitor { wayland::outputs().into_iter().map(|o| (Some(o.wl.id()), Some(o.wl))).collect() } else { vec![(None, None)] };
+        let wanted = self.wanted();
         self.surfaces.borrow_mut().retain(|(k, s)| s.alive() && wanted.iter().any(|(w, _)| w == k));
         for (key, output) in wanted {
             if self.surfaces.borrow().iter().any(|(k, _)| *k == key) {
@@ -310,11 +327,20 @@ impl Win {
         self.surfaces().iter().for_each(|s| s.release());
     }
 
-    /// Steps `f` on every frame of each surface, re-rendering while it returns true.
-    pub fn animate(&self, f: impl Fn() -> bool + 'static) {
-        let f: Rc<dyn Fn() -> bool> = Rc::new(f);
-        for (_, s) in self.surfaces.borrow().iter() {
-            s.animate(f.clone());
+    /// Moves every surface's content by `o` logical px, no repaint (a `slide` window).
+    pub fn set_offset(&self, o: (i32, i32)) {
+        for s in self.surfaces() {
+            s.set_offset(o);
+        }
+    }
+
+    /// Slides every surface's content by the offsets `step` returns, frame by frame, without
+    /// repainting, until it returns None; `done` runs once the content has left a surface.
+    pub fn slide(&self, step: impl Fn() -> Option<(i32, i32)> + 'static, done: impl Fn() + 'static) {
+        let step: wayland::SlideStep = Rc::new(step);
+        let done: Rc<dyn Fn()> = Rc::new(done);
+        for s in self.surfaces() {
+            s.slide(step.clone(), done.clone());
         }
     }
 

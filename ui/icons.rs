@@ -378,12 +378,21 @@ fn render(i: usize, k: f32, color: Color) -> Pixmap {
     pix
 }
 
-/// Grid units to device pixels for an icon box of `size` at (x, y): the largest whole number of
-/// pixels per unit that fits (36px draws the grid at 32px), centered on a whole pixel.
+/// Pixels per grid unit for an icon box `dev` device px wide: whole (every edge on a pixel) or else
+/// half pixels (every even unit on one) when that keeps it within 6% of the box, else exact: an
+/// icon keeps the size it is laid out at beside text and bars at every scale (whole units only left
+/// a 24px icon at 16px at scale 1, and at 32px at 1.5).
+fn grid_scale(dev: f32) -> f32 {
+    let exact = dev / GRID;
+    [exact.floor(), (exact * 2.0).floor() / 2.0].into_iter().find(|&k| k > 0.0 && k >= exact * 0.94).unwrap_or(exact)
+}
+
+/// Grid units to device pixels for an icon box of `size` at (x, y) (`grid_scale`), centered on a
+/// whole pixel.
 fn grid_transform(size: f32, x: f32, y: f32, ts: Transform) -> Transform {
     // the surface transform only scales and translates
     let dev = size * ts.sx;
-    let k = if dev >= GRID { (dev / GRID).floor() } else { dev / GRID };
+    let k = grid_scale(dev);
     let mut o = Point::from_xy(x, y);
     ts.map_point(&mut o);
     let pad = (dev - GRID * k) / 2.0;
@@ -393,6 +402,23 @@ fn grid_transform(size: f32, x: f32, y: f32, ts: Transform) -> Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_keep_their_size_at_every_scale() {
+        // whole pixels per unit where that stays close, half pixels next, exact otherwise
+        assert_eq!(grid_scale(16.0), 1.0);
+        assert_eq!(grid_scale(24.0), 1.5, "24px at scale 1: not 16px");
+        assert_eq!(grid_scale(32.0), 2.0);
+        assert_eq!(grid_scale(36.0), 2.25, "24px at 1.5: not 32px");
+        assert_eq!(grid_scale(42.0), 2.5);
+        assert_eq!(grid_scale(48.0), 3.0);
+        assert_eq!(grid_scale(72.0), 4.5, "48px at 1.5: half pixels, full size");
+        assert_eq!(grid_scale(8.0), 0.5);
+        for dev in [12.0, 20.0, 24.0, 28.0, 36.0, 42.0, 54.0, 63.0, 96.0] {
+            let k = grid_scale(dev);
+            assert!(k * GRID <= dev && k * GRID >= dev * 0.94, "{dev}px drawn at {}", k * GRID);
+        }
+    }
 
     #[test]
     fn table_is_sorted_for_binary_search() {

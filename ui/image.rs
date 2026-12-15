@@ -141,6 +141,23 @@ fn jpeg_frame(d: &mut zune_jpeg::JpegDecoder<Cursor<'_>>, dst: &mut [u8]) -> Opt
     Some(())
 }
 
+/// An upright JPEG decoded at its own size straight into `alloc(w, h)`: no scratch buffer, no
+/// scaling. Anything else (PNG, EXIF-rotated, over `max`) is refused; wallpaper-optimize makes
+/// every wallpaper fit this.
+pub fn decode_jpeg_into<T: AsMut<[u8]>>(bytes: &[u8], max: u64, alloc: impl FnOnce(u32, u32) -> Option<T>) -> Option<T> {
+    if !bytes.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut d = jpeg_decoder(bytes);
+    let (w, h, o) = jpeg_dims(&mut d, max)?;
+    if o != 1 {
+        return None;
+    }
+    let mut t = alloc(w, h)?;
+    jpeg_frame(&mut d, t.as_mut())?;
+    Some(t)
+}
+
 /// The orientation tag (0x0112) of IFD0 in EXIF data starting at its TIFF header; 1 when absent.
 fn exif_orientation(e: &[u8]) -> u8 {
     let le = match e.get(..2) {

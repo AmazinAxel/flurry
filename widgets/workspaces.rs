@@ -108,7 +108,7 @@ fn column(base: &Style, focused: i64, occupied: &BTreeSet<i64>) -> Node {
 pub fn workspaces() {
     let flash = Flash::new(400, 150.0);
     let f = flash.clone();
-    let w = Win::new(Spec { name: "workspaces", anchor: Anchor::Top | Anchor::Left, per_monitor: true, ..Default::default() }, move |_| {
+    let w = Win::new(Spec { name: "workspaces", anchor: Anchor::Top | Anchor::Left, per_monitor: true, slide: true, ..Default::default() }, move |_| {
         let base = window();
         let focused = focused().peek();
         let n = column(&base, focused, &occupied().peek());
@@ -124,9 +124,9 @@ pub fn workspaces() {
                 size
             }
         };
-        let mut n = n.align(Align::Start, Align::Start);
+        let n = n.align(Align::Start, Align::Start);
         // SLIDE_RIGHT revealer hiding: content slides left out of the window
-        n.style.margin.left -= (1.0 - f.progress()) * (w + SPACE_L);
+        f.set_slide(-(w + SPACE_L), 0.0);
         Node::hbox(base.inherit(), 0.0, vec![n]).size(w, h).align(Align::Start, Align::Start)
     });
     // a burst of events (a workspace switch sends several) is one read on the next idle pass

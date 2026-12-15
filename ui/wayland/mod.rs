@@ -21,8 +21,10 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, backend::ObjectId, delegate_noop};
 use wayland_protocols::ext::session_lock::v1::client::{ext_session_lock_manager_v1, ext_session_lock_v1};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1};
+use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1;
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 use xkbcommon::xkb::compose;
@@ -34,23 +36,41 @@ pub use clipboard::{OWN_MIME, clear_after_paste, clear_selection, on_selection, 
 pub use lock::{is_locking, lock, lock_surface, unlock};
 pub use screencopy::{Capture, capture};
 pub use shm::{ShmImage, ShmPixels};
-pub use surface::{BuildFn, Surface};
+pub use surface::{BuildFn, SlideStep, Surface};
 pub use zwlr_layer_shell_v1::Layer;
 pub use zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity as Keymode};
 
 pub struct Wl;
 
+/// Scales are in 120ths (wp_fractional_scale_v1's unit): 180 is 1.5.
+pub const SCALE_ONE: u32 = 120;
+
 #[derive(Clone)]
 pub struct Output {
     pub wl: wl_output::WlOutput,
     pub name: String,
+    /// wl_output's integer scale (the fractional one rounded up)
     pub scale: i32,
     pub done: bool,
+    /// current mode, physical px
+    mode: (i32, i32),
+    /// xdg-output logical size: with the mode, the exact fractional scale before any surface exists
+    logical: (i32, i32),
+    xdg: Option<zxdg_output_v1::ZxdgOutputV1>,
 }
 
 impl Output {
     fn new(wl: wl_output::WlOutput) -> Output {
-        Output { wl, name: String::new(), scale: 1, done: false }
+        Output { wl, name: String::new(), scale: 1, done: false, mode: (0, 0), logical: (0, 0), xdg: None }
+    }
+
+    /// The scale in 120ths: mode over logical size (either orientation), else the integer scale.
+    pub fn scale120(&self) -> u32 {
+        let (m, l) = (self.mode.0.max(self.mode.1), self.logical.0.max(self.logical.1));
+        if m > 0 && l > 0 {
+            return ((m as u64 * SCALE_ONE as u64 + l as u64 / 2) / l as u64).max(1) as u32;
+        }
+        self.scale.max(1) as u32 * SCALE_ONE
     }
 }
 
@@ -65,6 +85,9 @@ struct Ctx {
     viewporter: wp_viewporter::WpViewporter,
     single_pixel: wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1,
     cursor_shape: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    /// fractional scales (rendered at the exact scale through a viewport, not downscaled from the next integer)
+    fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    xdg_output: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
     screencopy: Option<wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -89,6 +112,8 @@ thread_local! {
     static REPEAT: RefCell<Option<(xkb::Keycode, runtime::Timer)>> = const { RefCell::new(None) };
     static OUTPUT_LISTENERS: RefCell<Vec<Rc<dyn Fn()>>> = RefCell::default();
     static LOCK_LISTENER: RefCell<Option<Rc<dyn Fn(LockEvent)>>> = RefCell::default();
+    /// the output windows that aren't per monitor open on (the compositor's focused one, by name)
+    static ACTIVE_OUTPUT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 fn ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> R {
@@ -138,7 +163,8 @@ enum Ev {
     KeyboardEnter(ObjectId),
     KeyboardLeave,
     Pointer(ObjectId, PointerEvent),
-    PreferredScale(ObjectId, i32),
+    /// in 120ths
+    PreferredScale(ObjectId, u32),
     Outputs,
     OutputGone(wl_output::WlOutput),
     Lock(LockEvent),
@@ -174,6 +200,8 @@ pub fn connect() -> bool {
         viewporter,
         single_pixel,
         cursor_shape: globals.bind(&qh, 1..=1, ()).ok(),
+        fractional: globals.bind(&qh, 1..=1, ()).ok(),
+        xdg_output: globals.bind(&qh, 1..=3, ()).ok(),
         screencopy: globals.bind(&qh, 1..=3, ()).ok(),
         keyboard: None,
         pointer: None,
@@ -192,7 +220,8 @@ pub fn connect() -> bool {
     globals.contents().with_list(|list| {
         for g in list.iter().filter(|g| g.interface == "wl_output") {
             let wl: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), &qh, g.name);
-            c0.outputs.push(Output::new(wl));
+            let o = c0.new_output(wl);
+            c0.outputs.push(o);
         }
     });
     clipboard::bind(&globals, &qh, &seat);
@@ -271,6 +300,7 @@ fn handle(ev: Ev) {
         }
         Ev::PreferredScale(id, scale) => {
             if let Some(s) = surface(&id)
+                && scale > 0
                 && s.scale.replace(scale) != scale
             {
                 s.render();
@@ -425,6 +455,22 @@ pub fn outputs() -> Vec<Output> {
     ctx(|c| c.outputs.iter().filter(|o| o.done).cloned().collect())
 }
 
+/// The output named `name` (the compositor's focused one) gets the windows that aren't per monitor.
+pub fn set_active_output(name: &str) {
+    ACTIVE_OUTPUT.with(|a| {
+        let mut a = a.borrow_mut();
+        if a.as_deref() != Some(name) {
+            *a = Some(name.to_string());
+        }
+    });
+}
+
+/// The active output, if it is known and announced.
+pub fn active_output() -> Option<Output> {
+    let name = ACTIVE_OUTPUT.with(|a| a.borrow().clone())?;
+    ctx(|c| c.outputs.iter().find(|o| o.done && o.name == name).cloned())
+}
+
 /// Calls `f` whenever outputs are added or removed.
 pub fn on_outputs(f: impl Fn() + 'static) {
     OUTPUT_LISTENERS.with(|l| l.borrow_mut().push(Rc::new(f)));
@@ -437,12 +483,19 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Wl {
         match ev {
             wl_registry::Event::Global { name, interface, version } if interface == "wl_output" => {
                 let wl: wl_output::WlOutput = reg.bind(name, version.min(4), qh, name);
-                ctx(|c| c.outputs.push(Output::new(wl)));
+                ctx(|c| {
+                    let o = c.new_output(wl);
+                    c.outputs.push(o);
+                });
             }
             wl_registry::Event::GlobalRemove { name } => {
                 let removed = ctx(|c| {
                     let i = c.outputs.iter().position(|o| o.wl.data::<u32>() == Some(&name))?;
-                    Some(c.outputs.remove(i).wl)
+                    let o = c.outputs.remove(i);
+                    if let Some(x) = o.xdg {
+                        x.destroy();
+                    }
+                    Some(o.wl)
                 });
                 if let Some(o) = removed {
                     push(Ev::OutputGone(o));
@@ -462,6 +515,7 @@ impl Dispatch<wl_output::WlOutput, u32> for Wl {
             match ev {
                 wl_output::Event::Name { name } => out.name = name,
                 wl_output::Event::Scale { factor } => out.scale = factor,
+                wl_output::Event::Mode { flags: WEnum::Value(f), width, height, .. } if f.contains(wl_output::Mode::Current) => out.mode = (width, height),
                 wl_output::Event::Done => {
                     out.done = true;
                     push(Ev::Outputs);
@@ -618,3 +672,35 @@ delegate_noop!(Wl: ignore wp_viewport::WpViewport);
 delegate_noop!(Wl: ignore wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
 delegate_noop!(Wl: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(Wl: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+delegate_noop!(Wl: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(Wl: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+
+impl Ctx {
+    /// An output entry, with its xdg-output (logical size) when the compositor has those.
+    fn new_output(&self, wl: wl_output::WlOutput) -> Output {
+        let mut o = Output::new(wl);
+        o.xdg = self.xdg_output.as_ref().map(|m| m.get_xdg_output(&o.wl, &self.qh, o.wl.clone()));
+        o
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, wl_output::WlOutput> for Wl {
+    fn event(_: &mut Self, _: &zxdg_output_v1::ZxdgOutputV1, ev: zxdg_output_v1::Event, o: &wl_output::WlOutput, _: &Connection, _: &QueueHandle<Self>) {
+        // v3: applied with wl_output.done, which follows
+        if let zxdg_output_v1::Event::LogicalSize { width, height } = ev {
+            ctx(|c| {
+                if let Some(out) = c.outputs.iter_mut().find(|x| x.wl == *o) {
+                    out.logical = (width, height);
+                }
+            });
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ObjectId> for Wl {
+    fn event(_: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, ev: wp_fractional_scale_v1::Event, id: &ObjectId, _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            push(Ev::PreferredScale(id.clone(), scale));
+        }
+    }
+}

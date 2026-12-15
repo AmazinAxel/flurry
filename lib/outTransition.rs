@@ -1,5 +1,6 @@
 // Flash windows (osd, workspaces): shown instantly, hidden after `ms` with a slide-out
 // (GTK revealer, eased by cubic-bezier(0, 0.6, 0.3, 1) reversed: slow start, fast end) stepped on frame callbacks while animating.
+// The slide moves the committed frame (`Spec::slide`): no repaint, no upload, per frame.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -38,11 +39,13 @@ pub struct Flash {
     /// the pending hide, re-armed by every show
     timer: RefCell<Option<runtime::Timer>>,
     hiding: Cell<Option<Instant>>,
+    /// where the content goes when fully hidden (logical px), set by the window's build
+    slide: Cell<(f32, f32)>,
 }
 
 impl Flash {
     pub fn new(ms: u64, duration_ms: f32) -> Rc<Flash> {
-        Rc::new(Flash { ms, duration: duration_ms, timer: RefCell::new(None), hiding: Cell::new(None) })
+        Rc::new(Flash { ms, duration: duration_ms, timer: RefCell::new(None), hiding: Cell::new(None), slide: Cell::new((0.0, 0.0)) })
     }
 
     /// 1.0 fully revealed, 0.0 hidden.
@@ -56,10 +59,24 @@ impl Flash {
         }
     }
 
+    /// The offset that hides the content (the build knows its size).
+    pub fn set_slide(&self, dx: f32, dy: f32) {
+        self.slide.set((dx, dy));
+    }
+
+    /// The content's offset now: none when shown, all of `slide` when hidden.
+    fn offset(&self) -> (i32, i32) {
+        let k = 1.0 - self.progress();
+        let (dx, dy) = self.slide.get();
+        ((k * dx).round() as i32, (k * dy).round() as i32)
+    }
+
     pub fn show(self: &Rc<Self>, win: &Rc<Win>) {
         win.show();
         if self.hiding.take().is_some() {
-            // shown again mid slide-out: the old content must not stay up for another frame
+            // shown again mid slide-out: back in place, and the old content must not stay up for
+            // another frame
+            win.set_offset((0, 0));
             win.redraw_now();
         } else {
             win.redraw();
@@ -79,19 +96,27 @@ impl Flash {
     }
 
     fn animate(self: &Rc<Self>, win: Rc<Win>) {
-        let (f, w) = (self.clone(), Rc::downgrade(&win));
-        win.animate(move || {
-            if f.hiding.get().is_none() {
-                return false; // shown again
-            }
-            if f.progress() <= 0.0 {
+        let hide = {
+            let (f, w) = (self.clone(), Rc::downgrade(&win));
+            move || {
                 f.hiding.set(None);
                 if let Some(w) = w.upgrade() {
                     w.hide();
                 }
-                return false;
             }
-            true
-        });
+        };
+        let f = self.clone();
+        let done = hide.clone();
+        win.slide(
+            move || {
+                f.hiding.get()?; // shown again
+                if f.progress() <= 0.0 {
+                    hide();
+                    return None;
+                }
+                Some(f.offset())
+            },
+            done,
+        );
     }
 }

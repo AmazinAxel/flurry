@@ -9,11 +9,12 @@ use tiny_skia::{Color, PixmapMut, Transform};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_output, wl_subsurface, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, backend::ObjectId};
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use super::shm::{Buffer, ShmImage, new_buffer};
-use super::{Anchor, Ctx, Ev, KeyEvent, Keymode, PointerEvent, SURFACES, Wl, ctx, push, runtime, surface};
+use super::{Anchor, Ctx, Ev, KeyEvent, Keymode, PointerEvent, SCALE_ONE, SURFACES, Wl, ctx, push, runtime, surface};
 use crate::ui::node::{Item, Items, Node, ScrollItem};
 use crate::ui::window::Spec;
 
@@ -29,6 +30,28 @@ pub(super) enum Role {
 }
 
 pub type BuildFn = Rc<dyn Fn() -> Node>;
+
+/// The smallest logical length that is a whole number of buffer pixels at `scale` (120ths): 2 at
+/// 1.5, 4 at 1.25. Sizes and subsurface offsets in multiples of it map 1:1 onto output pixels, so
+/// the compositor never resamples (blurs) a fractionally scaled buffer.
+pub(super) fn snap_step(scale: u32) -> u32 {
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let scale = scale.max(1);
+    SCALE_ONE / gcd(scale, SCALE_ONE)
+}
+
+/// `v` rounded up to a multiple of `step`.
+fn snap_up(v: u32, step: u32) -> u32 {
+    v.div_ceil(step) * step
+}
+
+/// Buffer px for `logical` px at `scale` (120ths), rounded halfway away from zero as the protocol says.
+fn to_px(logical: u32, scale: u32) -> Option<u32> {
+    let px = (logical as u64 * scale as u64 + SCALE_ONE as u64 / 2) / SCALE_ONE as u64;
+    u32::try_from(px.max(1)).ok()
+}
 
 /// A subsurface with an empty input region (input goes to the parent), stacked above earlier ones.
 pub(super) fn subsurface(c: &Ctx, parent: &wl_surface::WlSurface) -> (wl_surface::WlSurface, wl_subsurface::WlSubsurface) {
@@ -106,14 +129,26 @@ pub(super) struct Content {
     pub(super) wl: wl_surface::WlSurface,
     pub(super) sub: wl_subsurface::WlSubsurface,
     pub(super) viewport: wp_viewport::WpViewport,
-    /// subsurface position last set
-    pos: Cell<(i32, i32)>,
+    /// on the subsurface: maps the content buffer (scale x size) onto its logical size
+    draw: wp_viewport::WpViewport,
+    /// where the content sits unmoved (logical x, y, w, h) and its buffer's size in px
+    rect: Cell<(i32, i32, u32, u32)>,
+    px: Cell<(u32, u32)>,
+    /// placement last sent (position, size, source crop): unchanged sends nothing
+    placed: Cell<Option<Placed>>,
 }
+
+/// Subsurface position, viewport destination, and source crop bits (None: the whole buffer).
+type Placed = ((i32, i32), (i32, i32), Option<[u64; 4]>);
+
+/// A slide step: the content's offset, or None when the slide is over.
+pub type SlideStep = Rc<dyn Fn() -> Option<(i32, i32)>>;
 
 impl Content {
     pub(super) fn new(c: &Ctx, parent: &wl_surface::WlSurface) -> Content {
         let (wl, sub) = subsurface(c, parent);
-        Content { wl, sub, viewport: c.viewporter.get_viewport(parent, &c.qh, ()), pos: Cell::new((0, 0)) }
+        let draw = c.viewporter.get_viewport(&wl, &c.qh, ());
+        Content { wl, sub, viewport: c.viewporter.get_viewport(parent, &c.qh, ()), draw, rect: Cell::new((0, 0, 1, 1)), px: Cell::new((1, 1)), placed: Cell::new(None) }
     }
 }
 
@@ -126,7 +161,12 @@ pub struct Inner {
     size: Cell<(u32, u32)>,
     fixed: (u32, u32),
     exclusive: i32,
-    pub(super) scale: Cell<i32>,
+    /// in 120ths (180: 1.5)
+    pub(super) scale: Cell<u32>,
+    /// the compositor's preferred fractional scale for this surface (None: integer scales only)
+    frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    /// logical size the drawn buffer's viewport was last given (None: not set, or the image's)
+    drawn: Cell<Option<(u32, u32)>>,
     configured: Cell<bool>,
     buffers: RefCell<Vec<Buffer>>,
     frame_pending: Cell<bool>,
@@ -147,8 +187,6 @@ pub struct Inner {
     on_commit: RefCell<Vec<Box<dyn FnOnce()>>>,
     /// configured but not drawing until released (a backdrop waiting for what goes over it)
     held: Cell<bool>,
-    /// called each frame; the surface re-renders while it returns true
-    animation: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     image: RefCell<Option<Rc<ShmImage>>>,
     img_viewport: RefCell<Option<wp_viewport::WpViewport>>,
     dim_buffer: RefCell<Option<wl_buffer::WlBuffer>>,
@@ -165,6 +203,32 @@ pub struct Inner {
     /// gets every motion (crosshair cursor), not only scrolls
     pub(super) track_pointer: Cell<bool>,
     solids: RefCell<Vec<Solid>>,
+    /// the content moved by this much (logical px) without a repaint: the compositor shifts the
+    /// committed buffer (slide animations)
+    offset: Cell<(i32, i32)>,
+    /// a running slide: its step, and what runs once the content has left the surface
+    slide: RefCell<Option<(SlideStep, Rc<dyn Fn()>)>>,
+    /// the backdrop buffer last attached: re-attached to keep frame callbacks coming when a slide
+    /// step moves nothing
+    backdrop_buf: RefCell<Option<wl_buffer::WlBuffer>>,
+}
+
+/// Where content at logical `rect` (its buffer `px` big) shows when moved by `offset` inside a
+/// `size` surface: the visible part's position and size, and the buffer crop showing it (None: all
+/// of it). Never past the surface, the crop never past the buffer (a protocol error).
+fn placement((x, y, bw, bh): (i32, i32, u32, u32), (pw, ph): (u32, u32), (dx, dy): (i32, i32), (w, h): (u32, u32)) -> (i32, i32, i32, i32, Option<[f64; 4]>) {
+    let (x0, y0) = (x + dx, y + dy);
+    let (vx0, vy0) = (x0.clamp(0, (w as i32 - 1).max(0)), y0.clamp(0, (h as i32 - 1).max(0)));
+    let vx1 = (x0 + bw as i32).min(w as i32).max(vx0 + 1);
+    let vy1 = (y0 + bh as i32).min(h as i32).max(vy0 + 1);
+    let (vw, vh) = (vx1 - vx0, vy1 - vy0);
+    let src = (vx0 != x0 || vy0 != y0 || vw != bw as i32 || vh != bh as i32).then(|| {
+        let (kx, ky) = (pw as f64 / bw as f64, ph as f64 / bh as f64);
+        let sx = ((vx0 - x0) as f64 * kx).clamp(0.0, pw as f64 - 1.0);
+        let sy = ((vy0 - y0) as f64 * ky).clamp(0.0, ph as f64 - 1.0);
+        [sx, sy, (vw as f64 * kx).clamp(1.0, pw as f64 - sx), (vh as f64 * ky).clamp(1.0, ph as f64 - sy)]
+    });
+    (vx0, vy0, vw, vh, src)
 }
 
 /// Buffer pixel rect: x, y, w, h.
@@ -275,12 +339,12 @@ impl Damage {
     /// How `items` paints differently from the last frame (None: everything). A scroll that only
     /// moved by whole pixels gets its pixels moved: just what it brings in, and whatever changed
     /// besides, is repainted.
-    fn plan(&self, items: &Items, size: (u32, u32), scale: i32) -> Option<Plan> {
+    fn plan(&self, items: &Items, size: (u32, u32), scale: f32) -> Option<Plan> {
         if self.frame == 0 || self.size != size {
             return None;
         }
         // antialiasing and glyph overhang reach slightly past the boxes
-        let pad = 2.0 * scale as f32;
+        let pad = (2.0 * scale).ceil();
         let bits = |r: tiny_skia::Rect| [r.left(), r.top(), r.right(), r.bottom()].map(f32::to_bits);
         let mut shifts: Vec<(u32, Shift)> = vec![];
         for (i, (new, old)) in items.scrolls.iter().zip(&self.scrolls).enumerate() {
@@ -408,7 +472,7 @@ pub(super) struct Gradient {
     colors: (Color, Color),
     buffer: RefCell<Option<Buffer>>,
     /// (w, h, scale) last committed: unchanged needs no commit
-    shown: Cell<Option<(u32, u32, i32)>>,
+    shown: Cell<Option<(u32, u32, u32)>>,
 }
 
 impl Gradient {
@@ -417,11 +481,11 @@ impl Gradient {
         Gradient { viewport: c.viewporter.get_viewport(&wl, &c.qh, ()), wl, sub, colors, buffer: RefCell::default(), shown: Cell::new(None) }
     }
 
-    fn update(&self, w: u32, h: u32, scale: i32) {
+    fn update(&self, w: u32, h: u32, scale: u32) {
         if self.shown.get() == Some((w, h, scale)) {
             return;
         }
-        let Some(bh) = h.checked_mul(scale as u32) else { return };
+        let Some(bh) = to_px(h, scale) else { return };
         if self.buffer.borrow().as_ref().map(|b| b.size) != Some((1, bh)) {
             let Some(b) = new_buffer(1, bh) else { return };
             let dst = unsafe { std::slice::from_raw_parts_mut(b.ptr, b.len) };
@@ -461,15 +525,19 @@ impl Surface {
             layer.set_keyboard_interactivity(spec.keymode);
             layer.set_exclusive_zone(spec.exclusive.min(0));
             layer.set_size(spec.width, spec.height);
-            let content = spec.dim.map(|_| Content::new(c, &wl));
+            // sliding content lives in a subsurface the compositor moves (over a transparent backdrop)
+            let dim = spec.dim.or(spec.slide.then_some([0.0; 4]));
+            let content = dim.map(|_| Content::new(c, &wl));
             if !spec.input {
                 no_input(c, &wl);
             }
-            let scale = output.and_then(|o| c.outputs.iter().find(|x| x.wl == *o)).or(c.outputs.first()).map_or(1, |o| o.scale);
-            let mut s = Inner::new(wl, Role::Layer(layer), scale, build);
+            // the output's exact scale from the start: no first frame at a guessed scale, redrawn once the
+            // compositor says otherwise
+            let scale = output.and_then(|o| c.outputs.iter().find(|x| x.wl == *o)).or(c.outputs.first()).map_or(SCALE_ONE, |o| o.scale120());
+            let mut s = Inner::new(c, wl, Role::Layer(layer), scale, build);
             s.spec_anchor = spec.anchor;
             s.content = content;
-            s.dim = spec.dim;
+            s.dim = dim;
             s.size = Cell::new((spec.width.max(1), spec.height.max(1)));
             s.fixed = (spec.width, spec.height);
             s.exclusive = spec.exclusive;
@@ -520,14 +588,29 @@ impl Surface {
             s.wl.commit();
         }
     }
+    /// Moves the content by (dx, dy) logical px without repainting it (a `slide` surface).
+    pub fn set_offset(&self, o: (i32, i32)) {
+        let s = &self.0;
+        if s.offset.replace(o) != o && s.alive() && s.configured.get() {
+            s.apply_offset();
+        }
+    }
+    /// Steps `step` on every frame, moving the content to the offset it returns (no repaint), until
+    /// it returns None; `done` runs instead once an offset would put the content wholly outside
+    /// the surface.
+    pub fn slide(&self, step: SlideStep, done: Rc<dyn Fn()>) {
+        let s = &self.0;
+        let Some(c) = &s.content else { return };
+        // position and crop in one frame: the content's commits wait for the main surface's
+        c.sub.set_sync();
+        *s.slide.borrow_mut() = Some((step, done));
+        if !s.frame_pending.get() {
+            s.step_slide();
+        }
+    }
     /// Size in surface (logical) pixels, as last configured.
     pub fn size(&self) -> (u32, u32) {
         self.0.size.get()
-    }
-    /// Re-renders on every frame callback while `f` returns true (animations at display rate).
-    pub fn animate(&self, f: Rc<dyn Fn() -> bool>) {
-        *self.0.animation.borrow_mut() = Some(f);
-        self.redraw();
     }
     /// Called with the laid-out tree after every render (focus/scroll bookkeeping).
     pub fn after_render(&self, f: impl Fn(&Node) + 'static) {
@@ -548,7 +631,8 @@ impl Surface {
         s.held.set(false);
         s.frame_pending.set(false);
         s.redraw_queued.set(false);
-        s.animation.borrow_mut().take();
+        s.end_slide();
+        s.offset.set((0, 0));
         s.backdrop_key.set(None);
         let newest = s.damage.borrow().frame;
         s.buffers.borrow_mut().retain(|b| b.frame.get() == newest || b.busy.load(Relaxed));
@@ -622,8 +706,11 @@ impl Drop for Surface {
 
 impl Inner {
     /// An unconfigured surface with `role` and everything else at its default.
-    pub(super) fn new(wl: wl_surface::WlSurface, role: Role, scale: i32, build: BuildFn) -> Inner {
+    pub(super) fn new(c: &Ctx, wl: wl_surface::WlSurface, role: Role, scale: u32, build: BuildFn) -> Inner {
+        let frac = c.fractional.as_ref().map(|m| m.get_fractional_scale(&wl, &c.qh, wl.id()));
         Inner {
+            frac,
+            drawn: Cell::new(None),
             wl,
             role: RefCell::new(role),
             spec_anchor: Anchor::all(),
@@ -647,7 +734,6 @@ impl Inner {
             committed: RefCell::default(),
             on_commit: RefCell::default(),
             held: Cell::new(false),
-            animation: RefCell::default(),
             image: RefCell::default(),
             img_viewport: RefCell::default(),
             dim_buffer: RefCell::default(),
@@ -659,6 +745,9 @@ impl Inner {
             requested: Cell::new(None),
             track_pointer: Cell::new(false),
             solids: RefCell::default(),
+            offset: Cell::new((0, 0)),
+            slide: RefCell::default(),
+            backdrop_buf: RefCell::default(),
         }
     }
 
@@ -704,7 +793,11 @@ impl Inner {
             Role::Lock(l) => l.destroy(),
             Role::None => return,
         }
+        if let Some(f) = &self.frac {
+            f.destroy();
+        }
         if let Some(c) = &self.content {
+            c.draw.destroy();
             c.viewport.destroy();
             c.sub.destroy();
             c.wl.destroy();
@@ -772,6 +865,7 @@ impl Inner {
         if (stretch_w || self.fixed.0 > 0) && (stretch_h || self.fixed.1 > 0) {
             return None;
         }
+        let step = snap_step(self.scale.get());
         let (_, nw) = node.measure_w();
         let nw = nw + node.style.margin.h();
         let w = if stretch_w {
@@ -779,7 +873,7 @@ impl Inner {
         } else if self.fixed.0 > 0 {
             self.fixed.0
         } else {
-            nw.ceil().max(1.0) as u32
+            snap_up(nw.ceil().max(1.0) as u32, step)
         };
         let width_for_h = if stretch_w { self.size.get().0 as f32 } else { w as f32 };
         let (_, nh) = node.measure_h(width_for_h - node.style.margin.h());
@@ -789,7 +883,7 @@ impl Inner {
         } else if self.fixed.1 > 0 {
             self.fixed.1
         } else {
-            nh.ceil().max(1.0) as u32
+            snap_up(nh.ceil().max(1.0) as u32, step)
         };
         Some((w, h))
     }
@@ -840,6 +934,7 @@ impl Inner {
         }
         let (w, h) = self.size.get();
         let scale = self.scale.get().max(1);
+        let step = snap_step(scale) as f32;
         node.allocate(0.0, 0.0, w as f32, h as f32);
 
         // main-surface state (backdrop, subsurface position) that needs a commit even with no new frame
@@ -850,26 +945,35 @@ impl Inner {
             if let Some(g) = &self.gradient {
                 g.update(w, h, scale);
             }
+            // on whole buffer pixels (the step): the subsurface lands on output pixels, unresampled
             let bounds = node.paint_bounds();
-            let x0 = bounds.left().floor().max(0.0);
-            let y0 = bounds.top().floor().max(0.0);
-            let x1 = bounds.right().ceil().min(w as f32);
-            let y1 = bounds.bottom().ceil().min(h as f32);
-            let pos = (x0 as i32, y0 as i32);
-            if c.pos.replace(pos) != pos {
-                c.sub.set_position(pos.0, pos.1);
-                parent_changed = true;
-            }
+            let x0 = ((bounds.left() / step).floor() * step).max(0.0);
+            let y0 = ((bounds.top() / step).floor() * step).max(0.0);
+            let x1 = ((bounds.right() / step).ceil() * step).min(w as f32).max(x0 + 1.0);
+            let y1 = ((bounds.bottom() / step).ceil() * step).min(h as f32).max(y0 + 1.0);
             (c.wl.clone(), x0, y0, (x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32)
         } else {
             (self.wl.clone(), 0.0, 0.0, w, h)
         };
 
-        let (Some(pw), Some(ph)) = (bw.checked_mul(scale as u32), bh.checked_mul(scale as u32)) else { return };
-        let ts = Transform::from_scale(scale as f32, scale as f32).pre_translate(-ox, -oy);
+        // the buffer at the exact (possibly fractional) scale, mapped back onto the logical size by
+        // the viewport: never rendered at the next integer scale and downsampled by the compositor
+        let (Some(pw), Some(ph)) = (to_px(bw, scale), to_px(bh, scale)) else { return };
+        // content placement (subsurface position, viewport crop): its own state goes up with the
+        // content's commit below, or alone if no frame does
+        let mut content_changed = false;
+        if let Some(c) = &self.content {
+            c.rect.set((ox as i32, oy as i32, bw, bh));
+            c.px.set((pw, ph));
+            if self.place_content(c) {
+                parent_changed = true;
+                content_changed = true;
+            }
+        }
+        let ts = Transform::from_scale(pw as f32 / bw as f32, ph as f32 / bh as f32).pre_translate(-ox, -oy);
         let mut items = Items::default();
         node.paint_items(ts, &mut items);
-        let plan = self.damage.borrow().plan(&items, (pw, ph), scale);
+        let plan = self.damage.borrow().plan(&items, (pw, ph), ts.sx);
         let changed = plan.as_ref().map(Plan::changed);
         if let Some(cb) = self.after_render.borrow().clone() {
             cb(&node);
@@ -880,14 +984,15 @@ impl Inner {
             // shown again unchanged: the kept frame goes straight back up, nothing repainted
             Some(r) if r.is_empty() && remapped => Some(r),
             // nothing to show
-            Some(r) if r.is_empty() && self.animation.borrow().is_none() => {
+            Some(r) if r.is_empty() => {
+                if content_changed {
+                    target.commit();
+                }
                 if parent_changed {
                     self.wl.commit();
                 }
                 return;
             }
-            // an animation step that moved nothing: a 1px commit keeps its frame callbacks coming
-            Some(r) if r.is_empty() => Some(vec![(0, 0, 1, 1)]),
             c => c,
         };
         let mut damage = self.damage.borrow_mut();
@@ -938,7 +1043,11 @@ impl Inner {
                 SCRATCH.set(scratch);
             }
         }
-        target.set_buffer_scale(scale);
+        if self.content.is_none() && self.drawn.replace(Some((bw, bh))) != Some((bw, bh)) {
+            let v = self.main_viewport();
+            v.set_source(-1.0, -1.0, -1.0, -1.0);
+            v.set_destination(bw as i32, bh as i32);
+        }
         target.attach(Some(&buf.2), 0, 0);
         match &changed {
             Some(rects) if !remapped => rects.iter().for_each(|&(x, y, w, h)| target.damage_buffer(x as i32, y as i32, w as i32, h as i32)),
@@ -959,6 +1068,84 @@ impl Inner {
         }
     }
 
+    /// Places the content subsurface at its rect moved by the offset, cropped (viewport source) to
+    /// the surface so a slide never shows past it (onto a neighboring output). True when anything
+    /// changed: the content's state goes up with its commit, the position with the main surface's.
+    fn place_content(&self, c: &Content) -> bool {
+        let (vx0, vy0, vw, vh, src) = placement(c.rect.get(), c.px.get(), self.offset.get(), self.size.get());
+        let key = ((vx0, vy0), (vw, vh), src.map(|v| v.map(f64::to_bits)));
+        let old = c.placed.replace(Some(key));
+        if old == Some(key) {
+            return false;
+        }
+        if old.is_none_or(|o| o.0 != key.0) {
+            c.sub.set_position(vx0, vy0);
+        }
+        match src {
+            Some([sx, sy, sw, sh]) => c.draw.set_source(sx, sy, sw, sh),
+            None => c.draw.set_source(-1.0, -1.0, -1.0, -1.0),
+        }
+        c.draw.set_destination(vw, vh);
+        true
+    }
+
+    /// Whether offset `o` leaves any of the content inside the surface.
+    fn offset_visible(&self, (dx, dy): (i32, i32)) -> bool {
+        let Some(c) = &self.content else { return false };
+        let (x, y, bw, bh) = c.rect.get();
+        let (w, h) = self.size.get();
+        let (x0, y0) = (x + dx, y + dy);
+        x0 < w as i32 && y0 < h as i32 && x0 + bw as i32 > 0 && y0 + bh as i32 > 0
+    }
+
+    /// Sends the current offset: a position change and crop, no repaint.
+    fn apply_offset(&self) {
+        let Some(c) = &self.content else { return };
+        if self.place_content(c) {
+            c.wl.commit();
+            self.wl.commit();
+        }
+    }
+
+    fn end_slide(&self) {
+        if self.slide.take().is_some()
+            && let Some(c) = &self.content
+        {
+            c.sub.set_desync();
+        }
+    }
+
+    /// One slide frame: the step's offset applied, and the next frame asked for.
+    fn step_slide(self: &Rc<Self>) {
+        let Some((step, done)) = self.slide.borrow().clone() else { return };
+        // the step may hide the window
+        let next = step();
+        if !self.alive() || !self.configured.get() || self.slide.borrow().is_none() {
+            return;
+        }
+        let Some(o) = next else { return self.end_slide() };
+        if !self.offset_visible(o) {
+            self.end_slide();
+            return done();
+        }
+        self.offset.set(o);
+        let moved = self.content.as_ref().is_some_and(|c| self.place_content(c));
+        if moved {
+            if let Some(c) = &self.content {
+                c.wl.commit();
+            }
+        } else if let Some(b) = self.backdrop_buf.borrow().as_ref() {
+            // nothing moved this frame (eased steps under a pixel): a 1px no-op damage on the
+            // backdrop still brings the next frame callback
+            self.wl.attach(Some(b), 0, 0);
+            self.wl.damage_buffer(0, 0, 1, 1);
+        }
+        if !self.frame_pending.get() {
+            self.request_frame(&self.wl.clone());
+        }
+        self.wl.commit();
+    }
+
     /// Main surface under the content subsurface: the image cover-cropped if set, else the dim color,
     /// both stretched by the viewport (no full-size buffer of our own).
     /// True when it changed anything (the main surface then needs a commit).
@@ -975,6 +1162,7 @@ impl Inner {
                 let (sx, sy, sw, sh) = crate::ui::image::cover(img.width as f32, img.height as f32, w as f32, h as f32);
                 v.set_source(sx as f64, sy as f64, sw as f64, sh as f64);
                 self.wl.attach(Some(&img.buffer), 0, 0);
+                *self.backdrop_buf.borrow_mut() = Some(img.buffer.clone());
             }
             None => {
                 let [r, g, b, a] = self.dim.unwrap_or([0.0, 0.0, 0.0, 1.0]);
@@ -986,6 +1174,7 @@ impl Inner {
                 }
                 v.set_source(-1.0, -1.0, -1.0, -1.0);
                 self.wl.attach(dim.as_ref(), 0, 0);
+                self.backdrop_buf.borrow_mut().clone_from(&dim);
             }
         }
         self.wl.damage(0, 0, i32::MAX, i32::MAX);
@@ -1013,9 +1202,15 @@ impl Inner {
         Some(out)
     }
 
+    /// The main surface's viewport (a shown image's crop, or the drawn buffer's size).
+    fn main_viewport(&self) -> wp_viewport::WpViewport {
+        self.img_viewport.borrow_mut().get_or_insert_with(|| ctx(|c| c.viewporter.get_viewport(&self.wl, &c.qh, ()))).clone()
+    }
+
     fn attach_image(self: &Rc<Self>, img: &ShmImage) {
         let (w, h) = self.size.get();
-        let v = self.img_viewport.borrow_mut().get_or_insert_with(|| ctx(|c| c.viewporter.get_viewport(&self.wl, &c.qh, ()))).clone();
+        self.drawn.set(None);
+        let v = self.main_viewport();
         let (sx, sy, sw, sh) = crate::ui::image::cover(img.width as f32, img.height as f32, w as f32, h as f32);
         v.set_source(sx as f64, sy as f64, sw as f64, sh as f64);
         v.set_destination(w as i32, h as i32);
@@ -1045,8 +1240,12 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ObjectId> for Wl {
 
 impl Dispatch<wl_surface::WlSurface, ()> for Wl {
     fn event(_: &mut Self, s: &wl_surface::WlSurface, ev: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_surface::Event::PreferredBufferScale { factor } = ev {
-            push(Ev::PreferredScale(s.id(), factor));
+        // the fractional scale, when the compositor has it, is exact: this one is it rounded up
+        if let wl_surface::Event::PreferredBufferScale { factor } = ev
+            && factor > 0
+            && ctx(|c| c.fractional.is_none())
+        {
+            push(Ev::PreferredScale(s.id(), factor as u32 * SCALE_ONE));
         }
     }
 }
@@ -1067,16 +1266,15 @@ impl Dispatch<wl_callback::WlCallback, ObjectId> for Wl {
         if let (wl_callback::Event::Done { .. }, Some(s)) = (ev, surface(id)) {
             s.frame_pending.set(false);
             let queued = s.redraw_queued.replace(false);
-            let anim = s.animation.borrow().clone();
-            if queued || anim.is_some() {
+            let sliding = s.slide.borrow().is_some();
+            if queued || sliding {
                 runtime::idle(move || {
-                    // the step may hide the window, so it runs before the render and liveness is rechecked
-                    let more = anim.is_some_and(|a| a());
-                    if !more {
-                        s.animation.borrow_mut().take();
-                    }
-                    if queued || more {
+                    if queued {
                         s.render();
+                    }
+                    // after the render: its commit carries the step's position too
+                    if sliding {
+                        s.step_slide();
                     }
                 });
             }
@@ -1147,7 +1345,7 @@ mod tests {
             let want = full(&mut node, ts, w, h);
             let mut items = Items::default();
             node.paint_items(ts, &mut items);
-            let plan = damage.plan(&items, (w, h), 2);
+            let plan = damage.plan(&items, (w, h), 2.0);
             let changed = plan.as_ref().map(Plan::changed);
             if n == 4 {
                 assert_eq!(changed.as_deref(), Some(&[][..]), "unchanged frame has no damage");
@@ -1185,6 +1383,26 @@ mod tests {
             damage.commit(n as u64 + 1, items, (w, h), changed);
         }
         assert!(shifted >= 4, "scrolling moves pixels ({shifted} shifts)");
+    }
+
+    #[test]
+    fn slides_stay_inside_surface_and_buffer() {
+        // the OSD at 1.5: 478x63 content at (4, 5) in a 486x73 surface, sliding down out of it
+        let (rect, px, size) = ((4, 5, 478, 63), (717, 95), (486, 73));
+        assert_eq!(placement(rect, px, (0, 0), size), (4, 5, 478, 63, None), "unmoved: the whole buffer");
+        for dy in 0..=80 {
+            let (x, y, w, h, src) = placement(rect, px, (0, dy), size);
+            assert!(x >= 0 && y >= 0 && x + w <= 486 && y + h <= 73, "dy {dy}: shown past the surface");
+            if let Some([sx, sy, sw, sh]) = src {
+                assert!(sx >= 0.0 && sy >= 0.0 && sx + sw <= 717.0 && sy + sh <= 95.0, "dy {dy}: crop past the buffer");
+                // the crop keeps the content's scale: no stretching while it slides
+                assert!((sh / h as f64 - 95.0 / 63.0).abs() < 0.02 || h == 1, "dy {dy}: stretched");
+            }
+        }
+        // workspaces sliding left: the crop starts where the surface edge cuts it
+        let (x, _, w, _, src) = placement((0, 0, 40, 300), (60, 450), (-10, 0), (40, 300));
+        assert_eq!((x, w), (0, 30));
+        assert_eq!(src.map(|s| s[0]), Some(15.0));
     }
 
     #[test]

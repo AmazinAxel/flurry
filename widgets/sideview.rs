@@ -299,7 +299,7 @@ pub fn toggle_sideview_size() {
 }
 
 pub fn sideview() {
-    Win::new(Spec { name: "sideviewDim", layer: Layer::Top, anchor: Anchor::all(), dim: Some(DIM), ..Default::default() }, |_| Node::hbox(Style::default(), 0.0, vec![]));
+    Win::new(Spec { name: "sideviewDim", layer: Layer::Top, anchor: Anchor::all(), dim: Some(DIM), per_monitor: true, ..Default::default() }, |_| Node::hbox(Style::default(), 0.0, vec![]));
     dark().subscribe(|| {
         send(&format!("dark {}", dark().peek()));
     });

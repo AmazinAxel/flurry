@@ -107,7 +107,7 @@ fn is_video(p: &str) -> bool {
 
 /// Thumbnails are rendered at the largest output scale so they map 1:1 onto device pixels.
 fn device_scale() -> f32 {
-    crate::ui::wayland::outputs().iter().map(|o| o.scale).max().unwrap_or(1).max(1) as f32
+    crate::ui::wayland::outputs().iter().map(|o| o.scale120()).max().unwrap_or(120).max(120) as f32 / 120.0
 }
 
 /// A child's whole stdout, binary-safe; killed past `ms` (blocking: worker threads only).
