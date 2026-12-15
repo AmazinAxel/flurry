@@ -34,7 +34,7 @@ fn osd_bar(value: f64) -> Node {
 pub fn osd() {
     let flash = Flash::new(500, 125.0);
     let f = flash.clone();
-    let w = Win::new(Spec { name: "osd", anchor: Anchor::Bottom, per_monitor: true, ..Default::default() }, move |_| {
+    let w = Win::new(Spec { name: "osd", anchor: Anchor::Bottom, per_monitor: true, slide: true, ..Default::default() }, move |_| {
         let base = window();
         let (icon, val) = OSD.with(|o| *o.borrow());
         let mut s = status_element(&base);
@@ -42,10 +42,10 @@ pub fn osd() {
         s.margin = Sides::trbl(SPACE_L, SPACE_L, SWAY_GAP, SPACE_L);
         let mut img = base.inherit();
         img.margin = Sides::trbl(0.0, SPACE_M, 0.0, 0.0);
-        let mut n = Node::hbox(s, 0.0, vec![Node::icon(img, icon, 24.0), osd_bar(val).align(crate::ui::node::Align::Fill, crate::ui::node::Align::Fill)]);
+        let n = Node::hbox(s, 0.0, vec![Node::icon(img, icon, 24.0), osd_bar(val).align(crate::ui::node::Align::Fill, crate::ui::node::Align::Fill)]);
         // SLIDE_UP revealer: content slides down out of the window as it hides
         let h = n.measure_h(n.measure_w().1).1 + SPACE_L * 2.0;
-        n.style.translate_y = (1.0 - f.progress()) * h;
+        f.set_slide(0.0, h);
         n
     });
     let show = {

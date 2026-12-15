@@ -159,6 +159,8 @@ fn main() {
     widgets::launcher::launcher::launcher();
     widgets::pass::pass::pass();
     widgets::pass::passSave::pass_save();
+    // before the bindings: the first request already opens on the focused output
+    lib::sway::track_focused_output();
     serve_bindings();
 
     // services once the first frame has gone out: it never waits on them

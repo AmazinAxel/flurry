@@ -595,7 +595,9 @@ impl Node {
         if self.halign != Align::Fill {
             let nw = natw.min(w).max(minw);
             x += match self.halign {
-                Align::Center => ((w - nw) / 2.0).floor(),
+                // too big for the space (a card on a short output): overflow past the far edge only, never
+                // off the start where its header is
+                Align::Center => ((w - nw) / 2.0).floor().max(0.0),
                 Align::End => w - nw,
                 _ => 0.0,
             };
@@ -605,7 +607,7 @@ impl Node {
             let (minh, nath) = self.measure_h(w);
             let nh = nath.min(h).max(minh);
             y += match self.valign {
-                Align::Center => ((h - nh) / 2.0).floor(),
+                Align::Center => ((h - nh) / 2.0).floor().max(0.0),
                 Align::End => h - nh,
                 _ => 0.0,
             };

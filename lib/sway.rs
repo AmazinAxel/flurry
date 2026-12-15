@@ -287,6 +287,36 @@ pub fn focused_output() -> Option<String> {
     outputs()?.arr().iter().find(|o| o.get("focused").bool() == Some(true)).and_then(|o| o.get("name").str().map(String::from))
 }
 
+thread_local! {
+    static OUTPUT_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keeps the toolkit's active output on sway's focused one, where windows that aren't per monitor
+/// open: from workspace focus events (each names its output), so a keypress reads nothing. Output
+/// changes (one unplugged, focus moving with it) re-read it once per burst.
+pub fn track_focused_output() {
+    let refresh = || {
+        if let Some(name) = focused_output() {
+            crate::ui::wayland::set_active_output(&name);
+        }
+    };
+    refresh();
+    subscribe(&["workspace", "output"], move |ev| {
+        let change = ev.get("change").str();
+        let current = ev.get("current").get("output").str();
+        // workspace events carry "current", output events don't
+        let stale = current.is_none() || change == Some("move");
+        if let (Some("focus"), Some(out)) = (change, current) {
+            crate::ui::wayland::set_active_output(out);
+        } else if stale && !OUTPUT_QUEUED.with(|q| q.replace(true)) {
+            runtime::idle(move || {
+                OUTPUT_QUEUED.with(|q| q.set(false));
+                refresh();
+            });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

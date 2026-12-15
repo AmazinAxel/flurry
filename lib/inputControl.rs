@@ -45,7 +45,7 @@ thread_local! {
     static MODALS: RefCell<Vec<&'static str>> = RefCell::default();
     // one dim for every modal, created before any of them (so stacked under) and kept while switching
     static BACKDROP: Rc<Win> = Win::new(
-        Spec { name: "modalDim", anchor: Anchor::all(), dim: Some(DIM), input: false, ..Default::default() },
+        Spec { name: "modalDim", anchor: Anchor::all(), dim: Some(DIM), input: false, per_monitor: true, ..Default::default() },
         |_| Node::hbox(Style::default(), 0.0, vec![]),
     );
 }

@@ -1,8 +1,9 @@
-// Random wallpaper from settings' WALLPAPER_DIR. The decoded image, shrunk to cover the largest
-// output, lives in exactly one shm buffer: every monitor's background surface shows it, and
-// BackgroundSection headers and the lockscreen draw from the same memory.
+// Random wallpaper from settings' WALLPAPER_DIR: an upright JPEG (snowflake's wallpaper-optimize
+// makes them so, sized to cover the outputs), decoded at its own size straight into exactly one
+// shm buffer. Every monitor's background surface cover-crops it, and BackgroundSection headers and
+// the lockscreen draw from the same memory.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::settings::WALLPAPER_DIR;
@@ -17,8 +18,6 @@ use crate::ui::window::{Spec, Win};
 pub struct Wallpaper {
     pub path: String,
     pub shm: Rc<ShmImage>,
-    /// the file's own size, before shrinking
-    full: (u32, u32),
 }
 
 impl PartialEq for Wallpaper {
@@ -27,31 +26,25 @@ impl PartialEq for Wallpaper {
     }
 }
 
-/// What to decode: a random file other than the current one, or the current one again (larger).
-enum Pick {
-    Other(Option<String>),
-    Same(String),
-}
-
 thread_local! {
     static LOADING: Cell<bool> = const { Cell::new(false) };
     /// asked for while a decode ran: runs once it lands
-    static QUEUED: RefCell<Option<Pick>> = const { RefCell::new(None) };
+    static QUEUED: Cell<bool> = const { Cell::new(false) };
 }
 
 global_state! {
     pub fn current() -> Option<Wallpaper> = None;
 }
 
-/// Images under `dir`: only regular files (symlinks followed) named like a jpeg or png, so a
-/// video or a FIFO is never read.
+/// JPEGs under `dir`: only regular files (symlinks followed) named like one, so a video or a FIFO
+/// is never read.
 fn list_files(dir: &str, out: &mut Vec<String>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = format!("{dir}/{}", e.file_name().to_string_lossy());
         if e.file_type().is_ok_and(|t| t.is_dir()) {
             list_files(&p, out);
-        } else if p.rsplit_once('.').is_some_and(|(_, x)| ["jpg", "jpeg", "png"].iter().any(|e| x.eq_ignore_ascii_case(e)))
+        } else if p.rsplit_once('.').is_some_and(|(_, x)| ["jpg", "jpeg"].iter().any(|e| x.eq_ignore_ascii_case(e)))
             && std::fs::metadata(&p).is_ok_and(|m| m.is_file())
         {
             out.push(p);
@@ -59,52 +52,13 @@ fn list_files(dir: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Device pixel sizes of the active outputs (sway's logical rects at their scale): a wallpaper
-/// never needs more than covering the largest.
-fn output_sizes() -> Vec<(f64, f64)> {
-    let Some(outs) = crate::lib::sway::outputs() else { return vec![] };
-    outs.arr()
-        .iter()
-        .filter(|o| o.get("active").bool() == Some(true))
-        .filter_map(|o| {
-            let (r, s) = (o.get("rect"), o.get("scale").num().unwrap_or(1.0));
-            Some((r.get("width").num()? * s, r.get("height").num()? * s))
-        })
-        .collect()
-}
-
-/// The size a `w`x`h` image is shrunk to so it still covers every output.
-fn cover_size(w: u32, h: u32, outputs: &[(f64, f64)]) -> (u32, u32) {
-    let s = outputs.iter().map(|&(ow, oh)| (ow / w as f64).max(oh / h as f64)).fold(0.0, f64::max);
-    if outputs.is_empty() || s >= 1.0 {
-        return (w, h);
-    }
-    ((w as f64 * s).ceil() as u32, (h as f64 * s).ceil() as u32)
-}
-
 fn wallpaper_dir() -> String {
     if WALLPAPER_DIR.starts_with('/') { WALLPAPER_DIR.to_string() } else { format!("{}/{WALLPAPER_DIR}", crate::lib::xdg::home_dir()) }
 }
 
-/// `path` read and decoded into shared memory, shrunk to cover the largest output, with its full size.
-fn decode(path: &str, outputs: &[(f64, f64)]) -> Option<(ShmPixels, (u32, u32))> {
-    let bytes = std::fs::read(path).ok()?;
-    let full = Cell::new((0, 0));
-    let fit = |w, h| {
-        full.set((w, h));
-        cover_size(w, h, outputs)
-    };
-    image::decode_into(&bytes, image::WALLPAPER_PIXELS, fit, ShmPixels::new).map(|p| (p, full.get()))
-}
-
-/// The picked wallpaper decoded; for a random one a few candidates are tried in case one is
-/// broken. Runs on a worker thread (listing included).
-fn load(pick: Pick) -> Option<(String, ShmPixels, (u32, u32))> {
-    let outputs = output_sizes();
-    let cur = match pick {
-        Pick::Same(path) => return decode(&path, &outputs).map(|(p, full)| (path, p, full)),
-        Pick::Other(cur) => cur,
-    };
+/// A random file other than `cur`, decoded into shared memory; a few candidates are tried in case
+/// one is broken or not optimized. Runs on a worker thread (listing included).
+fn load(cur: Option<String>) -> Option<(String, ShmPixels)> {
     let mut files = vec![];
     list_files(&wallpaper_dir(), &mut files);
     files.retain(|f| Some(f) != cur.as_ref());
@@ -114,8 +68,9 @@ fn load(pick: Pick) -> Option<(String, ShmPixels, (u32, u32))> {
         }
         let Some(i) = crate::lib::random::below(files.len() as u64).map(|i| i as usize) else { break };
         let path = files.swap_remove(i);
-        if let Some((p, full)) = decode(&path, &outputs) {
-            return Some((path, p, full));
+        let decoded = std::fs::read(&path).ok().and_then(|b| image::decode_jpeg_into(&b, image::WALLPAPER_PIXELS, ShmPixels::new));
+        if let Some(p) = decoded {
+            return Some((path, p));
         }
     }
     None
@@ -124,43 +79,20 @@ fn load(pick: Pick) -> Option<(String, ShmPixels, (u32, u32))> {
 /// Shows another random wallpaper once it's decoded (only one image is ever held). Decodes never
 /// block the loop (lock, unlock, startup).
 pub fn random_wallpaper() {
-    let cur = current().with(|c| c.as_ref().map(|c| c.path.clone()));
-    start(Pick::Other(cur));
-}
-
-/// A newly plugged output larger than the current decode covers gets it re-decoded at its size.
-fn outputs_changed() {
-    let Some(w) = current().peek() else { return };
-    let outputs = output_sizes();
-    let (nw, nh) = cover_size(w.full.0, w.full.1, &outputs);
-    if nw > w.shm.width || nh > w.shm.height {
-        start(Pick::Same(w.path));
-    }
-}
-
-fn start(pick: Pick) {
     if LOADING.with(|l| l.replace(true)) {
-        // a random pick is decoded at the current outputs anyway: it covers a re-decode
-        QUEUED.with(|q| {
-            let mut q = q.borrow_mut();
-            if !matches!((&pick, &*q), (Pick::Same(_), Some(Pick::Other(_)))) {
-                *q = Some(pick);
-            }
-        });
+        QUEUED.with(|q| q.set(true));
         return;
     }
+    let cur = current().with(|c| c.as_ref().map(|c| c.path.clone()));
     runtime::spawn(async move {
-        let loaded = runtime::blocking(move || load(pick)).await.flatten();
+        let loaded = runtime::blocking(move || load(cur)).await.flatten();
         LOADING.with(|l| l.set(false));
-        if let Some((path, pixels, full)) = loaded {
-            current().set(Some(Wallpaper { path, shm: ShmImage::from_pixels(pixels), full }));
+        if let Some((path, pixels)) = loaded {
+            current().set(Some(Wallpaper { path, shm: ShmImage::from_pixels(pixels) }));
         }
         // queued against what's showing now
-        let cur = current().with(|c| c.as_ref().map(|c| c.path.clone()));
-        match QUEUED.with(|q| q.borrow_mut().take()) {
-            Some(Pick::Other(_)) => start(Pick::Other(cur)),
-            Some(Pick::Same(_)) => outputs_changed(),
-            None => {}
+        if QUEUED.with(|q| q.replace(false)) {
+            random_wallpaper();
         }
     });
 }
@@ -182,7 +114,6 @@ pub fn wallpaper_window() -> Rc<Win> {
             w.set_image(cur.shm);
         }
     };
-    crate::lib::sway::subscribe(&["output"], |_| outputs_changed());
     let win = Rc::downgrade(&w);
     current().subscribe(move || {
         if let Some(w) = win.upgrade() {
@@ -192,16 +123,4 @@ pub fn wallpaper_window() -> Rc<Win> {
     });
     apply(&w);
     w
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn covers_the_largest_output() {
-        assert_eq!(cover_size(6000, 4000, &[(2560.0, 1440.0), (1920.0, 1080.0)]), (2560, 1707));
-        assert_eq!(cover_size(1000, 1000, &[(2560.0, 1440.0)]), (1000, 1000));
-        assert_eq!(cover_size(6000, 4000, &[]), (6000, 4000));
-    }
 }

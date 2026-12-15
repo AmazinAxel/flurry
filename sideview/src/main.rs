@@ -34,6 +34,7 @@ use wayland_client::protocol::{
     wl_seat, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1;
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
@@ -340,7 +341,10 @@ impl Receive {
 struct State {
     size: (u32, u32),
     configured: bool,
-    scale: i32,
+    /// in 120ths (wp_fractional_scale_v1's unit: 180 is 1.5)
+    scale: u32,
+    /// the compositor gives the exact fractional scale: wl_surface's integer one is then ignored
+    fractional: bool,
     ctx: xkb::Context,
     xkb: Option<xkb::State>,
     /// dead keys and Compose sequences (the locale's table)
@@ -364,6 +368,11 @@ struct State {
 }
 
 impl State {
+    /// Device px per logical px.
+    fn factor(&self) -> f32 {
+        self.scale.max(1) as f32 / 120.0
+    }
+
     /// Keyboard focus gone (or the panel hidden): nothing keeps repeating, presses not yet handled
     /// are dropped (releases still go through).
     fn release_keys(&mut self) {
@@ -376,6 +385,8 @@ struct Surfaces {
     border: wl_surface::WlSurface,
     content: wl_surface::WlSurface,
     viewport: wp_viewport::WpViewport,
+    /// on the page's subsurface: its buffer at the exact scale, mapped onto the logical size
+    content_viewport: wp_viewport::WpViewport,
     layer: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
 }
 
@@ -533,13 +544,18 @@ fn main() {
     none.destroy();
     content.commit();
     let viewport = viewporter.get_viewport(&border, &qh, ());
-    let mut s = Surfaces { border, content, viewport, layer: None };
+    let content_viewport = viewporter.get_viewport(&content, &qh, ());
+    // on the layer surface: its subsurfaces share its scale
+    let fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let _scale = fractional.as_ref().map(|m| m.get_fractional_scale(&border, &qh, ()));
+    let mut s = Surfaces { border, content, viewport, content_viewport, layer: None };
 
     let mut state = State {
         size: (0, 0),
         configured: false,
         // the outputs' until the surface is told its own
-        scale: 1,
+        scale: 120,
+        fractional: fractional.is_some(),
         ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
         xkb: None,
         repeat: (25, 600),
@@ -714,7 +730,7 @@ fn main() {
                     {
                         let wv = WebViewBuilder::new(&servo, rc.clone())
                             .url(u)
-                            .hidpi_scale_factor(Scale::new(state.scale as f32))
+                            .hidpi_scale_factor(Scale::new(state.factor()))
                             .user_content_manager(scripts.clone())
                             .delegate(frame.clone())
                             .clipboard_delegate(clipboard.clone())
@@ -803,11 +819,15 @@ fn main() {
             s.viewport.set_destination(w as i32, h as i32);
             let cw = (w as i32 - BORDER).max(1) as u32;
             let ch = (h as i32 - 2 * BORDER).max(1) as u32;
-            s.content.set_buffer_scale(state.scale);
+            // the page at the exact (possibly fractional) scale, not the next integer one downscaled
+            // by the compositor: buffer px = logical x scale, rounded, mapped back by the viewport
+            s.content_viewport.set_destination(cw as i32, ch as i32);
+            let k = state.factor();
             for wv in pages.values() {
-                wv.set_hidpi_scale_factor(Scale::new(state.scale as f32));
+                wv.set_hidpi_scale_factor(Scale::new(k));
             }
-            let phys = PhysicalSize::new(cw * state.scale as u32, ch * state.scale as u32);
+            let px = |v: u32| ((v as f32 * k).round() as u32).max(1);
+            let phys = PhysicalSize::new(px(cw), px(ch));
             match &rendering {
                 Some(rc) => {
                     // WebView::resize resizes the shared context and every web view; resizing the
@@ -1098,7 +1118,7 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
     fn event(state: &mut Self, _: &wl_output::WlOutput, ev: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         // the largest: downscaled is sharper than upscaled until the surface knows its own
         if let wl_output::Event::Scale { factor } = ev {
-            state.scale = state.scale.max(factor);
+            state.scale = state.scale.max(factor.max(1) as u32 * 120);
         }
     }
 }
@@ -1107,13 +1127,28 @@ delegate_noop!(State: zwlr_layer_shell_v1::ZwlrLayerShellV1);
 impl Dispatch<wl_surface::WlSurface, ()> for State {
     fn event(state: &mut Self, _: &wl_surface::WlSurface, ev: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let wl_surface::Event::PreferredBufferScale { factor } = ev
-            && factor != state.scale
+            && !state.fractional
+            && factor > 0
+            && factor as u32 * 120 != state.scale
         {
-            state.scale = factor;
+            state.scale = factor as u32 * 120;
             state.configured = true;
         }
     }
 }
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for State {
+    fn event(state: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, ev: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev
+            && scale > 0
+            && scale != state.scale
+        {
+            state.scale = scale;
+            state.configured = true;
+        }
+    }
+}
+delegate_noop!(State: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 
 impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for State {
     fn event(state: &mut Self, l: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ev: zwlr_layer_surface_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
@@ -1183,7 +1218,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(state: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        let s = state.scale as f64;
+        let s = state.factor() as f64;
         // pointer coordinates are on the border surface; the page starts BORDER px in
         let point = |p: (f64, f64)| WebViewPoint::Device(DevicePoint::new(((p.0 - BORDER as f64) * s) as f32, ((p.1 - BORDER as f64) * s) as f32));
         match ev {
