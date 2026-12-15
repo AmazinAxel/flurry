@@ -76,6 +76,8 @@ const REAP_MS: u64 = 60_000;
 
 thread_local! {
     static WINDOWS: RefCell<HashMap<&'static str, Rc<Win>>> = RefCell::default();
+    /// the output of the surface whose tree is being built (None: the compositor picks)
+    static BUILDING_OUTPUT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Another client mapped a surface on the same layer (the sideview): the surfaces hidden dim windows
@@ -88,6 +90,11 @@ pub fn drop_hidden_dims() {
         }
         drop(w.surfaces.take());
     }
+}
+
+/// While a window builds: the name of the output its surface is on.
+pub fn building_output() -> Option<String> {
+    BUILDING_OUTPUT.with(|b| b.borrow().clone())
 }
 
 pub fn get(name: &str) -> Option<Rc<Win>> {
@@ -244,11 +251,15 @@ impl Win {
 
     fn create(self: &Rc<Self>, spec: &Spec, output: Option<&WlOutput>) -> Surface {
         let weak = Rc::downgrade(self);
+        let name = output.and_then(|o| wayland::outputs().into_iter().find(|x| x.wl == *o)).map(|o| o.name);
         let build: wayland::BuildFn = Rc::new(move || {
             let Some(win) = weak.upgrade() else { return Node::label(Default::default(), "") };
             // cloned, not borrowed: the build may grab focus
             let focus = win.focus.borrow().clone();
-            (win.build)(focus.as_deref())
+            BUILDING_OUTPUT.with(|b| b.replace(name.clone()));
+            let node = (win.build)(focus.as_deref());
+            BUILDING_OUTPUT.with(|b| b.replace(None));
+            node
         });
         let s = Surface::layer(spec, output, build);
         if let Some(img) = self.image.borrow().clone() {
