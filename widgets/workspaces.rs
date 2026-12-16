@@ -23,16 +23,26 @@ thread_local! {
     static SIZE: Cell<Option<(usize, (f32, f32))>> = const { Cell::new(None) };
     /// queued for the next idle pass: (full GET_WORKSPACES, focus flash with the scratchpad count)
     static QUEUED: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
-    /// a window event may have changed the scratchpad since the last GET_TREE
-    static SCRATCH_DIRTY: Cell<bool> = const { Cell::new(true) };
 }
 
-/// Occupied/focused from GET_WORKSPACES (sway drops empty unfocused workspaces).
+/// Focused from GET_WORKSPACES; occupied (workspaces holding windows, so an empty one visible on
+/// another monitor isn't) and the scratchpad count from GET_TREE.
 fn update() {
-    let Some(list) = sway::workspaces() else { return };
-    occupied().set(list.arr().iter().filter_map(|w| w.get("num").int()).filter(|n| (1..=9).contains(n)).collect());
-    let f = list.arr().iter().find(|w| w.get("focused").bool() == Some(true)).and_then(|w| w.get("num").int()).unwrap_or(0);
-    focused().set(f);
+    if let Some(list) = sway::workspaces() {
+        let f = list.arr().iter().find(|w| w.get("focused").bool() == Some(true)).and_then(|w| w.get("num").int()).unwrap_or(0);
+        focused().set(f);
+    }
+    let Some(tree) = sway::tree() else { return };
+    let workspaces = || tree.get("nodes").arr().iter().flat_map(|o| o.get("nodes").arr());
+    occupied().set(
+        workspaces()
+            .filter(|w| !w.get("nodes").arr().is_empty() || !w.get("floating_nodes").arr().is_empty())
+            .filter_map(|w| w.get("num").int())
+            .filter(|n| (1..=9).contains(n))
+            .collect(),
+    );
+    let scratch = workspaces().find(|w| w.get("name").str() == Some("__i3_scratch")).map(|w| w.get("floating_nodes").arr().len()).unwrap_or(0);
+    scratchpad().set(scratch);
 }
 
 /// Applies what the event says itself (focus, a workspace created or emptied); anything else
@@ -42,15 +52,12 @@ fn apply_event(ev: &crate::lib::json::Json) -> bool {
     let slot = |k: &str| num(k).filter(|n| (1..=9).contains(n));
     let change = ev.get("change").str();
     match change {
-        Some("focus" | "init") => {
-            if let Some(n) = slot("current") {
-                occupied().update(|o| o.insert(n));
-            }
-            if change == Some("focus") {
-                focused().set(num("current").unwrap_or(0));
-            }
+        Some("focus") => {
+            focused().set(num("current").unwrap_or(0));
             false
         }
+        // a new workspace is empty
+        Some("init") => false,
         Some("empty") => {
             if let Some(n) = slot("current") {
                 occupied().update(|o| o.remove(&n));
@@ -62,37 +69,17 @@ fn apply_event(ev: &crate::lib::json::Json) -> bool {
     }
 }
 
-/// The scratchpad count needs the tree; it only shows with the flash on a focus change, and is
-/// re-read only after a window moved, closed or changed floating.
-fn update_scratchpad() {
-    if !SCRATCH_DIRTY.with(|d| d.replace(false)) {
-        return;
-    }
-    let Some(tree) = sway::tree() else { return };
-    let scratch = tree
-        .get("nodes")
-        .arr()
-        .iter()
-        .flat_map(|o| o.get("nodes").arr())
-        .find(|w| w.get("name").str() == Some("__i3_scratch"))
-        .map(|w| w.get("floating_nodes").arr().len())
-        .unwrap_or(0);
-    scratchpad().set(scratch);
-}
-
 fn column(base: &Style, focused: i64, occupied: &BTreeSet<i64>) -> Node {
     let mut col = status_element(base);
     col.padding = Sides::vh(SPACE_S, 0.0);
     col.margin = Sides::trbl(SWAY_GAP, SPACE_L, SPACE_L, SWAY_GAP);
     let mut kids: Vec<Node> = (1..=9)
         .map(|id| {
-            let mut s = Style { min_width: 21.0, min_height: 26.0, margin: Sides::vh(SPACE_S, SPACE_M), background: Some(dark2()), ..base.inherit() };
+            let mut s = Style { min_width: 26.0, min_height: 26.0, margin: Sides::vh(SPACE_S, SPACE_M), background: Some(dark2()), ..base.inherit() };
             if focused == id {
                 s.background = Some(blue2());
-                s.min_height = 34.0;
             } else if occupied.contains(&id) {
                 s.background = Some(dark4());
-                s.min_height = 30.0;
             }
             Node::hbox(s, 0.0, vec![])
         })
@@ -131,15 +118,16 @@ pub fn workspaces() {
     });
     // a burst of events (a workspace switch sends several) is one read on the next idle pass
     sway::subscribe(&["workspace", "window"], move |ev| {
-        // window events carry the container, workspace events don't
-        if ev.get("container").get("id").int().is_some() {
-            if matches!(ev.get("change").str(), Some("move" | "close" | "floating")) {
-                SCRATCH_DIRTY.with(|d| d.set(true));
+        // window events carry the container, workspace events don't; windows opening, closing or
+        // moving change which workspaces hold any (and the scratchpad)
+        let (full, focus) = if ev.get("container").get("id").int().is_some() {
+            if !matches!(ev.get("change").str(), Some("new" | "move" | "close" | "floating")) {
+                return;
             }
-            return;
-        }
-        let full = apply_event(ev);
-        let focus = ev.get("change").str() == Some("focus");
+            (true, false)
+        } else {
+            (apply_event(ev), ev.get("change").str() == Some("focus"))
+        };
         let queued = QUEUED.with(Cell::get);
         QUEUED.with(|q| q.set(Some(queued.map_or((full, focus), |(a, b)| (a || full, b || focus)))));
         if queued.is_some() {
@@ -152,11 +140,9 @@ pub fn workspaces() {
                 update();
             }
             if focus {
-                update_scratchpad();
                 flash.show(&w);
             }
         });
     });
     update();
-    update_scratchpad();
 }
