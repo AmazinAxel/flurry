@@ -166,6 +166,8 @@ in rustPlatform.buildRustPackage {
     ln -s ${lib.getExe sideview} $out/bin/flurry-sideview
     # a binary wrapper: no bash starts with the shell
     wrapProgram $out/bin/flurry-shell --prefix PATH : "${lib.makeBinPath bins}"
+    # gpg-agent's pinentry-program: the same binary, told apart by its name (needs no PATH)
+    ln -s .flurry-shell-wrapped $out/bin/pinentry-flurry
   '';
 
   passthru = { inherit fonts; }; # the dev shell's FLURRY_FONTS, and `nix build .#default.fonts`

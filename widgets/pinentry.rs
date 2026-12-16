@@ -1,0 +1,359 @@
+// gpg-agent's pinentry: `pinentry-flurry` (this binary under that name) speaks Assuan to the agent
+// and hands each GETPIN/CONFIRM to the running shell over a unix socket; the shell asks in a
+// dimmed modal. No shell running: the request fails (gpg reports it), nothing falls back to a tty.
+//
+// Socket protocol, one request per connection: `GETPIN|CONFIRM \t error \t desc \t prompt \n`
+// (fields still Assuan percent-escaped), answered by `D<pin>` or `C` (cancelled), then closed.
+
+use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::rc::Rc;
+
+use crate::lib::backgroundSection::{HEADER_ICON, background_section, header_style};
+use crate::lib::inputControl::{EntryBinding, Opts, input_control};
+use crate::lib::style::*;
+use crate::ui::entry::{self, wipe_bytes};
+use crate::ui::node::{Align, Node, Style};
+use crate::ui::state::global_state;
+use crate::ui::{runtime, window};
+
+const NAME: &str = "pinentry";
+/// GPG_ERR_SOURCE_PINENTRY << 24 | GPG_ERR_CANCELED
+const CANCELLED: &str = "ERR 83886179 Operation cancelled <Pinentry>";
+
+fn socket_path() -> Option<String> {
+    crate::lib::xdg::runtime_dir().map(|d| format!("{d}/flurry-pinentry.sock"))
+}
+
+/// Assuan `%XX` escapes undone.
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What the dialog shows of gpg's description: the quoted key owner, else its first line.
+fn summary(desc: &str) -> String {
+    let d = unescape(desc);
+    if let Some((_, rest)) = d.split_once('"')
+        && let Some((who, _)) = rest.split_once('"')
+    {
+        return who.trim().to_string();
+    }
+    d.lines().next().unwrap_or("").trim().trim_end_matches(':').to_string()
+}
+
+// ---- shell side ----
+
+struct Pending {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    asked: bool,
+}
+
+thread_local! {
+    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+}
+
+global_state! {
+    fn who() -> String = String::new();
+    /// the agent's retry message (bad passphrase): the lock turns red
+    fn error() -> bool = false;
+    /// CONFIRM: no field, Enter accepts
+    fn confirm() -> bool = false;
+}
+
+/// Ends the pending request with `reply` (None: cancelled) and hides the dialog.
+fn finish(reply: Option<&[u8]>) {
+    let Some(mut p) = PENDING.with(|p| p.borrow_mut().take()) else { return };
+    runtime::unwatch(p.stream.as_raw_fd());
+    runtime::set_nonblocking(p.stream.as_raw_fd(), false);
+    let _ = match reply {
+        Some(pin) => p.stream.write_all(b"D").and_then(|_| p.stream.write_all(pin)),
+        None => p.stream.write_all(b"C"),
+    };
+    wipe_bytes(&mut p.buf);
+    window::set_visible(NAME, false);
+}
+
+fn on_readable() {
+    let fd = PENDING.with(|p| p.borrow().as_ref().map(|p| p.stream.as_raw_fd()));
+    let Some(fd) = fd else { return };
+    let mut chunk = [0u8; 1024];
+    let mut gone = false;
+    PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let Some(p) = p.as_mut() else { return };
+        loop {
+            match p.stream.read(&mut chunk) {
+                Ok(0) => {
+                    gone = true;
+                    break;
+                }
+                Ok(n) => p.buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    gone = true;
+                    break;
+                }
+            }
+        }
+        gone |= p.buf.len() > 16 * 1024;
+    });
+    // the agent gave up (timeout, gpg killed): the dialog goes with it
+    if gone {
+        runtime::unwatch(fd);
+        PENDING.with(|p| p.borrow_mut().take());
+        window::set_visible(NAME, false);
+        return;
+    }
+    let req = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let p = p.as_mut()?;
+        if p.asked || !p.buf.contains(&b'\n') {
+            return None;
+        }
+        p.asked = true;
+        let line = String::from_utf8_lossy(&p.buf[..p.buf.iter().position(|&b| b == b'\n')?]).into_owned();
+        Some(line)
+    });
+    let Some(line) = req else { return };
+    let mut f = line.split('\t');
+    let (kind, err, desc) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
+    // nothing opens over the lock screen
+    if crate::widgets::lockscreen::lockscreen::locked().peek() || crate::ui::wayland::is_locking() {
+        return finish(None);
+    }
+    who().set(summary(desc));
+    error().set(!err.is_empty());
+    confirm().set(kind == "CONFIRM");
+    window::set_visible(NAME, true);
+}
+
+fn accept(listener: &UnixListener) {
+    while let Ok((stream, _)) = listener.accept() {
+        // one at a time (the agent serializes pinentries anyway)
+        if PENDING.with(|p| p.borrow().is_some()) {
+            let _ = (&stream).write_all(b"C");
+            continue;
+        }
+        runtime::set_nonblocking(stream.as_raw_fd(), true);
+        let fd = stream.as_raw_fd();
+        PENDING.with(|p| *p.borrow_mut() = Some(Pending { stream, buf: Vec::new(), asked: false }));
+        runtime::watch(fd, on_readable);
+    }
+}
+
+pub fn pinentry() {
+    let Some(path) = socket_path() else { return };
+    // single_instance holds the shell lock: a leftover socket is a dead shell's
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("flurry: pinentry socket: {e}");
+            return;
+        }
+    };
+    runtime::set_nonblocking(listener.as_raw_fd(), true);
+    let fd = listener.as_raw_fd();
+    runtime::watch(fd, move || accept(&listener));
+
+    let pin = entry::new("passphrase");
+    pin.borrow_mut().password = true;
+
+    let submit = {
+        let pin = pin.clone();
+        Rc::new(move || {
+            let s = pin.borrow_mut().take_secret();
+            finish(Some(if confirm().peek() { &s[..0] } else { &s[..] }));
+        })
+    };
+
+    let build = {
+        move |_focus: Option<&str>| {
+            let base = window();
+            let fg = if error().peek() { red() } else { light3() }; // wrong passphrase: the lock turns red
+            let lock = Style { color: fg, ..header_style(&base) };
+            let header = Node::hbox(header_style(&base), 0.0, vec![Node::icon(lock, "lock", HEADER_ICON)]).align(Align::Center, Align::Center);
+            let mut label = base.inherit();
+            label.color = light3();
+            label.margin.top = SPACE_M; // the card's SPACE_M gap above + this = its SPACE_L padding below: the name sits centered
+            // no field: keys go to the focused (unshown) entry, so nothing typed is drawn
+            let w = who().peek();
+            let content = (!w.is_empty()).then(|| Node::label(label, w).ellipsize());
+            Node::hbox(base.inherit(), 0.0, vec![background_section(&base, header, content, 300.0, 400.0)]).align(Align::Center, Align::Center)
+        }
+    };
+
+    let w = input_control(
+        NAME,
+        build,
+        Opts {
+            focus: Some("pin"),
+            entries: vec![EntryBinding { id: "pin", entry: pin, on_activate: Some(submit.clone()), on_key: None }],
+            on_key: Some(Rc::new(move |ev: &crate::ui::wayland::KeyEvent| {
+                // CONFIRM has no field to take the Enter
+                if confirm().peek() && ev.sym == xkbcommon::xkb::Keysym::Return {
+                    submit();
+                    return true;
+                }
+                false
+            })),
+            ..Default::default()
+        },
+    );
+    // Escape (or another modal taking over) hides it: that's a cancel
+    let weak = Rc::downgrade(&w);
+    w.visibility.subscribe(move || {
+        if weak.upgrade().is_some_and(|w| !w.visible()) {
+            finish(None);
+        }
+    });
+    w.watch(&who());
+    w.watch(&error());
+    w.watch(&confirm());
+}
+
+// ---- pinentry-flurry: the agent's side, plain blocking std ----
+
+/// `D` line data: `%`, CR and LF escaped.
+fn escape_into(out: &mut Vec<u8>, b: &[u8]) {
+    for &c in b {
+        match c {
+            b'%' => out.extend_from_slice(b"%25"),
+            b'\r' => out.extend_from_slice(b"%0D"),
+            b'\n' => out.extend_from_slice(b"%0A"),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// Asks the shell; Some(bytes after `D`) when answered.
+fn ask(kind: &str, err: &str, desc: &str, prompt: &str) -> Option<Vec<u8>> {
+    let mut s = UnixStream::connect(socket_path()?).ok()?;
+    let clean = |v: &str| v.replace('\t', " ");
+    s.write_all(format!("{kind}\t{}\t{}\t{}\n", clean(err), clean(desc), clean(prompt)).as_bytes()).ok()?;
+    let mut reply = Vec::with_capacity(256);
+    s.read_to_end(&mut reply).ok()?;
+    if reply.first() != Some(&b'D') {
+        wipe_bytes(&mut reply);
+        return None;
+    }
+    reply.remove(0);
+    Some(reply)
+}
+
+pub fn client() -> ! {
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    let (mut desc, mut prompt, mut err) = (String::new(), String::new(), String::new());
+    let _ = writeln!(out, "OK Pleased to meet you");
+    let _ = out.flush();
+    let mut line = String::new();
+    while {
+        line.clear();
+        stdin.read_line(&mut line).is_ok_and(|n| n > 0)
+    } {
+        let l = line.trim_end_matches(['\r', '\n']);
+        let (cmd, arg) = l.split_once(' ').unwrap_or((l, ""));
+        let reply: Vec<u8> = match cmd.to_ascii_uppercase().as_str() {
+            "SETDESC" => {
+                desc = arg.into();
+                b"OK".to_vec()
+            }
+            "SETPROMPT" => {
+                prompt = arg.into();
+                b"OK".to_vec()
+            }
+            "SETERROR" => {
+                err = arg.into();
+                b"OK".to_vec()
+            }
+            "RESET" => {
+                (desc, prompt, err) = (String::new(), String::new(), String::new());
+                b"OK".to_vec()
+            }
+            "GETINFO" => match arg {
+                "flavor" => b"D flurry\nOK".to_vec(),
+                "version" => format!("D {}\nOK", env!("CARGO_PKG_VERSION")).into_bytes(),
+                "pid" => format!("D {}\nOK", std::process::id()).into_bytes(),
+                "ttyinfo" => b"D - - - - 0/0 0\nOK".to_vec(),
+                _ => b"OK".to_vec(),
+            },
+            "GETPIN" => {
+                let r = ask("GETPIN", &err, &desc, &prompt);
+                err.clear();
+                match r {
+                    Some(mut pin) => {
+                        let mut buf = Vec::with_capacity(pin.len() * 3 + 8);
+                        if !pin.is_empty() {
+                            buf.extend_from_slice(b"D ");
+                            escape_into(&mut buf, &pin);
+                            buf.push(b'\n');
+                        }
+                        buf.extend_from_slice(b"OK");
+                        wipe_bytes(&mut pin);
+                        buf
+                    }
+                    None => CANCELLED.as_bytes().to_vec(),
+                }
+            }
+            // --one-button is a plain message: nothing to answer
+            "CONFIRM" if arg.contains("--one-button") => b"OK".to_vec(),
+            "CONFIRM" => {
+                let r = ask("CONFIRM", &err, &desc, &prompt);
+                err.clear();
+                if r.is_some() { b"OK".to_vec() } else { CANCELLED.as_bytes().to_vec() }
+            }
+            "BYE" => {
+                let _ = writeln!(out, "OK closing connection");
+                let _ = out.flush();
+                std::process::exit(0);
+            }
+            // SETTITLE, SETOK, SETCANCEL, SETKEYINFO, SETREPEAT, OPTION, MESSAGE, ...: nothing to show
+            _ => b"OK".to_vec(),
+        };
+        let mut reply = reply;
+        reply.push(b'\n');
+        let ok = out.write_all(&reply).and_then(|_| out.flush()).is_ok();
+        wipe_bytes(&mut reply);
+        if !ok {
+            break;
+        }
+    }
+    std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_picks_the_key_owner() {
+        let d = "Please enter the passphrase to unlock the OpenPGP secret key:%0A%22Jane <j@x.org>%22%0A4096-bit RSA key";
+        assert_eq!(summary(d), "Jane <j@x.org>");
+        assert_eq!(summary("Unlock the store:%0Amore"), "Unlock the store");
+    }
+
+    #[test]
+    fn escapes_data_lines() {
+        let mut v = vec![];
+        escape_into(&mut v, b"a%b\nc\r");
+        assert_eq!(v, b"a%25b%0Ac%0D");
+    }
+}

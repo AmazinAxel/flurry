@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use xkbcommon::xkb::Keysym;
 
-use crate::lib::backgroundSection::{background_section, header_style};
+use crate::lib::backgroundSection::{HEADER_ICON, background_section, header_style};
 use crate::lib::inputControl::{Opts, input_control};
 use crate::lib::style::*;
 use crate::ui::node::{Align, Node};
@@ -21,7 +21,7 @@ pub fn record_menu() {
             let hs = header_style(&base);
             let img = hs.inherit();
             let mic = if rec_mic().peek() { "mic" } else { "mic-off" };
-            let header = Node::hbox(hs.inherit(), 0.0, vec![Node::icon(img, mic, 32.0)])
+            let header = Node::hbox(hs.inherit(), 0.0, vec![Node::icon(img, mic, HEADER_ICON)])
                 .expand(true, true)
                 .align(Align::Center, Align::Center);
             background_section(&base, header, None, 100.0, 350.0)

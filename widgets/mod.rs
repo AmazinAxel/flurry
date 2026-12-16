@@ -5,6 +5,7 @@ pub mod lockscreen;
 pub mod notifications;
 pub mod osd;
 pub mod pass;
+pub mod pinentry;
 pub mod powermenu;
 pub mod record;
 pub mod screenshot;

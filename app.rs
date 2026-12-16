@@ -125,6 +125,10 @@ fn parse_request(line: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn main() {
+    // gpg-agent runs this binary as pinentry-flurry: forward to the running shell, no Wayland
+    if std::env::args_os().next().is_some_and(|a| a.to_string_lossy().ends_with("pinentry-flurry")) {
+        widgets::pinentry::client();
+    }
     // weekday and month names (strftime) in the user's language: libc starts in the C locale
     unsafe {
         libc::setlocale(libc::LC_TIME, c"".as_ptr());
@@ -159,6 +163,7 @@ fn main() {
     widgets::launcher::launcher::launcher();
     widgets::pass::pass::pass();
     widgets::pass::passSave::pass_save();
+    widgets::pinentry::pinentry();
     // before the bindings: the first request already opens on the focused output
     lib::sway::track_focused_output();
     serve_bindings();

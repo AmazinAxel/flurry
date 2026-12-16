@@ -5,6 +5,8 @@ use crate::lib::wallpaper;
 use crate::ui::node::{Align, Node, Sides, Style};
 
 /// `.backgroundSection .header:first-child` text/icon look
+/// a card whose header is one icon (record menu, pinentry): ICONS.md sizes are multiples of 16
+pub const HEADER_ICON: f32 = 48.0;
 pub fn header_style(base: &Style) -> Style {
     let mut s = base.inherit();
     s.font.family = SORA;
