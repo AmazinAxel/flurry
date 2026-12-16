@@ -354,6 +354,7 @@ struct State {
     has_keyboard: bool,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer_dev: Option<wl_pointer::WlPointer>,
+    wheel_source: bool,
     events: Vec<InputEvent>,
     /// (key, pressed, repeat)
     keys: Vec<(xkb::Keycode, bool, bool)>,
@@ -563,6 +564,7 @@ fn main() {
         has_keyboard: false,
         keyboard: None,
         pointer_dev: None,
+        wheel_source: false,
         events: vec![],
         keys: vec![],
         repeat_key: None,
@@ -1238,12 +1240,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 let action = if bs == WEnum::Value(wl_pointer::ButtonState::Pressed) { MouseButtonAction::Down } else { MouseButtonAction::Up };
                 state.events.push(InputEvent::MouseButton(MouseButtonEvent::new(action, button, point(state.pointer))));
             }
+            wl_pointer::Event::AxisSource { axis_source } => state.wheel_source = axis_source == WEnum::Value(wl_pointer::AxisSource::Wheel),
+            wl_pointer::Event::Frame => state.wheel_source = false,
             wl_pointer::Event::Axis { axis, value, .. } => {
                 let (x, y) = match axis {
                     WEnum::Value(wl_pointer::Axis::HorizontalScroll) => (-value * s, 0.0),
                     _ => (0.0, -value * s),
                 };
-                let delta = WheelDelta { x, y, z: 0.0, mode: WheelMode::DeltaPixel };
+                // A wheel notch is 15 compositor units; Servo scrolls that 1:1, far too slow.
+                let k = if state.wheel_source { 4.0 } else { 1.0 };
+                let delta = WheelDelta { x: x * k, y: y * k, z: 0.0, mode: WheelMode::DeltaPixel };
                 state.events.push(InputEvent::Wheel(WheelEvent::new(delta, point(state.pointer))));
             }
             _ => {}
