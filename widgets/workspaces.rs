@@ -6,7 +6,11 @@ use std::collections::BTreeSet;
 use crate::lib::outTransition::Flash;
 use crate::lib::style::*;
 use crate::lib::sway;
-use crate::ui::node::{Align, Node, Sides, Style};
+use std::rc::Rc;
+
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, PixmapMut, Rect, Transform};
+
+use crate::ui::node::{hash, Align, Kind, Node, Sides, Style};
 use crate::ui::runtime;
 use crate::ui::state::global_state;
 use crate::ui::wayland::Anchor;
@@ -75,13 +79,15 @@ fn column(base: &Style, focused: i64, occupied: &BTreeSet<i64>) -> Node {
     col.margin = Sides::trbl(SWAY_GAP, SPACE_L, SPACE_L, SWAY_GAP);
     let mut kids: Vec<Node> = (1..=9)
         .map(|id| {
-            let mut s = Style { min_width: 26.0, min_height: 26.0, margin: Sides::vh(SPACE_S, SPACE_M), background: Some(dark2()), ..base.inherit() };
-            if focused == id {
-                s.background = Some(blue2());
+            let s = Style { margin: Sides::vh(2.0, SPACE_M), ..base.inherit() };
+            let color = if focused == id {
+                blue2()
             } else if occupied.contains(&id) {
-                s.background = Some(dark4());
-            }
-            Node::hbox(s, 0.0, vec![])
+                dark4()
+            } else {
+                dark2()
+            };
+            diamond(s, color)
         })
         .collect();
     let count = scratchpad().peek();
@@ -145,4 +151,27 @@ pub fn workspaces() {
         });
     });
     update();
+}
+
+/// A 34px square tile (about the area of the old 26px square) drawn as a diamond: a square standing on its corner reads the same in a tall
+/// narrow column, where a flat one looks stretched
+fn diamond(style: Style, color: Color) -> Node {
+    const SIZE: f32 = 34.0;
+    let key = Some(hash(&[color.red(), color.green(), color.blue(), color.alpha()].map(f32::to_bits)));
+    let paint = Rc::new(move |pm: &mut PixmapMut, r: Rect, ts: Transform| {
+        let (cx, cy, h) = (r.x() + r.width() / 2.0, r.y() + r.height() / 2.0, r.width().min(r.height()) / 2.0);
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx, cy - h);
+        pb.line_to(cx + h, cy);
+        pb.line_to(cx, cy + h);
+        pb.line_to(cx - h, cy);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(color);
+            paint.anti_alias = true;
+            pm.fill_path(&path, &paint, FillRule::Winding, ts, None);
+        }
+    });
+    Node::new(Kind::Custom { width: SIZE, height: SIZE, key, paint }, style)
 }
