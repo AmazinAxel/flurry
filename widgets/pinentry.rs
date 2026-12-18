@@ -144,8 +144,25 @@ fn on_readable() {
     window::set_visible(NAME, true);
 }
 
+/// The uid at the other end of a unix socket (SO_PEERCRED: the kernel's word, not the peer's).
+fn peer_uid(fd: std::os::fd::RawFd) -> Option<u32> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
+    (r == 0 && len as usize == std::mem::size_of::<libc::ucred>()).then_some(cred.uid)
+}
+
+/// Only this user's processes on either end (the runtime dir is 0700 already: a second check that
+/// costs one syscall).
+fn same_user(fd: std::os::fd::RawFd) -> bool {
+    peer_uid(fd) == Some(unsafe { libc::geteuid() })
+}
+
 fn accept(listener: &UnixListener) {
     while let Ok((stream, _)) = listener.accept() {
+        if !same_user(stream.as_raw_fd()) {
+            continue;
+        }
         // one at a time (the agent serializes pinentries anyway)
         if PENDING.with(|p| p.borrow().is_some()) {
             let _ = (&stream).write_all(b"C");
@@ -246,6 +263,10 @@ fn escape_into(out: &mut Vec<u8>, b: &[u8]) {
 /// Asks the shell; Some(bytes after `D`) when answered.
 fn ask(kind: &str, err: &str, desc: &str, prompt: &str) -> Option<Vec<u8>> {
     let mut s = UnixStream::connect(socket_path()?).ok()?;
+    // a socket squatted by another user gets no passphrase
+    if !same_user(s.as_raw_fd()) {
+        return None;
+    }
     let clean = |v: &str| v.replace('\t', " ");
     s.write_all(format!("{kind}\t{}\t{}\t{}\n", clean(err), clean(desc), clean(prompt)).as_bytes()).ok()?;
     let mut reply = Vec::with_capacity(256);
@@ -342,6 +363,14 @@ pub fn client() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_is_this_user() {
+        let (a, b) = UnixStream::pair().unwrap();
+        assert_eq!(peer_uid(a.as_raw_fd()), Some(unsafe { libc::geteuid() }));
+        assert!(same_user(b.as_raw_fd()));
+        assert_eq!(peer_uid(-1), None);
+    }
 
     #[test]
     fn summary_picks_the_key_owner() {

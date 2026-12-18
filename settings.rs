@@ -45,3 +45,6 @@ pub const VPN: Option<(&str, &str)> = None;
 pub const FONTS: &[(&str, i32, &str, u32, bool)] = &[];
 /// ssh hosts whose tmux sessions the launcher lists, besides the local ones.
 pub const TMUX_HOSTS: &[&str] = &[];
+/// Apps (sway app_id, or X11 class) whose copies the clipboard history never records: what is
+/// copied while one of them has the focus.
+pub const CLIPBOARD_EXCLUDE: &[&str] = &["org.keepassxc.KeePassXC", "1Password", "Bitwarden", "org.gnome.World.Secrets"];

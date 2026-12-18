@@ -111,11 +111,10 @@ fn device_scale() -> f32 {
 }
 
 /// A child's whole stdout, binary-safe; killed past `ms` (blocking: worker threads only).
-fn read_output(argv: &[&str], ms: u64) -> Option<Vec<u8>> {
+fn read_output(mut cmd: Command, ms: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
-    let (prog, args) = argv.split_first()?;
-    let mut child = Command::new(prog).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut out = child.stdout.take()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
     let (mut buf, mut chunk) = (Vec::new(), vec![0u8; 1 << 16]);
@@ -141,6 +140,85 @@ fn read_output(argv: &[&str], ms: u64) -> Option<Vec<u8>> {
     }
     let ok = child.wait().is_ok_and(|s| s.success());
     (finished && ok).then_some(buf)
+}
+
+/// The demuxer for a video's extension: ffmpeg never probes the content for another format.
+fn demuxer(p: &str) -> Option<&'static str> {
+    let ext = p.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "mp4" | "m4v" | "mov" => "mov",
+        "mkv" | "webm" => "matroska",
+        "avi" => "avi",
+        _ => return None,
+    })
+}
+
+/// The video decoders a thumbnail may use: no audio, subtitle or rarely used (less audited) ones.
+const VIDEO_DECODERS: &str = "h264,hevc,vp8,vp9,av1,libdav1d,mpeg4,mpeg2video,mjpeg,prores";
+
+/// A program on PATH, resolved: the sandbox has no PATH, only the store.
+fn on_path(exe: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(exe)).find(|p| p.is_file()).and_then(|p| p.canonicalize().ok())
+}
+
+/// `fd` again at 10 or above (close-on-exec), so the child's dup2 onto 3 and 4 can't clobber it.
+fn high_fd(fd: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
+    (n >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(n) })
+}
+
+/// The bubblewrap command around ffmpeg reading the file open at fd 3: no network, no files (only
+/// the store, read-only), no new namespaces, the seccomp filter at fd 4, and only the demuxer
+/// and video decoders above. Pure, so the tests check the arguments.
+fn ffmpeg_sandbox(ffmpeg: &std::path::Path, demux: &str, scale: &str) -> Command {
+    let mut cmd = Command::new("bwrap");
+    cmd.args(["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv"])
+        .args(["--ro-bind", "/nix/store", "/nix/store"])
+        // a dev build's ffmpeg from the distribution
+        .args(["--ro-bind-try", "/usr", "/usr", "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64"])
+        .args(["--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"])
+        .args(["--seccomp", "4", "--"])
+        .arg(ffmpeg)
+        .args(["-nostdin", "-hide_banner", "-v", "error"])
+        // the open file only: a crafted video can't make ffmpeg open paths or URLs
+        .args(["-protocol_whitelist", "fd", "-format_whitelist", demux, "-codec_whitelist", VIDEO_DECODERS, "-f", demux])
+        // One decoder thread: frame threads hold the first frame back until several are queued
+        // (~50ms on one keyframe)
+        .args(["-threads", "1", "-skip_frame", "nokey", "-fd", "3", "-i", "fd:", "-map", "0:v:0", "-vf", scale])
+        // Raw RGBA (PAM), already at the thumbnail size: no PNG encode and decode in between
+        .args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "pam", "-"]);
+    cmd
+}
+
+/// A video's first keyframe at the thumbnail size, as PAM, from ffmpeg in a sandbox (decoders are
+/// where ffmpeg's bugs are, and any copied path gets here). Fails closed: no bwrap, no thumbnail.
+fn video_thumb(src: &str, scale: &str) -> Option<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+    let demux = demuxer(src)?;
+    // no symlinks out of the history, no fifo or device to hang on
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY).open(src).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let ffmpeg = on_path("ffmpeg")?;
+    let input = high_fd(file.as_raw_fd())?;
+    let filter = crate::lib::seccomp::memfd(crate::lib::seccomp::Profile::Untrusted).ok()?;
+    let filter = high_fd(filter.as_raw_fd())?;
+    let (i, f) = (input.as_raw_fd(), filter.as_raw_fd());
+    let mut cmd = ffmpeg_sandbox(&ffmpeg, demux, scale);
+    unsafe {
+        cmd.pre_exec(move || {
+            // dup2 clears close-on-exec: bwrap reads the filter, ffmpeg the file
+            if libc::dup2(i, 3) < 0 || libc::dup2(f, 4) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    read_output(cmd, 5000)
 }
 
 const MAX_THUMB_SOURCE: usize = 64 << 20;
@@ -205,32 +283,7 @@ fn request_thumb(item: &Item) {
             }
             if video {
                 let scale = format!("scale=w={}:h={}:force_original_aspect_ratio=decrease,format=rgba", MAX_W * k, MAX_H * k);
-                // local files only: a crafted video can't make ffmpeg fetch URLs. Raw RGBA (PAM),
-                // already at the thumbnail size: no PNG encode and decode in between. One decoder thread: frame
-                // threads hold the first frame back until several are queued (~50ms on one keyframe)
-                let argv = [
-                    "ffmpeg",
-                    "-v",
-                    "error",
-                    "-protocol_whitelist",
-                    "file",
-                    "-threads",
-                    "1",
-                    "-skip_frame",
-                    "nokey",
-                    "-i",
-                    &src,
-                    "-vf",
-                    &scale,
-                    "-frames:v",
-                    "1",
-                    "-f",
-                    "image2pipe",
-                    "-c:v",
-                    "pam",
-                    "-",
-                ];
-                parse_pam(read_output(&argv, 5000)?)
+                parse_pam(video_thumb(&src, &scale)?)
             } else {
                 load_scaled(&std::fs::read(&src).ok()?, k)
             }
@@ -590,7 +643,7 @@ mod tests {
 
     #[test]
     fn finds_entry_paths() {
-        let e = |mime: &str, preview: &str| entry_path(&Entry { id: 7, mime: mime.into(), len: 1 << 20, preview: preview.into() }, None);
+        let e = |mime: &str, preview: &str| entry_path(&Entry { id: 7, mime: mime.into(), len: 1 << 20, added: 0, preview: preview.into() }, None);
         assert_eq!(e("image/jpeg", "1x1"), Some(entry_file(7, "image/jpeg")));
         assert_eq!(e("text/uri-list", "file:///home/a/x%20y.mp4").as_deref(), Some("/home/a/x y.mp4"));
         assert_eq!(e("text/plain", "/tmp/a b"), None);
@@ -602,5 +655,52 @@ mod tests {
         assert_eq!(pam("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nENDHDR\n", &[1, 2, 3]), None);
         // multibyte after a broken escape: kept, never a panic
         assert_eq!(e("text/plain", "file:%aé").as_deref(), Some("/%aé"));
+    }
+
+    #[test]
+    fn ffmpeg_sandbox_args() {
+        assert_eq!(demuxer("/a/B.MP4"), Some("mov"));
+        assert_eq!(demuxer("/a/b.webm"), Some("matroska"));
+        assert_eq!(demuxer("/a/b.avi"), Some("avi"));
+        assert_eq!(demuxer("/a/b.ts"), None);
+        let cmd = ffmpeg_sandbox(std::path::Path::new("/nix/store/x/bin/ffmpeg"), "mov", "scale=1:1");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let at = |a: &str| args.iter().position(|x| x == a);
+        let sep = at("--").unwrap();
+        // bwrap's part: every namespace, nothing writable or shared, the filter
+        for flag in ["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv"] {
+            assert!(at(flag).is_some_and(|i| i < sep), "{flag}");
+        }
+        assert!(!args[..sep].iter().any(|a| matches!(a.as_str(), "--bind" | "--bind-try" | "--dev-bind" | "--share-net" | "--proc")));
+        assert_eq!(args[at("--seccomp").unwrap() + 1], "4");
+        // ffmpeg's: the fd only, one demuxer, video decoders only, the first video stream
+        assert_eq!(args[at("-protocol_whitelist").unwrap() + 1], "fd");
+        assert_eq!(args[at("-format_whitelist").unwrap() + 1], "mov");
+        assert_eq!(args[at("-codec_whitelist").unwrap() + 1], VIDEO_DECODERS);
+        assert_eq!(args[at("-i").unwrap() + 1], "fd:");
+        assert_eq!(args[at("-map").unwrap() + 1], "0:v:0");
+    }
+
+    /// The real thing where it can run (bwrap needs unprivileged user namespaces).
+    #[test]
+    fn sandboxed_video_thumb() {
+        let usable = |exe: &str, args: &[&str]| Command::new(exe).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        let Some(ffmpeg) = on_path("ffmpeg") else { return eprintln!("skipped: no ffmpeg") };
+        if !usable("bwrap", &["--unshare-all", "--unshare-user", "--disable-userns", "--ro-bind", "/nix/store", "/nix/store", "--ro-bind-try", "/usr", "/usr", "--", ffmpeg.to_str().unwrap(), "-version"]) {
+            return eprintln!("skipped: bwrap can't run here");
+        }
+        let dir = std::env::temp_dir().join(format!("flurry-thumb-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("clip.mp4");
+        let src = ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=10", "-f", "lavfi", "-i", "sine", "-t", "1"];
+        assert!(usable(ffmpeg.to_str().unwrap(), &[&src[..], &["-c:v", "mpeg4", "-c:a", "aac", video.to_str().unwrap()]].concat()));
+        let scale = "scale=w=100:h=100:force_original_aspect_ratio=decrease,format=rgba";
+        let pix = parse_pam(video_thumb(video.to_str().unwrap(), scale).expect("thumbnail")).expect("pam");
+        assert_eq!((pix.width(), pix.height()), (100, 56));
+        // a symlink to it is no file of the history's
+        let link = dir.join("link.mp4");
+        std::os::unix::fs::symlink(&video, &link).unwrap();
+        assert!(video_thumb(link.to_str().unwrap(), scale).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

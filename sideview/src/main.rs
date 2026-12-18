@@ -4,7 +4,9 @@
 // and on stdout: "mapped" once a show's first frame is on screen, "closed" when the compositor
 // closed the panel (output gone), "open <url>" for a link to open in the default browser (flurry
 // launches it: this process is sandboxed, see package.nix). Its one argument is the panel
-// background before a page paints, as rrggbb (flurry's style).
+// background before a page paints, as rrggbb (flurry's style). In the package it runs under
+// flurry-sideview-broker (broker.rs): its compositor connection is filtered (no data-control,
+// so page copies go through wl_data_device) and Claude Code runs outside, behind claude::Link.
 
 mod claude;
 
@@ -16,6 +18,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -30,8 +33,8 @@ use servo::{
 };
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry,
-    wl_seat, wl_subcompositor, wl_subsurface, wl_surface,
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region,
+    wl_registry, wl_seat, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
@@ -130,6 +133,8 @@ struct Frame {
     dirty: Cell<bool>,
     /// console messages addressed to us (\u{1} prefix), with their page: the claude page's channel out
     messages: RefCell<Vec<(WebView, String)>>,
+    /// a page's copied image goes out through it
+    copier: Option<Rc<Copier>>,
     /// the only page allowed to use that channel: any site can write to its console
     claude_url: Option<url::Url>,
     /// the web views made for it: the only ones that may read local files, and only its own
@@ -170,29 +175,74 @@ fn tell(msg: &str) {
 /// clipboard delegate.
 type Selection = Rc<RefCell<Option<(wl_data_offer::WlDataOffer, Vec<String>)>>>;
 
+const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"];
+
+/// Pages' copies, offered as this client's own selection (wl_data_device: data-control, which
+/// would see every app's copies, is hidden from this process). The compositor takes it only with
+/// the serial of input it gave this client.
+struct Copier {
+    ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
+    device: Option<wl_data_device::WlDataDevice>,
+    qh: QueueHandle<State>,
+    /// the last key press, key focus or button press's
+    serial: Rc<Cell<u32>>,
+}
+impl Copier {
+    fn offer(&self, mimes: &[&str], data: Vec<u8>) {
+        let (Some(ddm), Some(device)) = (&self.ddm, &self.device) else { return };
+        let source = ddm.create_data_source(&self.qh, Arc::new(data));
+        for m in mimes {
+            source.offer(m.to_string());
+        }
+        device.set_selection(Some(&source), self.serial.get());
+    }
+    fn clear(&self) {
+        if let Some(device) = &self.device {
+            device.set_selection(None, self.serial.get());
+        }
+    }
+}
+
+/// Writes a copy to the pipe of an app pasting it, on its own thread (a slow reader never holds up
+/// the panel), giving up after 5 s.
+fn serve(fd: OwnedFd, data: &[u8]) {
+    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut f = std::fs::File::from(fd);
+    let mut at = 0;
+    while at < data.len() {
+        match f.write(&data[at..]) {
+            Ok(n) => at += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
+                let mut pfd = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                if left == 0 || unsafe { libc::poll(&mut pfd, 1, left) } == 0 {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
 /// Pages write (or clear) the clipboard only right after input given to them, and read it only to
 /// paste: within a second of a Ctrl+V given to that page.
 struct Clipboard {
-    arboard: std::cell::OnceCell<Option<RefCell<arboard::Clipboard>>>,
+    copier: Rc<Copier>,
     conn: Connection,
     selection: Selection,
     shared: Rc<Shared>,
 }
-impl Clipboard {
-    fn with<T>(&self, f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>) -> Option<T> {
-        let c = self.arboard.get_or_init(|| arboard::Clipboard::new().ok().map(RefCell::new)).as_ref()?;
-        f(&mut c.borrow_mut()).ok()
-    }
-}
 impl ClipboardDelegate for Clipboard {
     fn clear(&self, webview: WebView) {
         if self.shared.recent_input(webview.id(), Instant::now()) {
-            self.with(|c| c.clear());
+            self.copier.clear();
         }
     }
     fn get_text(&self, webview: WebView, request: StringRequest) {
         let pasting = self.shared.paste_at.get().is_some_and(|(id, at)| id == webview.id() && at.elapsed() < Duration::from_secs(1));
-        // read like a media paste (by the loop, as the source writes), not through arboard (blocks)
+        // read like a media paste (by the loop, as the source writes), never blocking
         let sel = self.selection.borrow();
         let text = sel.as_ref().filter(|_| pasting).and_then(|(offer, mimes)| {
             let mime = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"].into_iter().find(|t| mimes.iter().any(|m| m == t))?;
@@ -212,7 +262,7 @@ impl ClipboardDelegate for Clipboard {
     }
     fn set_text(&self, webview: WebView, text: String) {
         if self.shared.recent_input(webview.id(), Instant::now()) {
-            self.with(|c| c.set_text(text));
+            self.copier.offer(&TEXT_MIMES, text.into_bytes());
         }
     }
 }
@@ -221,15 +271,15 @@ impl WebViewDelegate for Frame {
     fn show_console_message(&self, webview: WebView, _: ConsoleLogLevel, message: String) {
         // \u{2}<base64 PNG>: a page copying an image (Servo has no clipboard.write). Only right
         // after input there (5 s: the page encodes the PNG first), PNG only, 32 MB cap; offered
-        // as image/png as-is (no decode), served by wl-clipboard-rs's own thread.
+        // as image/png as-is (no decode).
         if let Some(b64) = message.strip_prefix('\u{2}') {
             let recent = self.shared.input_at.get().is_some_and(|(i, at)| i == webview.id() && at.elapsed() < Duration::from_secs(5));
             if recent && b64.len() <= 32 << 20
                 && let Ok(png) = BASE64_STANDARD.decode(b64)
                 && png.starts_with(b"\x89PNG\r\n\x1a\n")
+                && let Some(c) = &self.copier
             {
-                use wl_clipboard_rs::copy::{MimeType, Options, Source};
-                let _ = Options::new().copy(Source::Bytes(png.into()), MimeType::Specific("image/png".into()));
+                c.offer(&["image/png"], png);
             }
             return;
         }
@@ -366,6 +416,8 @@ struct State {
     dnd: Option<wl_data_offer::WlDataOffer>,
     /// the compositor closed the layer surface (its output went away)
     layer_closed: bool,
+    /// the last input's serial, for taking the selection
+    serial: Rc<Cell<u32>>,
 }
 
 impl State {
@@ -573,6 +625,7 @@ fn main() {
         compose: None,
         dnd: None,
         layer_closed: false,
+        serial: Rc::default(),
     };
     // the outputs' scale to start with: just their first announcement
     let outputs: Vec<wl_output::WlOutput> = globals.contents().with_list(|list| {
@@ -637,10 +690,11 @@ fn main() {
     let mut rendering: Option<Rc<WindowRenderingContext>> = None;
     // one Claude Code process for every page showing flurry:claude: replies go to the page that
     // sent the last message (two such pages share the conversation)
-    let mut chat = claude::Chat::default();
+    let mut chat = claude::Link::open();
     let mut chat_view: Option<WebView> = None;
-    let frame = Rc::new(Frame { shared: shared.clone(), claude_url: page_url(), ..Default::default() });
-    let clipboard = Rc::new(Clipboard { arboard: Default::default(), conn: conn.clone(), selection: state.selection.clone(), shared: shared.clone() });
+    let copier = Rc::new(Copier { ddm: ddm.clone(), device: _dd.clone(), qh: qh.clone(), serial: state.serial.clone() });
+    let frame = Rc::new(Frame { shared: shared.clone(), claude_url: page_url(), copier: Some(copier.clone()), ..Default::default() });
+    let clipboard = Rc::new(Clipboard { copier, conn: conn.clone(), selection: state.selection.clone(), shared: shared.clone() });
     // the panel's border waits for the first frame presented after a map, and flurry for "mapped"
     let mut bordered = false;
     let mut announce = false;
@@ -984,8 +1038,8 @@ fn main() {
             } else if m == "claude:stop" {
                 chat.interrupt();
             } else if let Some(parts) = m.strip_prefix("claude:user") {
-                // only a well-formed user message reaches Claude Code
-                let sent = claude::user_message(parts).is_some_and(|line| chat.send(&line));
+                // only a well-formed user message reaches Claude Code (checked again by the broker)
+                let sent = chat.send_user(parts);
                 if !sent {
                     wv.evaluate_javascript(r#"window.__claude(['{"type":"exit","error":"claude not found"}'])"#, |_| {});
                 }
@@ -1205,13 +1259,20 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => state.repeat = (rate, delay),
-            wl_keyboard::Event::Enter { .. } => state.has_keyboard = true,
+            wl_keyboard::Event::Enter { serial, .. } => {
+                state.has_keyboard = true;
+                state.serial.set(serial);
+            }
             wl_keyboard::Event::Leave { .. } => {
                 state.has_keyboard = false;
                 state.release_keys();
             }
-            wl_keyboard::Event::Key { key, state: ks, .. } => {
-                state.keys.push((xkb::Keycode::new(key + 8), ks == WEnum::Value(wl_keyboard::KeyState::Pressed), false))
+            wl_keyboard::Event::Key { key, state: ks, serial, .. } => {
+                let pressed = ks == WEnum::Value(wl_keyboard::KeyState::Pressed);
+                if pressed {
+                    state.serial.set(serial);
+                }
+                state.keys.push((xkb::Keycode::new(key + 8), pressed, false))
             }
             _ => {}
         }
@@ -1228,7 +1289,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.pointer = (surface_x, surface_y);
                 state.events.push(InputEvent::MouseMove(MouseMoveEvent::new(point(state.pointer))));
             }
-            wl_pointer::Event::Button { button, state: bs, .. } => {
+            wl_pointer::Event::Button { button, state: bs, serial, .. } => {
+                if bs == WEnum::Value(wl_pointer::ButtonState::Pressed) {
+                    state.serial.set(serial);
+                }
                 let button = match button {
                     0x110 => MouseButton::Primary,
                     0x111 => MouseButton::Secondary,
@@ -1292,6 +1356,20 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
     wayland_client::event_created_child!(State, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
+}
+
+impl Dispatch<wl_data_source::WlDataSource, Arc<Vec<u8>>> for State {
+    fn event(_: &mut Self, source: &wl_data_source::WlDataSource, ev: wl_data_source::Event, data: &Arc<Vec<u8>>, _: &Connection, _: &QueueHandle<Self>) {
+        match ev {
+            wl_data_source::Event::Send { fd, .. } => {
+                let data = data.clone();
+                std::thread::spawn(move || serve(fd, &data));
+            }
+            // another copy took over: this one is done
+            wl_data_source::Event::Cancelled => source.destroy(),
+            _ => {}
+        }
+    }
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
