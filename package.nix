@@ -24,6 +24,7 @@
     wiredWifiOff = true;
     vpn = false;
     tmuxHosts = [];
+    clipboardExclude = [ "org.keepassxc.KeePassXC" "1Password" "Bitwarden" "org.gnome.World.Secrets" ];
     fonts = [ nerd-fonts.iosevka noto-fonts-color-emoji dejavu_fonts ];
   } // settings;
   # fontconfig runs here, not in the shell: it sorts each family's fallback chain over Sora (vendored
@@ -145,6 +146,7 @@
     pub const WIRED_WIFI_OFF: bool = ${lib.boolToString (assert lib.assertMsg (builtins.isBool s.wiredWifiOff) "flurry settings: wiredWifiOff must be a bool"; s.wiredWifiOff)};
     pub const VPN: Option<(&str, &str)> = ${vpn};
     pub const TMUX_HOSTS: &[&str] = ${list str s.tmuxHosts};
+    pub const CLIPBOARD_EXCLUDE: &[&str] = ${list str s.clipboardExclude};
   '';
 in rustPlatform.buildRustPackage {
   pname = "flurry";
