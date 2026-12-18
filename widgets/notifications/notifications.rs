@@ -12,6 +12,7 @@ use crate::ui::state::global_state;
 use crate::ui::wayland::{Anchor, Layer};
 use crate::ui::window::{self, Spec, Win};
 use crate::widgets::focus::{focus, focus_text};
+use crate::widgets::status::modules::time::{DIGIT_BEARING, INK, RAISE};
 
 /// shown at once, newest first
 const MAX_SHOWN: usize = 10;
@@ -72,7 +73,7 @@ fn collapse_lines(text: &str) -> String {
 
 /// Card width, margins included.
 const CARD_W: f32 = 280.0;
-/// Icon size on flurry's own cards: 3 px per grid unit, its 14 unit glyphs about the 28 px text's line height.
+/// Icon size on flurry's own cards: 3 px per grid unit, its glyphs 14 units (42 px) tall.
 const HERO_ICON: f32 = 48.0;
 /// The most text beside it: what the card leaves past its margins, border, padding, the icon and the gap.
 /// Set as the text's width, so its lines wrap the same when measured as when drawn.
@@ -86,9 +87,18 @@ fn hero(base: &Style, n: &Notification) -> Node {
     let mut kids = vec![icon];
     if !summary.trim().is_empty() {
         let mut big = base.inherit();
-        // a value (12%, 15s, 1.0GB) at full size; a message (an error, in English) a step down so it wraps by word
-        big.font.size = if summary.chars().count() <= 8 { 28.0 } else { 20.0 };
-        big.font.family = SORA;
+        // a value (12%, 15s, 1.0GB) in the clock's Iosevka, its ink as tall as the icon's (14 of 16 units), the
+        // line box cut to the ink like the clock's rows; a message (an error, in English) in Sora so it wraps by word
+        if summary.chars().count() <= 5 {
+            let size = HERO_ICON * 14.0 / 16.0 / INK;
+            big.font.size = size;
+            big.font.family = IOSEVKA;
+            big.line_height = Some(INK * size);
+            big.margin = Sides::trbl(RAISE * size, -DIGIT_BEARING * size, -RAISE * size, -DIGIT_BEARING * size);
+        } else {
+            big.font.size = 20.0;
+            big.font.family = SORA;
+        }
         big.font.weight = 400;
         // as wide as its longest line, up to the room left: short text keeps the pair narrow and centered
         let line = crate::ui::text::layout(&summary, &big.font, None, crate::ui::text::Wrap::None, false).width().ceil();

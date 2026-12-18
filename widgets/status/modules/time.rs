@@ -5,8 +5,8 @@ use crate::ui::node::{Align, Node, Sides, Style, alpha};
 // Iosevka metrics (em): 0.5 advance, ~0.05 side bearings on digits, ink 0.75 tall sitting 0.028
 // above the middle of its 1.25 line box. Rows get a 0.75em line box shifted onto the ink and the
 // outer bearings are trimmed, so every node edge is an ink edge and spacing is exactly the gaps.
-const INK: f32 = 0.75;
-const RAISE: f32 = 0.028;
+pub const INK: f32 = 0.75;
+pub const RAISE: f32 = 0.028;
 pub const DIGIT_BEARING: f32 = 0.05;
 /// "Fri" etc. at the weekday size: ink width per em, and its bearings
 pub const DAY_INK: f32 = 1.33;

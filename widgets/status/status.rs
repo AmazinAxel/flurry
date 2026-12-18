@@ -63,7 +63,8 @@ fn media(base: &Style) -> Node {
     };
     let playlist = playlist_color();
     let playing = is_playing().peek();
-    let bar = Style { min_height: info(" ".into(), " ".into()).measure_h(f32::MAX).1, ..base.inherit() };
+    // the volume bar covers the bottom BORDER px: padded by as much so the content centers in what stays visible
+    let bar = Style { min_height: info(" ".into(), " ".into()).measure_h(f32::MAX).1, padding: Sides::trbl(0.0, 0.0, BORDER, 0.0), ..base.inherit() };
     // the volume bar overlays the card's bottom edge, above its border, so the card keeps its size
     let card = Style { background: Some(playlist), margin: Sides::vh(SPACE_M, 0.0), ..base.inherit() }.border(Sides::all(BORDER), lighter(playlist));
     let icon = if playing { "pause" } else { "play" };
