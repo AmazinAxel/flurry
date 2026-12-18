@@ -173,6 +173,10 @@ pub struct Inner {
     redraw_queued: Cell<bool>,
     /// mapped again after `unmap`: the next frame must attach a buffer even if nothing changed
     remapped: Cell<bool>,
+    /// hidden but kept mapped (`park`): content detached, nothing drawn until `unpark`
+    parked: Cell<bool>,
+    /// takes pointer input when shown (`Spec::input`)
+    input: bool,
     /// unmaps whose sync hasn't come back: configures before then are for the old mapping
     stale: Cell<u32>,
     build: BuildFn,
@@ -541,6 +545,7 @@ impl Surface {
             s.size = Cell::new((spec.width.max(1), spec.height.max(1)));
             s.fixed = (spec.width, spec.height);
             s.exclusive = spec.exclusive;
+            s.input = spec.input;
             s
         });
         let s = Surface::register(s);
@@ -588,12 +593,11 @@ impl Surface {
             s.wl.commit();
         }
     }
-    /// Moves the content by (dx, dy) logical px without repainting it (a `slide` surface).
-    pub fn set_offset(&self, o: (i32, i32)) {
-        let s = &self.0;
-        if s.offset.replace(o) != o && s.alive() && s.configured.get() {
-            s.apply_offset();
-        }
+    /// Moves the content by (dx, dy) logical px, committed by the next render rather than now: the frame up is stale, so moving
+    /// it back into view first would show the old content for a frame.
+    pub fn set_offset_on_render(&self, o: (i32, i32)) {
+        self.0.end_slide();
+        self.0.offset.set(o);
     }
     /// Steps `step` on every frame, moving the content to the offset it returns (no repaint), until
     /// it returns None; `done` runs instead once an offset would put the content wholly outside
@@ -628,14 +632,10 @@ impl Surface {
         s.stale.set(s.stale.get() + 1);
         ctx(|c| c.conn.display().sync(&c.qh, Unmapped(s.wl.id())));
         s.configured.set(false);
+        s.stop_drawing();
         s.held.set(false);
-        s.frame_pending.set(false);
-        s.redraw_queued.set(false);
-        s.end_slide();
-        s.offset.set((0, 0));
         s.backdrop_key.set(None);
-        let newest = s.damage.borrow().frame;
-        s.buffers.borrow_mut().retain(|b| b.frame.get() == newest || b.busy.load(Relaxed));
+        s.parked.set(false);
     }
 
     /// Maps an `unmap`ped surface again: initial commit, then the configure renders.
@@ -644,6 +644,45 @@ impl Surface {
         s.remapped.set(true);
         s.apply_content_size();
         s.wl.commit();
+    }
+
+    /// Hides a content surface but keeps it mapped: the content's buffer detached, the transparent
+    /// backdrop left up with no input. Showing it again is then one commit, with no configure
+    /// round trip, so it lands with the compositor's own next frame. Anything without content is
+    /// `unmap`ped. One not configured yet (made ahead of a show) acks its configure but draws
+    /// nothing, so its first show maps it with one commit too.
+    pub fn park(&self) {
+        let s = &self.0;
+        if s.parked.get() || !matches!(*s.role.borrow(), Role::Layer(_)) {
+            return;
+        }
+        let Some(c) = &s.content else { return self.unmap() };
+        s.stop_drawing();
+        s.parked.set(true);
+        s.prebuilt.take();
+        // the kept frame goes back up on unpark even if nothing changed
+        s.remapped.set(true);
+        c.wl.attach(None, 0, 0);
+        c.wl.commit();
+        ctx(|cx| no_input(cx, &s.wl));
+        s.wl.commit();
+    }
+
+    pub fn parked(&self) -> bool {
+        self.0.parked.get()
+    }
+
+    /// Shows a `park`ed surface again: rendered now, the input region going up with the frame's
+    /// main-surface commit (a remapped render always makes one).
+    pub fn unpark(&self) {
+        let s = &self.0;
+        if !s.parked.replace(false) {
+            return;
+        }
+        if s.input {
+            s.wl.set_input_region(None);
+        }
+        s.render();
     }
 
     /// Runs `f` once if the compositor closes the surface (its output went away).
@@ -725,6 +764,8 @@ impl Inner {
             frame_pending: Cell::new(false),
             redraw_queued: Cell::new(false),
             remapped: Cell::new(false),
+            parked: Cell::new(false),
+            input: true,
             stale: Cell::new(0),
             build,
             on_key: RefCell::default(),
@@ -902,6 +943,9 @@ impl Inner {
     }
 
     pub(super) fn render(self: &Rc<Self>) {
+        if self.parked.get() {
+            return;
+        }
         if !self.alive() || !self.configured.get() || self.held.get() {
             return;
         }
@@ -1098,13 +1142,15 @@ impl Inner {
         x0 < w as i32 && y0 < h as i32 && x0 + bw as i32 > 0 && y0 + bh as i32 > 0
     }
 
-    /// Sends the current offset: a position change and crop, no repaint.
-    fn apply_offset(&self) {
-        let Some(c) = &self.content else { return };
-        if self.place_content(c) {
-            c.wl.commit();
-            self.wl.commit();
-        }
+    /// Hidden (unmapped or parked): no frame or slide in flight, the offset back to rest, and only
+    /// the newest buffer kept (busy ones until the compositor lets go), with its damage state.
+    fn stop_drawing(&self) {
+        self.frame_pending.set(false);
+        self.redraw_queued.set(false);
+        self.end_slide();
+        self.offset.set((0, 0));
+        let newest = self.damage.borrow().frame;
+        self.buffers.borrow_mut().retain(|b| b.frame.get() == newest || b.busy.load(Relaxed));
     }
 
     fn end_slide(&self) {
