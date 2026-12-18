@@ -510,7 +510,7 @@ pub fn clipboard() {
                 if selected {
                     center = Some(nodes.len());
                 }
-                nodes.push(Node::vbox(s, 0.0, vec![inner]));
+                nodes.push(crate::lib::digitHint::digit_hint(Node::vbox(s, 0.0, vec![inner]), i));
             }
             (nodes, count)
         });

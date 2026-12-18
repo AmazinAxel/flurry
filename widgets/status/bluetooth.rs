@@ -169,7 +169,8 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
     let rows: Vec<Node> = visible_devices()
         .iter()
         .filter(|d| listed(d))
-        .map(|d| {
+        .enumerate()
+        .map(|(i, d)| {
             let id = row_id(d);
             let s = aside_row(base, d.connected && !d.connecting, d.connecting, focus == Some(id.as_str()));
             // a pairing code takes the battery's place (an authorization has no code: nothing);
@@ -180,7 +181,7 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
                 _ if d.connected && d.battery >= 0.0 => Trailing::Label(format!("{}%", (d.battery * 100.0).round() as i64)),
                 _ => Trailing::None,
             };
-            device_row(s, id, Some(icon(d)), name_substitute(&d.alias), trailing)
+            crate::lib::digitHint::digit_hint(device_row(s, id, Some(icon(d)), name_substitute(&d.alias), trailing), i)
         })
         .collect();
     device_menu(DeviceMenu { base, powered: b.powered(), power_icon: "bluetooth", scanning: b.discovering(), focus, rows, left: None })

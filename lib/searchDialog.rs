@@ -144,7 +144,7 @@ pub fn search_dialog<T: Clone + 'static>(name: &'static str, spec: SearchSpec<T>
                     let sensitive = spec.sensitive.as_ref().is_none_or(|f| f(item));
                     let s = row_style(&base, sel == i, sensitive);
                     let inner = (spec.row)(item, &s);
-                    Node::hbox(s, 0.0, vec![inner])
+                    crate::lib::digitHint::digit_hint(Node::hbox(s, 0.0, vec![inner]), i)
                 })
                 .collect();
             let content = Node::vbox(base.inherit(), BORDER, rows).show(!list.is_empty());

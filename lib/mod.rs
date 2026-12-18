@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod colorScheme;
 pub mod dbus;
 pub mod deviceMenu;
+pub mod digitHint;
 pub mod fprintd;
 pub mod inputControl;
 pub mod iwd;
