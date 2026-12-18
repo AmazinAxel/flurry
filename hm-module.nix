@@ -128,6 +128,11 @@ in {
             default = null;
             description = "ssh hosts whose tmux sessions the launcher lists (queried with BatchMode on each show), besides the local ones.";
           };
+          clipboardExclude = lib.mkOption {
+            type = nullOr (listOf str);
+            default = null;
+            description = "Apps (sway app_id or X11 class, exact) whose copies the clipboard history never records; defaults to common password managers.";
+          };
           wiredWifiOff = lib.mkOption {
             type = nullOr bool;
             default = null;
