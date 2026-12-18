@@ -25,7 +25,9 @@ pub struct Spec {
     pub dim: Option<[f32; 4]>,
     pub input: bool,
     pub per_monitor: bool,
-    /// content in a subsurface the compositor moves: `Win::slide` animates without repainting
+    /// content in a subsurface the compositor moves: `Win::slide` animates without repainting.
+    /// Such windows flash often, so their surfaces stay mapped while hidden (`Surface::park`) and
+    /// exist from the start on every wanted output: a show is one commit, no configure round trip
     pub slide: bool,
     pub width: u32,
     pub height: u32,
@@ -139,14 +141,16 @@ impl Win {
         if spec.per_monitor {
             let weak = Rc::downgrade(&w);
             wayland::on_outputs(move || {
-                if let Some(w) = weak.upgrade()
-                    && w.visible()
-                {
+                if let Some(w) = weak.upgrade() {
                     w.sync_outputs();
                 }
             });
         }
         WINDOWS.with(|m| m.borrow_mut().insert(spec.name, w.clone()));
+        // slide windows are made parked up front: even the first show is one commit
+        if spec.slide {
+            w.sync_outputs();
+        }
         w
     }
 
@@ -173,12 +177,16 @@ impl Win {
             let wanted = self.wanted();
             self.surfaces.borrow_mut().retain(|(k, s)| s.alive() && wanted.iter().any(|(w, _)| w == k));
             for s in self.surfaces() {
-                s.remap();
+                if s.parked() { s.unpark() } else { s.remap() }
             }
             self.sync_outputs();
         } else {
             for s in self.surfaces() {
-                s.unmap();
+                if self.spec.borrow().slide { s.park() } else { s.unmap() }
+            }
+            // parked surfaces stay: freeing them would bring back the map round trip on the next show
+            if self.spec.borrow().slide {
+                return;
             }
             let weak = Rc::downgrade(self);
             self.reap.set(Some(super::runtime::timeout(REAP_MS, move || {
@@ -190,7 +198,7 @@ impl Win {
                         // the last hidden window gone and nothing modal (keys, a dim) up, only the bar: the
                         // caches go too (never while another hidden window could reopen on them)
                         let busy = |w: &Win| {
-                            if w.visible() { w.spec.borrow().keymode != Keymode::None || w.spec.borrow().dim.is_some() } else { !w.surfaces.borrow().is_empty() }
+                            if w.visible() { w.spec.borrow().keymode != Keymode::None || w.spec.borrow().dim.is_some() } else { !w.spec.borrow().slide && !w.surfaces.borrow().is_empty() }
                         };
                         if !WINDOWS.with(|ws| ws.borrow().values().any(|w| busy(w))) {
                             super::node::trim_caches();
@@ -236,8 +244,14 @@ impl Win {
         }
     }
 
+    /// The window's surfaces matched to the outputs it wants. Shown: new ones map. Hidden: only a
+    /// slide window keeps (and makes) any, parked, so a monitor plugged in meanwhile shows it with
+    /// one commit too.
     fn sync_outputs(self: &Rc<Self>) {
         let spec = self.spec.borrow().clone();
+        if !self.visible() && !spec.slide {
+            return;
+        }
         let wanted = self.wanted();
         self.surfaces.borrow_mut().retain(|(k, s)| s.alive() && wanted.iter().any(|(w, _)| w == k));
         for (key, output) in wanted {
@@ -245,6 +259,9 @@ impl Win {
                 continue;
             }
             let surface = Rc::new(self.create(&spec, output.as_ref()));
+            if !self.visible() {
+                surface.park();
+            }
             self.surfaces.borrow_mut().push((key, surface));
         }
     }
@@ -338,10 +355,10 @@ impl Win {
         self.surfaces().iter().for_each(|s| s.release());
     }
 
-    /// Moves every surface's content by `o` logical px, no repaint (a `slide` window).
-    pub fn set_offset(&self, o: (i32, i32)) {
+    /// Moves every surface's content by `o` logical px with its next render (`redraw_now` after it).
+    pub fn set_offset_on_render(&self, o: (i32, i32)) {
         for s in self.surfaces() {
-            s.set_offset(o);
+            s.set_offset_on_render(o);
         }
     }
 

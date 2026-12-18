@@ -72,13 +72,15 @@ impl Flash {
     }
 
     pub fn show(self: &Rc<Self>, win: &Rc<Win>) {
+        let shown = win.visible();
         win.show();
         if self.hiding.take().is_some() {
             // shown again mid slide-out: back in place, and the old content must not stay up for
-            // another frame
-            win.set_offset((0, 0));
+            // another frame: the offset goes up with the new frame, never the old one moved back first
+            win.set_offset_on_render((0, 0));
             win.redraw_now();
-        } else {
+        } else if shown {
+            // already up with older state (showing renders by itself)
             win.redraw();
         }
         if let Some(t) = self.timer.borrow_mut().take() {
