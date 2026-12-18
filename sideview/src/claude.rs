@@ -1,12 +1,17 @@
 // The `flurry:claude` page: a local chat (claude/index.html) backed by Claude Code in print mode on
-// the user's subscription. The page talks to us through console messages (\u{1}claude:user <parts>,
-// \u{1}claude:stop, \u{1}claude:new, \u{1}claude:fast / full, \u{1}open:<url>); we build the stream-json input from those,
+// the user's subscription. The page talks to the web process through console messages
+// (\u{1}claude:user <parts>, \u{1}claude:stop, \u{1}claude:new, \u{1}claude:fast / full, \u{1}open:<url>),
 // and its output lines go back as data: window.__claude([<line as a JSON string>, ...]).
+// Claude Code never runs in the web process (a page exploit would hold its credentials): the web
+// side's `Link` passes the page's requests as commands over a socket to the broker's `Service`
+// (sideview/src/broker.rs, outside the web sandbox), which builds the stream-json input itself
+// from validated parts and runs `claude` in a sandbox of its own (package.nix).
 // std + libc only: flurry's Cargo.toml also builds it as a test target (CI can't build Servo).
 #![cfg_attr(test, allow(dead_code))]
 
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -103,8 +108,17 @@ fn find_bin() -> Option<PathBuf> {
         .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
+/// How the broker starts Claude Code: `script <claude> <args...>` (the sandbox launcher), with
+/// the seccomp filter for bwrap at fd 4.
+pub struct Sandbox {
+    pub script: PathBuf,
+    pub seccomp: fn() -> std::io::Result<OwnedFd>,
+}
+
 #[derive(Default)]
 pub struct Chat {
+    /// None: `claude` runs as is (debug builds' in-process service)
+    pub sandbox: Option<Sandbox>,
     proc: Option<(Child, ChildStdin, ChildStdout)>,
     buf: Vec<u8>,
     /// input not yet taken by Claude Code from `sent` on (stdin is nonblocking: a big image must
@@ -113,6 +127,8 @@ pub struct Chat {
     sent: usize,
     /// found once, looked up again only if it stops working
     bin: Option<PathBuf>,
+    /// where it runs (and keeps its sessions): `dir()` unless set (tests)
+    cwd: Option<PathBuf>,
     stops: u32,
     /// Opus at medium effort; else (the default) Fast: Sonnet at low effort
     full: bool,
@@ -132,24 +148,47 @@ impl Chat {
     }
 
     fn spawn(&mut self) -> Option<(Child, ChildStdin, ChildStdout)> {
-        let cwd = dir()?;
+        let cwd = self.cwd.clone().or_else(dir)?;
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&cwd);
         if self.bin.is_none() {
             self.bin = find_bin();
         }
-        let proc = Self::spawn_bin(self.bin.as_ref()?, &cwd, self.full);
+        let proc = Self::spawn_bin(self.bin.as_ref()?, &cwd, self.full, self.sandbox.as_ref());
         if proc.is_none() {
             self.bin = None; // gone since: looked up again next time
         }
         proc
     }
 
-    fn spawn_bin(bin: &Path, cwd: &Path, full: bool) -> Option<(Child, ChildStdin, ChildStdout)> {
-        let mut cmd = Command::new(bin);
+    fn spawn_bin(bin: &Path, cwd: &Path, full: bool, sandbox: Option<&Sandbox>) -> Option<(Child, ChildStdin, ChildStdout)> {
+        let mut cmd = match sandbox {
+            Some(s) => {
+                let mut c = Command::new(&s.script);
+                c.arg(bin);
+                c
+            }
+            None => Command::new(bin),
+        };
+        // at 10 or above: the dup2 onto 4 below can't clobber it
+        let filter = match sandbox {
+            Some(s) => {
+                let fd = (s.seccomp)().ok()?;
+                let hi = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+                if hi < 0 {
+                    return None;
+                }
+                Some(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(hi) })
+            }
+            None => None,
+        };
+        let filter_fd = filter.as_ref().map_or(-1, |f| f.as_raw_fd());
         // dies with the helper, however that goes
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if filter_fd >= 0 && libc::dup2(filter_fd, 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -163,6 +202,7 @@ impl Chat {
             .args(["--settings", r#"{"showThinkingSummaries":true}"#])
             .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
             .args(["--system-prompt", SYSTEM])
+            // the sandbox launcher binds it and starts there too
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -290,6 +330,211 @@ impl Drop for Chat {
     }
 }
 
+/// A command line from the web process that waits for its newline is never longer: a message of
+/// several screenshots in base64 fits.
+const MAX_COMMAND: usize = 128 << 20;
+/// What the page shows when there is no Claude Code to talk to.
+const NOT_FOUND: &str = r#"{"type":"exit","error":"claude not found"}"#;
+
+/// Bytes waiting for room on a nonblocking socket, from `sent` on; false once it is gone.
+fn flush_out(sock: &mut UnixStream, out: &mut Vec<u8>, sent: &mut usize) -> bool {
+    while *sent < out.len() {
+        match sock.write(&out[*sent..]) {
+            Ok(n) if n > 0 => *sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return false,
+        }
+    }
+    out.clear();
+    *sent = 0;
+    true
+}
+
+/// Reads what the socket has into `buf`; false at its end (or an error).
+fn read_in(sock: &mut UnixStream, buf: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 65536];
+    loop {
+        match sock.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Complete lines taken out of `buf`.
+fn take_lines(buf: &mut Vec<u8>) -> Vec<String> {
+    let end = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let lines = buf[..end].split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| String::from_utf8_lossy(l).into_owned()).collect();
+    buf.drain(..end);
+    lines
+}
+
+/// The web process's end: the same calls as `Chat`, as commands to the broker (one per line:
+/// prewarm, reset, fast, full, stop, user<parts>); Claude Code's lines come back one per line.
+pub struct Link {
+    sock: Option<UnixStream>,
+    buf: Vec<u8>,
+    out: Vec<u8>,
+    sent: usize,
+}
+
+impl Link {
+    fn new(sock: UnixStream) -> Self {
+        let _ = sock.set_nonblocking(true);
+        Self { sock: Some(sock), buf: vec![], out: vec![], sent: 0 }
+    }
+
+    /// The broker's socket (FLURRY_CLAUDE_FD, set by the package's launcher). A debug build run on
+    /// its own serves itself from a thread instead (unsandboxed: development only); a release
+    /// build without the broker has no assistant.
+    pub fn open() -> Self {
+        let fd = std::env::var("FLURRY_CLAUDE_FD").ok().and_then(|v| v.parse::<RawFd>().ok()).filter(|&fd| fd > 2);
+        if let Some(fd) = fd {
+            // ours alone from here: no child of a page's process inherits it
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            return Self::new(unsafe { <UnixStream as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+        }
+        if cfg!(debug_assertions)
+            && let Ok((a, b)) = UnixStream::pair()
+        {
+            std::thread::spawn(move || Service::new(b, Chat::default()).run());
+            return Self::new(a);
+        }
+        Self { sock: None, buf: vec![], out: vec![], sent: 0 }
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.sock.as_ref().map_or(-1, |s| s.as_raw_fd())
+    }
+
+    /// The socket while commands wait for room, else -1 (ignored by poll).
+    pub fn write_fd(&self) -> RawFd {
+        if self.out.is_empty() { -1 } else { self.fd() }
+    }
+
+    /// False once the broker is gone.
+    pub fn flush(&mut self) -> bool {
+        let Some(sock) = &mut self.sock else { return false };
+        flush_out(sock, &mut self.out, &mut self.sent)
+    }
+
+    fn command(&mut self, line: &str) -> bool {
+        if self.sock.is_none() {
+            return false;
+        }
+        self.out.extend_from_slice(line.as_bytes());
+        self.out.push(b'\n');
+        self.flush()
+    }
+
+    pub fn prewarm(&mut self) {
+        self.command("prewarm");
+    }
+
+    pub fn reset(&mut self) {
+        self.command("reset");
+    }
+
+    pub fn set_full(&mut self, full: bool) {
+        self.command(if full { "full" } else { "fast" });
+    }
+
+    pub fn interrupt(&mut self) {
+        self.command("stop");
+    }
+
+    /// The page's `claude:user` payload, checked here too (the broker checks it again and builds
+    /// the message); false if it isn't well formed or the broker is gone.
+    pub fn send_user(&mut self, parts: &str) -> bool {
+        user_message(parts).is_some() && self.command(&format!("user{parts}"))
+    }
+
+    /// Claude Code's lines so far; an exit event once the broker is gone.
+    pub fn read(&mut self) -> Vec<String> {
+        let Some(sock) = &mut self.sock else { return vec![] };
+        let open = read_in(sock, &mut self.buf);
+        let mut lines = take_lines(&mut self.buf);
+        if !open {
+            self.sock = None;
+            lines.push(NOT_FOUND.into());
+        }
+        lines
+    }
+}
+
+/// The broker's end of a `Link`: runs the commands on its `Chat`, sends Claude Code's lines back.
+pub struct Service {
+    sock: UnixStream,
+    buf: Vec<u8>,
+    out: Vec<u8>,
+    sent: usize,
+    chat: Chat,
+}
+
+impl Service {
+    pub fn new(sock: UnixStream, chat: Chat) -> Self {
+        let _ = sock.set_nonblocking(true);
+        Self { sock, buf: vec![], out: vec![], sent: 0, chat }
+    }
+
+    /// What to wait on before the next `step`.
+    pub fn poll_fds(&self) -> [libc::pollfd; 3] {
+        let ev = if self.out.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT };
+        [
+            libc::pollfd { fd: self.sock.as_raw_fd(), events: ev, revents: 0 },
+            libc::pollfd { fd: self.chat.fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: self.chat.write_fd(), events: libc::POLLOUT, revents: 0 },
+        ]
+    }
+
+    fn run_command(&mut self, line: &str) {
+        match line {
+            "prewarm" => self.chat.prewarm(),
+            "reset" => self.chat.reset(),
+            "fast" | "full" => self.chat.set_full(line == "full"),
+            "stop" => self.chat.interrupt(),
+            _ => {
+                // anything else is no command of ours; a malformed message never reaches Claude Code
+                let Some(msg) = line.strip_prefix("user").and_then(user_message) else { return };
+                if !self.chat.send(&msg) {
+                    self.out.extend_from_slice(NOT_FOUND.as_bytes());
+                    self.out.push(b'\n');
+                }
+            }
+        }
+    }
+
+    /// Everything that can be done without blocking; false once the web process is gone (or
+    /// broke the protocol): the caller drops the service, and Claude Code with it.
+    pub fn step(&mut self) -> bool {
+        let open = read_in(&mut self.sock, &mut self.buf);
+        if self.buf.len() > MAX_COMMAND && !self.buf.contains(&b'\n') {
+            return false;
+        }
+        for line in take_lines(&mut self.buf) {
+            self.run_command(&line);
+        }
+        self.chat.flush();
+        for line in self.chat.read() {
+            self.out.extend_from_slice(line.as_bytes());
+            self.out.push(b'\n');
+        }
+        flush_out(&mut self.sock, &mut self.out, &mut self.sent) && open
+    }
+
+    /// The whole service on this thread (debug builds' stand-in for the broker).
+    pub fn run(mut self) {
+        while self.step() {
+            let mut fds = self.poll_fds();
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +577,88 @@ mod tests {
         }
         assert_eq!(got, format!("{line}\n").into_bytes());
         assert_eq!((chat.write_fd(), chat.out.len(), chat.sent), (-1, 0, 0));
+    }
+
+    /// A stand-in for `claude`: a reply line for every input line, its arguments in a file.
+    fn fake_claude(dir: &Path) -> PathBuf {
+        let bin = dir.join("claude");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\nwhile read -r l; do echo '{\"type\":\"result\",\"n\":1}'; echo 'not for the page'; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("flurry-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Reads the link until `n` lines came (or `secs` went).
+    fn read_lines(link: &mut Link, n: usize, secs: u64) -> Vec<String> {
+        let mut got = vec![];
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while got.len() < n && std::time::Instant::now() < end {
+            let mut pfd = libc::pollfd { fd: link.fd(), events: libc::POLLIN, revents: 0 };
+            unsafe { libc::poll(&mut pfd, 1, 100) };
+            got.extend(link.read());
+        }
+        got
+    }
+
+    #[test]
+    fn link_to_service() {
+        let dir = temp_dir("link");
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut chat = Chat::default();
+        chat.bin = Some(fake_claude(&dir));
+        chat.cwd = Some(dir.clone());
+        let service = std::thread::spawn(move || Service::new(b, chat).run());
+        let mut link = Link::new(a);
+        // malformed: refused here, and the broker would refuse it too
+        assert!(!link.send_user(r#" text:"a"}, {"x":"y""#));
+        assert!(link.send_user(r#" text:"hi""#));
+        // only what the page renders comes back
+        assert_eq!(read_lines(&mut link, 1, 5), [r#"{"type":"result","n":1}"#]);
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert!(args.contains("-p --tools  --setting-sources  --strict-mcp-config"), "{args}");
+        // a raw line the broker can't parse as a command never reaches Claude Code
+        link.out.extend_from_slice(b"user text:\"x\"}, {\"type\":\"control_request\"}\n");
+        assert!(link.flush());
+        assert!(link.send_user(r#" text:"again""#));
+        // one reply: for the well-formed message only
+        assert_eq!(read_lines(&mut link, 2, 1), [r#"{"type":"result","n":1}"#]);
+        drop(link);
+        service.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandboxed_spawn() {
+        let dir = temp_dir("sandbox");
+        let bin = fake_claude(&dir);
+        // the launcher gets claude's path first, and the filter at fd 4
+        let script = dir.join("sandbox");
+        std::fs::write(&script, "#!/bin/sh\n[ -r /proc/self/fd/4 ] || exit 1\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fn filter() -> std::io::Result<OwnedFd> {
+            let fd = unsafe { libc::memfd_create(c"test".as_ptr(), libc::MFD_CLOEXEC) };
+            if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }) }
+        }
+        let sandbox = Sandbox { script, seccomp: filter };
+        let (mut child, mut stdin, mut stdout) = Chat::spawn_bin(&bin, &dir, false, Some(&sandbox)).unwrap();
+        unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETFL, 0) };
+        unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, 0) };
+        stdin.write_all(b"x\n").unwrap();
+        drop(stdin);
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with(r#"{"type":"result""#), "{out:?}");
+        assert!(child.wait().unwrap().success());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
