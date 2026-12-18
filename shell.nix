@@ -6,7 +6,8 @@ in
   flurry = pkgs.callPackage ./package.nix { sideview = pkgs.writeShellScriptBin "flurry-sideview" "exit 1"; };
 in pkgs.mkShell {
   inputsFrom = [ flurry ];
-  nativeBuildInputs = with pkgs; [ clippy rustfmt ];
+  # bubblewrap + ffmpeg: the sandboxed thumbnail test (skipped where user namespaces are off)
+  nativeBuildInputs = with pkgs; [ clippy rustfmt bubblewrap ffmpeg-headless ];
   # the font table package.nix bakes into settings.rs; dev builds read it at compile time (ui/text.rs)
   shellHook = ''
     export FLURRY_FONTS="$(cat ${flurry.fonts}/fonts.tsv)"

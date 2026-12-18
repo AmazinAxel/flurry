@@ -1,7 +1,8 @@
 { lib, rustPlatform, writeText, runCommand, settings ? {}, sideview, pkg-config, makeBinaryWrapper, harfbuzz, fontconfig, woff2, libxkbcommon, dbus, pam,
   nerd-fonts, noto-fonts-color-emoji, dejavu_fonts,
-  swappy, ffmpeg-headless }: let
-  bins = [ swappy ffmpeg-headless ];
+  swappy, ffmpeg-headless, bubblewrap }: let
+  # bubblewrap: the clipboard's video thumbnails run ffmpeg in a sandbox (none without it)
+  bins = [ swappy ffmpeg-headless bubblewrap ];
   # the one place defaults live: hm-module.nix passes only the options that are set (settings.rs is
   # the dev build's copy)
   s = {
@@ -150,7 +151,7 @@ in rustPlatform.buildRustPackage {
   version = "0.1.0";
   src = lib.fileset.toSource {
     root = ./.;
-    fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./build.rs ./app.rs ./settings.rs ./lib ./ui ./widgets ./sideview/src/claude.rs ];
+    fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./build.rs ./app.rs ./settings.rs ./lib ./ui ./widgets ./sideview/src/claude.rs ./sideview/src/seccomp.rs ];
   };
   cargoLock.lockFile = ./Cargo.lock;
   doCheck = false; # tests run in the dev shell; skipping them saves a second LTO compile per rebuild
