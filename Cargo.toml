@@ -12,6 +12,12 @@ path = "app.rs"
 name = "sideview-claude"
 path = "sideview/src/claude.rs"
 
+# the Servo helper's broker: its filtering Wayland proxy, chat service and seccomp filters (std +
+# libc only), built and tested here
+[[test]]
+name = "sideview-broker"
+path = "sideview/src/broker.rs"
+
 [dependencies]
 libc = "0.2"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }

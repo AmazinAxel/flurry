@@ -11,7 +11,7 @@ let unwrapped = rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
   };
   # fetchCargoVendor (not cargoLock) so the mozjs workaround below finds $cargoDepsCopy
-  cargoHash = "sha256-WGV1tnwNZzafSJWKGoByKjUo5HgIYU0iaCUH8hKmnOc=";
+  cargoHash = "sha256-mdsmzjaxRZaCSsaj3MrODb0ODgFoSWBnbLpqVaBKqJw=";
 
   nativeBuildInputs = servo.nativeBuildInputs;
   buildInputs = servo.buildInputs ++ [ libxkbcommon ];
@@ -34,8 +34,8 @@ let unwrapped = rustPlatform.buildRustPackage {
     done
   '';
 
-  # dlopened libraries on the rpath, not LD_LIBRARY_PATH: that would leak into the pages' and
-  # Claude Code's child processes
+  # dlopened libraries on the rpath, not LD_LIBRARY_PATH: that would leak into the pages' child
+  # processes (the broker needs none)
   postFixup = ''
     patchelf --add-rpath ${lib.makeLibraryPath [ libxkbcommon wayland libGL vulkan-loader ]} $out/bin/flurry-sideview
   '';
@@ -44,9 +44,75 @@ let unwrapped = rustPlatform.buildRustPackage {
 };
 # the flurry:claude page lives outside the Servo build, so editing it only rewrites the launcher
 page = lib.fileset.toSource { root = ./claude; fileset = ./claude; };
-# Web content runs in a sandbox: the Nix store, /etc, the GPU, the Wayland socket and the network,
-# with its data dir and Claude Code's state (~/.claude, ~/.claude.json, its cwd) the only writable
-# user files. No sway IPC, session bus or agents: links open through flurry (the "open" line).
+bwrap = lib.getExe bubblewrap;
+# Claude Code, started by the broker as `<this> <claude> <args...>` with a seccomp filter at fd 4:
+# it never loads web content and the web process never sees its credentials. Its own config dir
+# (sessions, .claude.json: `CLAUDE_CONFIG_DIR=~/.local/state/flurry-sideview/claude claude -c`
+# in $XDG_RUNTIME_DIR/flurry-claude continues one); the login comes read-only, from
+# $XDG_CONFIG_HOME/flurry-sideview/claude-token (a `claude setup-token` token: never needs a
+# refresh) if there is one, else ~/.claude/.credentials.json. No tools, so no files of yours.
+claudeSandbox = writeShellScript "flurry-sideview-claude" ''
+  bin=''${1:?}
+  shift
+  run=''${XDG_RUNTIME_DIR:?}
+  home=''${HOME:?}
+  case ''${XDG_STATE_HOME:-} in
+    /*) conf=$XDG_STATE_HOME/flurry-sideview/claude ;;
+    *) conf=$home/.local/state/flurry-sideview/claude ;;
+  esac
+  case ''${XDG_CONFIG_HOME:-} in
+    /*) tokenfile=$XDG_CONFIG_HOME/flurry-sideview/claude-token ;;
+    *) tokenfile=$home/.config/flurry-sideview/claude-token ;;
+  esac
+  mkdir -p -m 700 "$conf" "$run/flurry-claude"
+  login=()
+  # the environment is built here, not with bwrap's --setenv: a command line is world-readable
+  user=''${USER:-}
+  lang=''${LANG:-C.UTF-8}
+  for v in $(compgen -e); do unset "$v" 2>/dev/null; done
+  export PATH="/run/current-system/sw/bin:/etc/profiles/per-user/$user/bin:$home/.nix-profile/bin:$home/.local/bin"
+  export HOME=$home USER=$user LANG=$lang XDG_RUNTIME_DIR=$run TMPDIR=/tmp
+  export CLAUDE_CONFIG_DIR=$conf DISABLE_AUTOUPDATER=1
+  if [ -s "$tokenfile" ]; then
+    IFS= read -r CLAUDE_CODE_OAUTH_TOKEN < "$tokenfile" || true
+    export CLAUDE_CODE_OAUTH_TOKEN
+  elif [ -f "$home/.claude/.credentials.json" ]; then
+    # a bind needs its target; this stub never holds the login itself
+    [ -e "$conf/.credentials.json" ] || (umask 077 && echo '{}' > "$conf/.credentials.json")
+    login=(--ro-bind "$home/.claude/.credentials.json" "$conf/.credentials.json")
+  fi
+  exec ${bwrap} \
+    --unshare-all --share-net --unshare-user --disable-userns --die-with-parent --new-session \
+    --ro-bind /nix/store /nix/store \
+    --ro-bind-try /nix/var/nix/profiles /nix/var/nix/profiles \
+    --ro-bind /etc /etc \
+    --ro-bind-try /usr /usr --ro-bind-try /bin /bin \
+    --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 \
+    --proc /proc \
+    --dev /dev \
+    --tmpfs /tmp \
+    --ro-bind-try /run/current-system /run/current-system \
+    --ro-bind-try /run/systemd/resolve /run/systemd/resolve \
+    --ro-bind-try /run/nscd /run/nscd \
+    --tmpfs "$home" \
+    --ro-bind-try "$home/.nix-profile" "$home/.nix-profile" \
+    --ro-bind-try "$home/.local/state/nix/profiles" "$home/.local/state/nix/profiles" \
+    --ro-bind-try "$home/.local/bin" "$home/.local/bin" \
+    --ro-bind-try "$home/.local/share/claude" "$home/.local/share/claude" \
+    --bind "$conf" "$conf" \
+    "''${login[@]}" \
+    --perms 0700 --dir "$run" \
+    --bind "$run/flurry-claude" "$run/flurry-claude" \
+    --chdir "$run/flurry-claude" \
+    --seccomp 4 \
+    -- "$bin" "$@"
+'';
+# Web content runs in a sandbox: the Nix store, /etc, the GPU, a few /sys paths the GPU stack
+# reads, the network and its data dir. Its compositor connection goes through the broker's filter
+# (no screencopy, data-control, virtual input, input-method, foreign-toplevel or gamma) and the
+# chat through the broker's socket at fd 3; no new user namespaces, a seccomp filter (broker,
+# fd 4), no audio (Servo is built without it), no sway IPC, session bus or agents: links open
+# through flurry (the "open" line).
 launcher = writeShellScript "flurry-sideview" ''
   run=''${XDG_RUNTIME_DIR:?}
   home=''${HOME:?}
@@ -58,17 +124,24 @@ launcher = writeShellScript "flurry-sideview" ''
     /*) data=$XDG_DATA_HOME/flurry-sideview ;;
     *) data=$home/.local/share/flurry-sideview ;;
   esac
-  mkdir -p -m 700 "$data" "$data/cache" "$run/flurry-claude" "$home/.claude"
-  # a bind needs its source: one created inside would be lost with the sandbox
-  [ -e "$home/.claude.json" ] || (umask 077 && echo '{}' > "$home/.claude.json")
-  exec ${lib.getExe bubblewrap} \
-    --unshare-all --share-net --die-with-parent --new-session \
+  mkdir -p -m 700 "$data" "$data/cache" "$run/flurry-sideview"
+  # exec keeps this pid: the broker's socket is this instance's alone
+  proxy=$run/flurry-sideview/wayland-$$
+  sys=()
+  for p in /sys/dev/char /sys/class/drm /sys/bus/pci /sys/devices/system/cpu /sys/devices/platform \
+    /sys/devices/virtual/drm /sys/devices/pci*; do
+    [ -e "$p" ] && sys+=(--ro-bind "$p" "$p")
+  done
+  exec ${unwrapped}/bin/flurry-sideview-broker --wayland "$wl" --listen "$proxy" \
+    --claude-sandbox ${claudeSandbox} -- \
+    ${bwrap} \
+    --unshare-all --share-net --unshare-user --disable-userns --die-with-parent --new-session \
     --unsetenv SWAYSOCK --unsetenv I3SOCK --unsetenv DBUS_SESSION_BUS_ADDRESS \
     --unsetenv SSH_AUTH_SOCK --unsetenv GPG_AGENT_INFO --unsetenv DISPLAY --unsetenv XAUTHORITY \
     --ro-bind /nix/store /nix/store \
     --ro-bind-try /nix/var/nix/profiles /nix/var/nix/profiles \
     --ro-bind /etc /etc \
-    --ro-bind /sys /sys \
+    "''${sys[@]}" \
     --proc /proc \
     --dev /dev \
     --dev-bind-try /dev/dri /dev/dri \
@@ -82,21 +155,16 @@ launcher = writeShellScript "flurry-sideview" ''
     --ro-bind-try /run/systemd/resolve /run/systemd/resolve \
     --ro-bind-try /run/nscd /run/nscd \
     --perms 0700 --dir "$run" \
-    --ro-bind "$wl" "$wl" \
-    --ro-bind-try "$run/pulse/native" "$run/pulse/native" \
-    --bind "$run/flurry-claude" "$run/flurry-claude" \
+    --ro-bind "$proxy" "$run/wayland-0" \
+    --setenv WAYLAND_DISPLAY wayland-0 \
+    --setenv FLURRY_CLAUDE_FD 3 \
     --bind "$data" "$data" \
-    --bind "$home/.claude" "$home/.claude" \
-    --bind "$home/.claude.json" "$home/.claude.json" \
-    --ro-bind-try "$home/.nix-profile" "$home/.nix-profile" \
-    --ro-bind-try "$home/.local/state/nix/profiles" "$home/.local/state/nix/profiles" \
-    --ro-bind-try "$home/.local/bin" "$home/.local/bin" \
-    --ro-bind-try "$home/.local/share/claude" "$home/.local/share/claude" \
     --ro-bind-try "$home/.local/share/fonts" "$home/.local/share/fonts" \
     --ro-bind-try "$home/.fonts" "$home/.fonts" \
     --ro-bind-try "$home/.config/fontconfig" "$home/.config/fontconfig" \
     --setenv XDG_CACHE_HOME "$data/cache" \
     --setenv FLURRY_CLAUDE_PAGE ${page} \
+    --seccomp 4 \
     --chdir / \
     -- ${lib.getExe unwrapped} "$@"
 '';

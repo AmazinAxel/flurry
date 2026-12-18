@@ -7,8 +7,15 @@ edition = "2024"
 name = "flurry-sideview"
 path = "src/main.rs"
 
+# outside the web sandbox: the filtering Wayland proxy and Claude Code's runner (std + libc only)
+[[bin]]
+name = "flurry-sideview-broker"
+path = "src/broker.rs"
+
 [dependencies]
-servo = { version = "0.7.0", default-features = false, features = ["bundled", "clipboard", "js_jit"] }
+servo = { version = "0.7.0", default-features = false, features = ["bundled", "js_jit"] }
+# (no "clipboard": its arboard default uses data-control, hidden from this process; main.rs
+# copies through wl_data_device)
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
@@ -21,10 +28,6 @@ url = "2"
 euclid = "0.22"
 dpi = "0.1"
 base64 = "0.22"
-# what Servo's own clipboard uses (no extra build), behind our ClipboardDelegate
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
-# offers a page's copied PNG as image/png (arboard's dependency already; no image decode)
-wl-clipboard-rs = "0.9"
 
 [profile.dev.package."*"]
 opt-level = 2
