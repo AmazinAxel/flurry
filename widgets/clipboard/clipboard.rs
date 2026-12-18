@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn finds_entry_paths() {
-        let e = |mime: &str, preview: &str| entry_path(&Entry { id: 7, mime: mime.into(), len: 1 << 20, preview: preview.into() }, None);
+        let e = |mime: &str, preview: &str| entry_path(&Entry { id: 7, mime: mime.into(), len: 1 << 20, added: 0, preview: preview.into() }, None);
         assert_eq!(e("image/jpeg", "1x1"), Some(entry_file(7, "image/jpeg")));
         assert_eq!(e("text/uri-list", "file:///home/a/x%20y.mp4").as_deref(), Some("/home/a/x y.mp4"));
         assert_eq!(e("text/plain", "/tmp/a b"), None);

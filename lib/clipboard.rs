@@ -1,7 +1,9 @@
 // Copying and the clipboard history, in-process over wlr-data-control.
 // History: one file per entry (raw bytes, named by content hash) and an index of
-// `id\tmime\tlen\tpreview` lines, newest first, in $XDG_CACHE_HOME/flurry/clipboard. Hashing and
-// disk writes run on worker threads, one job at a time; HISTORY itself only changes on the loop.
+// `id\tmime\tlen\tadded\tpreview` lines, newest first, in $XDG_RUNTIME_DIR/flurry/clipboard: a
+// tmpfs, so copies (passwords from apps that don't mark them included) never reach the disk, a
+// backup or a sync, and go at logout; entries also expire after TTL_SECS. Hashing and file writes
+// run on worker threads, one job at a time; HISTORY itself only changes on the loop.
 
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::DirBuilderExt;
@@ -20,8 +22,12 @@ const SECRET_HINT: &str = "x-kde-passwordManagerHint";
 const CAP: usize = 500;
 /// Bigger selections aren't recorded.
 const MAX_BYTES: usize = 32 << 20;
-/// All entry files together; the oldest go first past it.
-const BUDGET: u64 = 256 << 20;
+/// All entry files together (memory: the runtime dir is a tmpfs); the oldest go first past it.
+const BUDGET: u64 = 64 << 20;
+/// An entry's lifetime, from its last copy.
+const TTL_SECS: u64 = 24 * 3600;
+/// How often expired entries are looked for.
+const EXPIRE_EVERY_MS: u64 = 3600 * 1000;
 
 /// One copy of `data`, wiped once the last offer goes.
 fn offer(mimes: &[&str], data: &[u8]) -> Vec<(String, Arc<Secret>)> {
@@ -122,8 +128,10 @@ fn promote(id: u64) {
         let disk = DISK.with(Clone::clone);
         let _turn = disk.lock().await;
         let index = with_history(|h| {
-            let i = h.iter().position(|e| e.id == id).filter(|&i| i > 0)?;
+            let i = h.iter().position(|e| e.id == id)?;
             h[..=i].rotate_right(1);
+            // a copy again: its lifetime starts over
+            h[0].added = now();
             Some(format_index(h))
         });
         let Some(index) = index else { return };
@@ -140,16 +148,19 @@ pub struct Entry {
     pub mime: String,
     /// the entry file's size
     pub len: u64,
+    /// when it was last copied (unix seconds): it expires TTL_SECS later
+    pub added: u64,
     /// text: whitespace collapsed, cut at 100 chars; images: WxH
     pub preview: String,
 }
 
 thread_local! {
-    /// the current selection from another app, as read for the history: re-offered when that app
-    /// exits (what wl-clip-persist did), only in the one recorded format
-    static LAST: Cell<Option<Vec<(String, Arc<Secret>)>>> = const { Cell::new(None) };
-    /// newest first, read on first use. By design there is no expiry and no per-source exclusion:
-    /// entries go only past CAP/BUDGET or on wipe, and only SECRET_HINT selections are skipped.
+    /// the focused window's app_id (or X11 class): copies made while it is one of
+    /// settings::CLIPBOARD_EXCLUDE aren't recorded (data-control doesn't name a selection's source;
+    /// copying takes input, so it is the focused app's)
+    static FOCUSED_APP: RefCell<String> = const { RefCell::new(String::new()) };
+    /// newest first, read on first use. Entries go past CAP/BUDGET, TTL_SECS after their last copy,
+    /// on wipe or at logout (tmpfs); SECRET_HINT selections and excluded apps' are never recorded.
     static HISTORY: RefCell<Option<Vec<Entry>>> = const { RefCell::new(None) };
     /// the index exists but couldn't be read: neither overwritten nor cleaned up after, this run
     static LOAD_FAILED: Cell<bool> = const { Cell::new(false) };
@@ -164,12 +175,22 @@ thread_local! {
     static QUEUED: Cell<bool> = const { Cell::new(false) };
 }
 
-fn dir() -> String {
+/// No runtime dir, no history: there is no private tmpfs to keep it in.
+fn dir() -> Option<String> {
+    crate::lib::xdg::runtime_dir().map(|run| format!("{run}/flurry/clipboard"))
+}
+
+/// Where older versions kept the history, on disk: removed on start.
+fn old_disk_dir() -> String {
     format!("{}/flurry/clipboard", crate::lib::xdg::cache_dir())
 }
 
-fn index_path() -> String {
-    format!("{}/index", dir())
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn index_path() -> Option<String> {
+    Some(format!("{}/index", dir()?))
 }
 
 /// Images keep an extension so editors and viewers open the file as is.
@@ -179,26 +200,27 @@ pub fn entry_file(id: u64, mime: &str) -> String {
         "image/jpeg" => ".jpg",
         _ => "",
     };
-    format!("{}/{id}{ext}", dir())
+    format!("{}/{id}{ext}", dir().unwrap_or_default())
 }
 
 fn parse_index(text: &str) -> Vec<Entry> {
     text.lines()
         .filter_map(|l| {
             // previews never hold tabs
-            let mut p = l.splitn(4, '\t');
-            let (id, mime, len, preview) = (p.next()?.parse().ok()?, p.next()?.to_string(), p.next()?.parse().ok()?, p.next()?);
-            Some(Entry { id, mime, len, preview: preview.into() })
+            let mut p = l.splitn(5, '\t');
+            let (id, mime, len, added, preview) = (p.next()?.parse().ok()?, p.next()?.to_string(), p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?);
+            Some(Entry { id, mime, len, added, preview: preview.into() })
         })
         .collect()
 }
 
 fn format_index(entries: &[Entry]) -> String {
-    entries.iter().map(|e| format!("{}\t{}\t{}\t{}\n", e.id, e.mime, e.len, e.preview)).collect()
+    entries.iter().map(|e| format!("{}\t{}\t{}\t{}\t{}\n", e.id, e.mime, e.len, e.added, e.preview)).collect()
 }
 
 fn load() -> Vec<Entry> {
-    match std::fs::read(index_path()) {
+    let Some(index) = index_path() else { return vec![] };
+    match std::fs::read(index) {
         Ok(b) => {
             let text = String::from_utf8_lossy(&b);
             let entries = parse_index(&text);
@@ -227,7 +249,8 @@ async fn write_index(index: String) -> bool {
     if LOAD_FAILED.with(Cell::get) {
         return false;
     }
-    blocking(move || write_atomic(&index_path(), index.as_bytes(), 0o600).is_ok()).await.unwrap_or(false)
+    let Some(path) = index_path() else { return false };
+    blocking(move || write_atomic(&path, index.as_bytes(), 0o600).is_ok()).await.unwrap_or(false)
 }
 
 /// FNV-1a 64: stable across builds, so ids (file names) stay valid.
@@ -258,7 +281,7 @@ fn preview(mime: &str, data: &[u8]) -> Option<String> {
 
 /// Identical content moves to the top instead of repeating.
 fn record(mime: &str, data: Vec<u8>) {
-    if data.len() > MAX_BYTES {
+    if data.len() > MAX_BYTES || dir().is_none() {
         return;
     }
     PENDING.with(|p| *p.borrow_mut() = Some((mime.to_string(), data)));
@@ -280,13 +303,13 @@ fn record(mime: &str, data: Vec<u8>) {
             let path = entry_file(id, &mime);
             // same id and length: still a collision unless the stored bytes match
             if !known.contains(&(id, len)) || std::fs::read(&path).ok().as_deref() != Some(&data[..]) {
-                let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir());
+                let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir()?);
                 if let Err(e) = write_atomic(&path, &data, 0o600) {
                     eprintln!("flurry: clipboard entry {path}: {e}");
                     return None;
                 }
             }
-            Some(Entry { id, mime, len, preview })
+            Some(Entry { id, mime, len, added: now(), preview })
         })
         .await
         .flatten();
@@ -295,8 +318,10 @@ fn record(mime: &str, data: Vec<u8>) {
             return;
         }
         let update = with_history(|h| {
-            if h.first().is_some_and(|e| *e == entry) {
-                return None;
+            // a repeat of the newest: only its lifetime starts over (index unchanged otherwise)
+            if h.first().is_some_and(|e| (e.id, &e.mime, e.len, &e.preview) == (entry.id, &entry.mime, entry.len, &entry.preview)) {
+                h[0].added = entry.added;
+                return Some((format_index(h), vec![]));
             }
             // same id: a repeat, or a collision whose file was just replaced
             h.retain(|e| e.id != entry.id);
@@ -327,8 +352,42 @@ fn record(mime: &str, data: Vec<u8>) {
     });
 }
 
+/// The entries past their TTL taken out of `h` (whatever their order: the clock may have moved).
+fn take_expired(h: &mut Vec<Entry>, now: u64) -> Vec<Entry> {
+    let cutoff = now.saturating_sub(TTL_SECS);
+    h.extract_if(.., |e| e.added <= cutoff).collect()
+}
+
+/// Drops the entries past their TTL (index first, then their files).
+fn expire() {
+    spawn(async {
+        let disk = DISK.with(Clone::clone);
+        let _turn = disk.lock().await;
+        let update = with_history(|h| {
+            let gone = take_expired(h, now());
+            (!gone.is_empty()).then(|| (format_index(h), gone))
+        });
+        let Some((index, gone)) = update else { return };
+        changed();
+        if write_index(index).await {
+            blocking(move || {
+                for e in gone {
+                    let _ = std::fs::remove_file(entry_file(e.id, &e.mime));
+                }
+            })
+            .await;
+        }
+    });
+}
+
+fn expire_every_hour() {
+    let _ = crate::ui::runtime::timeout(EXPIRE_EVERY_MS, || {
+        expire();
+        expire_every_hour();
+    });
+}
+
 pub fn wipe() {
-    LAST.set(None);
     WIPES.with(|w| w.set(w.get() + 1));
     PENDING.with(|p| p.borrow_mut().take());
     with_history(Vec::clear);
@@ -338,7 +397,7 @@ pub fn wipe() {
     spawn(async {
         let disk = DISK.with(Clone::clone);
         let _turn = disk.lock().await;
-        blocking(|| std::fs::remove_dir_all(dir())).await;
+        blocking(|| dir().map(std::fs::remove_dir_all)).await;
     });
 }
 
@@ -353,8 +412,10 @@ fn cleanup() {
             return;
         }
         blocking(move || {
-            let Ok(rd) = std::fs::read_dir(dir()) else { return };
-            let index = index_path();
+            // older versions' history on disk (plaintext copies, kept forever): gone
+            let _ = std::fs::remove_dir_all(old_disk_dir());
+            let (Some(dir), Some(index)) = (dir(), index_path()) else { return };
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
             for e in rd.flatten() {
                 let p = e.path().to_string_lossy().into_owned();
                 if p != index && !keep.contains(&p) {
@@ -371,18 +432,16 @@ fn cleanup() {
 pub fn watch(on_change: impl Fn() + 'static) {
     ON_CHANGE.with(|c| *c.borrow_mut() = Some(Rc::new(on_change)));
     cleanup();
+    expire();
+    expire_every_hour();
+    track_focused_app();
     wayland::on_selection(|mimes| {
-        // the app that copied it exited (or cleared it): flurry serves its last copy instead
-        let Some(mimes) = mimes else {
-            if let Some(o) = LAST.take() {
-                set(o);
-            }
-            return;
-        };
-        LAST.set(None);
+        // cleared, or the app that copied it exited: it stays cleared (password managers clear
+        // their copies that way); the history still has it
+        let Some(mimes) = mimes else { return };
         let has = |m: &str| mimes.iter().any(|x| x == m);
         // secrets aren't kept; flurry's own copies were recorded already
-        if has(SECRET_HINT) || has(wayland::OWN_MIME) {
+        if has(SECRET_HINT) || has(wayland::OWN_MIME) || FOCUSED_APP.with(|a| excluded(&a.borrow())) {
             return;
         }
         // file managers offer the paths as text too: keep them as files
@@ -390,10 +449,45 @@ pub fn watch(on_change: impl Fn() + 'static) {
         let stored = if TEXT.contains(&mime) { "text/plain" } else { mime };
         wayland::read_selection(mime, MAX_BYTES, 5000, move |data| {
             if let Some(d) = data {
-                LAST.set(Some(stored_offer(stored, &d)));
                 record(stored, d);
             }
         });
+    });
+}
+
+fn excluded(app: &str) -> bool {
+    !app.is_empty() && crate::settings::CLIPBOARD_EXCLUDE.contains(&app)
+}
+
+/// A window's app_id, or its X11 class (Xwayland).
+fn app_of(node: &crate::lib::json::Json) -> String {
+    node.get("app_id").str().or_else(|| node.get("window_properties").get("class").str()).unwrap_or("").to_string()
+}
+
+/// FOCUSED_APP from the tree once, then from sway's focus events.
+fn track_focused_app() {
+    fn focused(n: &crate::lib::json::Json) -> Option<String> {
+        if n.get("focused").bool() == Some(true) {
+            return Some(app_of(n));
+        }
+        n.get("nodes").arr().iter().chain(n.get("floating_nodes").arr()).find_map(focused)
+    }
+    if let Some(app) = crate::lib::sway::tree().as_ref().and_then(focused) {
+        FOCUSED_APP.with(|a| *a.borrow_mut() = app);
+    }
+    crate::lib::sway::subscribe(&["window", "workspace"], |ev| {
+        if ev.get("change").str() != Some("focus") {
+            return;
+        }
+        let window = ev.get("container");
+        let app = if *window != crate::lib::json::Json::Null {
+            app_of(window)
+        } else if ev.get("current").get("focus").arr().is_empty() {
+            String::new() // an empty workspace: no app has the focus
+        } else {
+            return; // a workspace with windows: its window's own focus event follows
+        };
+        FOCUSED_APP.with(|a| *a.borrow_mut() = app);
     });
 }
 
@@ -409,14 +503,15 @@ mod tests {
     #[test]
     fn index_round_trips() {
         let e = vec![
-            Entry { id: 7, mime: "text/plain".into(), len: 4, preview: "a\u{a0}b".into() },
-            Entry { id: 1, mime: "image/png".into(), len: 100, preview: "1x1".into() },
+            Entry { id: 7, mime: "text/plain".into(), len: 4, added: 1_800_000_000, preview: "a\u{a0}b".into() },
+            Entry { id: 1, mime: "image/png".into(), len: 100, added: 5, preview: "1x1".into() },
         ];
         assert_eq!(parse_index(&format_index(&e)), e);
         // a torn or foreign line is skipped, never a panic
         assert_eq!(parse_index("x\ty\tz\n3\ttext/plain\n4\ttext/plain\tx\ty\n").len(), 0);
-        // the older 3-field index (no sizes) is no longer read
+        // the older index formats (no sizes, no times) are no longer read
         assert!(parse_index("3\ttext/plain\tdeleted entry\n").is_empty());
+        assert!(parse_index("3\ttext/plain\t4\tsome text\n").is_empty());
         assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(preview("text/plain", b"  second line\n\tthird line ").as_deref(), Some("second line third line"));
         assert_eq!(preview("text/plain", " \n".as_bytes()), None);
@@ -424,6 +519,28 @@ mod tests {
         let png = [&[0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R'][..], &1920u32.to_be_bytes(), &1080u32.to_be_bytes()].concat();
         assert_eq!(preview("image/png", &png).as_deref(), Some("1920x1080"));
         assert_eq!(preview("image/png", b"not an image"), None);
-        assert_eq!(entry_file(5, "image/jpeg"), format!("{}/5.jpg", dir()));
+        assert_eq!(entry_file(5, "image/jpeg"), format!("{}/5.jpg", dir().unwrap_or_default()));
+    }
+
+    #[test]
+    fn entries_expire() {
+        let e = |id, added| Entry { id, mime: "text/plain".into(), len: 1, added, preview: "x".into() };
+        let now = 10 * TTL_SECS;
+        let mut h = vec![e(1, now), e(2, now - TTL_SECS + 1), e(3, now - TTL_SECS), e(4, now + 50), e(5, 0)];
+        let gone: Vec<u64> = take_expired(&mut h, now).iter().map(|e| e.id).collect();
+        assert_eq!(gone, [3, 5]);
+        assert_eq!(h.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 4]);
+    }
+
+    #[test]
+    fn history_lives_in_the_runtime_dir() {
+        // tmpfs, never $XDG_CACHE_HOME (both set in the dev shell and on the desktop)
+        if let (Some(run), Some(d)) = (crate::lib::xdg::runtime_dir(), dir()) {
+            assert!(d.starts_with(&run));
+            assert_ne!(d, old_disk_dir());
+        }
+        assert!(excluded("org.keepassxc.KeePassXC"));
+        assert!(!excluded(""));
+        assert!(!excluded("firefox"));
     }
 }
