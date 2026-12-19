@@ -1,2 +1,0 @@
-00:00:00.011 [ERROR] [sway/server.c:676] Unable to open wayland socket
-sway: backend/backend.c:52: wlr_backend_finish: Assertion `wl_list_empty(&backend->events.new_output.listener_list)' failed.
