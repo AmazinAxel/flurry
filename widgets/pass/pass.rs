@@ -12,6 +12,8 @@ thread_local! {
     static ENTRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// bumped per show and hide: a walk finishing after either is dropped
     static SHOWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// a `pass show` running: further Enters wait for it
+    static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// pass's own rule: $PASSWORD_STORE_DIR, else ~/.password-store
@@ -70,10 +72,20 @@ pub fn search(q: &str) -> Vec<String> {
 }
 
 fn copy_pair(name: &str) {
-    window::set_visible("pass", false);
+    // pass stays up while gpg runs: a pinentry replaces it after its own first frame (no gap);
+    // with the agent unlocked it goes once the pair is copied. Only once per show.
+    if BUSY.with(|b| b.replace(true)) {
+        return;
+    }
+    let show = SHOWS.with(|s| s.get());
     let name = name.to_string();
     runtime::spawn(async move {
-        let mut out = match exec(&["pass", "show", "--", &name]).await {
+        let res = exec(&["pass", "show", "--", &name]).await;
+        BUSY.with(|b| b.set(false));
+        if SHOWS.with(|s| s.get()) == show {
+            window::set_visible("pass", false);
+        }
+        let mut out = match res {
             Ok(o) => o,
             Err(mut e) => {
                 crate::ui::entry::wipe(&mut e);
