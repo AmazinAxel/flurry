@@ -40,13 +40,8 @@ const NATIVE_ARCH: Option<u32> = Some(0xc000_00b7); // AUDIT_ARCH_AARCH64
 const NATIVE_ARCH: Option<u32> = None;
 
 /// clone() flags that make namespaces (CLONE_NEWTIME shares its bit with the exit signal there).
-const CLONE_NS: u32 = (libc::CLONE_NEWNS
-    | libc::CLONE_NEWCGROUP
-    | libc::CLONE_NEWUTS
-    | libc::CLONE_NEWIPC
-    | libc::CLONE_NEWUSER
-    | libc::CLONE_NEWPID
-    | libc::CLONE_NEWNET) as u32;
+const CLONE_NS: u32 =
+    (libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET) as u32;
 
 fn errno(e: i32) -> u32 {
     RET_ERRNO | (e as u32 & 0xffff)
@@ -168,9 +163,7 @@ mod tests {
             assert!(pid >= 0);
             if pid == 0 {
                 // only raw syscalls from here: the test harness has other threads
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                    || libc::syscall(libc::SYS_seccomp, 1 /* SECCOMP_SET_MODE_FILTER */, 0, &fprog) != 0
-                {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || libc::syscall(libc::SYS_seccomp, 1 /* SECCOMP_SET_MODE_FILTER */, 0, &fprog) != 0 {
                     libc::_exit(100);
                 }
                 libc::_exit(f());

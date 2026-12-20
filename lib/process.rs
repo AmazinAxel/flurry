@@ -278,7 +278,7 @@ pub fn spawn_lines(argv: &[&str], stdout: impl Fn(&str) + 'static, stderr: impl 
     let e = exited.clone();
     supervise(child, pidfd.clone(), pipes, move |code| {
         e.set(true);
-        exit(code)
+        exit(code);
     });
     Some(Proc { pidfd, exited })
 }

@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, PixmapMut, Rect, Transform};
 
-use crate::ui::node::{hash, Align, Kind, Node, Sides, Style};
+use crate::ui::node::{Align, Kind, Node, Sides, Style, hash};
 use crate::ui::runtime;
 use crate::ui::state::global_state;
 use crate::ui::wayland::Anchor;
@@ -45,7 +45,7 @@ fn update() {
             .filter(|n| (1..=9).contains(n))
             .collect(),
     );
-    let scratch = workspaces().find(|w| w.get("name").str() == Some("__i3_scratch")).map(|w| w.get("floating_nodes").arr().len()).unwrap_or(0);
+    let scratch = workspaces().find(|w| w.get("name").str() == Some("__i3_scratch")).map_or(0, |w| w.get("floating_nodes").arr().len());
     scratchpad().set(scratch);
 }
 

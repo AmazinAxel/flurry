@@ -177,7 +177,7 @@ fn ensure_helper(h: &mut Option<Helper>) -> bool {
     }
     kill_closing();
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("flurry-sideview")));
-    let exe = exe.filter(|p| p.exists()).map(|p| p.into_os_string()).unwrap_or_else(|| "flurry-sideview".into());
+    let exe = exe.filter(|p| p.exists()).map_or_else(|| "flurry-sideview".into(), |p| p.into_os_string());
     // its one argument: the panel background before a page paints
     let bg = style::dark1().to_color_u8();
     let bg = format!("{:02x}{:02x}{:02x}", bg.red(), bg.green(), bg.blue());
@@ -299,7 +299,9 @@ pub fn toggle_sideview_size() {
 }
 
 pub fn sideview() {
-    Win::new(Spec { name: "sideviewDim", layer: Layer::Top, anchor: Anchor::all(), dim: Some(DIM), per_monitor: true, ..Default::default() }, |_| Node::hbox(Style::default(), 0.0, vec![]));
+    Win::new(Spec { name: "sideviewDim", layer: Layer::Top, anchor: Anchor::all(), dim: Some(DIM), per_monitor: true, ..Default::default() }, |_| {
+        Node::hbox(Style::default(), 0.0, vec![])
+    });
     dark().subscribe(|| {
         send(&format!("dark {}", dark().peek()));
     });

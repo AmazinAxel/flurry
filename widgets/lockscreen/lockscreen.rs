@@ -595,7 +595,16 @@ pub fn start() {
             inhibit_sleep(REASON);
             pam::warm("flurry-auth"); // the first check after a wake skips loading PAM cold
         } else if is_locked() {
-            release_sleep();
+            // the reader let go first: fprintd closing it mid-suspend can fail and leave it
+            // open for good. A wake in between keeps the new inhibitor.
+            match FPRINT.with(|f| f.borrow().clone()) {
+                Some(f) => f.reader.when_released(|| {
+                    if sleeping().peek() {
+                        release_sleep();
+                    }
+                }),
+                None => release_sleep(),
+            }
         } else {
             lock_screen();
         }

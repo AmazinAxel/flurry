@@ -283,7 +283,7 @@ fn connect() -> bool {
             initial,
             ports: HashMap::new(),
             links: HashMap::new(),
-        })
+        });
     });
     // messages are handled without holding PW: the handlers borrow it themselves
     runtime::watch(fd, || {
@@ -328,7 +328,7 @@ fn event(id: u32, op: u8, mut f: Fields) -> Option<()> {
                 with(|p| {
                     p.conn.send(pw::CORE, pw::CORE_PONG, |w| {
                         w.int(id).int(seq);
-                    })
+                    });
                 });
             }
             pw::CORE_REMOVE_ID => remove_id(f.int()? as u32),

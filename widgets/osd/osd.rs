@@ -61,7 +61,7 @@ pub fn osd() {
     let s1 = show.clone();
     b.subscribe(move || {
         let v = brightness().peek();
-        s1(brightness::icon(v), v)
+        s1(brightness::icon(v), v);
     });
 
     // volume/mute changes and default speaker switches, after the first sync; a default that is

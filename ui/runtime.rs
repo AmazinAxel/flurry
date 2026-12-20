@@ -29,7 +29,8 @@ struct Runtime {
     idle_once: RefCell<HashSet<TypeId>>,
     tasks: RefCell<BTreeMap<u64, Task>>,
     task_seq: Cell<u64>,
-    before_poll: RefCell<Vec<Callback>>,
+    /// each returns whether to keep it
+    before_poll: RefCell<Vec<Rc<dyn Fn() -> bool>>>,
     after_flush: RefCell<Vec<Box<dyn FnOnce()>>>,
     /// reused across iterations, with each entry's watch generation
     pollfds: RefCell<Vec<libc::pollfd>>,
@@ -164,6 +165,14 @@ pub fn after_flush(f: impl FnOnce() + 'static) {
 
 /// Runs `f` right before every blocking poll (e.g. flushing the Wayland connection).
 pub fn before_poll(f: impl Fn() + 'static) {
+    before_poll_while(move || {
+        f();
+        true
+    });
+}
+
+/// `before_poll` until `f` returns false (a hook of something that can go away).
+pub fn before_poll_while(f: impl Fn() -> bool + 'static) {
     RT.with(|rt| rt.before_poll.borrow_mut().push(Rc::new(f)));
 }
 
@@ -222,8 +231,13 @@ pub fn iterate(block: bool) {
     // hooks added while they run go round too
     let mut i = 0;
     while let Some(h) = RT.with(|rt| rt.before_poll.borrow().get(i).cloned()) {
-        guard(|| h());
-        i += 1;
+        let mut keep = true; // a panicking hook stays
+        guard(|| keep = h());
+        if keep {
+            i += 1;
+        } else {
+            RT.with(|rt| rt.before_poll.borrow_mut().remove(i));
+        }
     }
     // work deferred until what's queued (a first frame) has gone out; then straight round again,
     // since it may have queued more
@@ -489,6 +503,20 @@ mod tests {
         // queued again once it has run
         idle_once(bump);
         drive(|| RUNS.with(Cell::get) == 2);
+    }
+
+    #[test]
+    fn before_poll_while_drops_a_finished_hook() {
+        let n = Rc::new(Cell::new(0));
+        let c = n.clone();
+        before_poll_while(move || {
+            c.set(c.get() + 1);
+            c.get() < 2
+        });
+        for _ in 0..4 {
+            iterate(false);
+        }
+        assert_eq!(n.get(), 2);
     }
 
     #[test]

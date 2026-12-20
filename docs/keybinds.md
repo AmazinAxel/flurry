@@ -1,6 +1,6 @@
 # Keybinds
 
-Flurry has no global keybinds of its own. Sway sends commands as `nop flurry <cmd> [arg]`, and each window handles its own keys while open. [Borealis](/docs/borealis/keybinds) sets default bindings.
+Flurry has no global keybinds of its own. Sway sends commands as `nop flurry <cmd> [arg]`, and each window handles its own keys while open. [Borealis](/docs/borealis/keybinds) sets default bindings. For what each window does, see [Using Flurry](/docs/flurry/menus).
 
 ## Commands
 
@@ -53,13 +53,22 @@ While locked, only `lock`, `media`, `mpris`, `brightness`, `volume` and `dim` wo
 | Ctrl + 1–9 | Open that row |
 | Shift + Enter, Ctrl + Shift + 1–9 | Launcher: open a focus-blocked app by starting a break |
 
+## Save a password
+
+| Keys | Action |
+| --- | --- |
+| Enter | Next field; saves from the password field |
+| Tab (password field) | Generate a 20-character password and copy it |
+| Enter again | Overwrite an existing entry (its name turns orange first) |
+
 ## Clipboard
 
 | Keys | Action |
 | --- | --- |
 | Type | Search |
 | ↑ ↓ / Ctrl + K J | Move selection |
-| Enter | Copy selected |
+| Enter / Ctrl + Enter | Copy selected |
+| Ctrl + ↑ ↓ | Move selection |
 | Ctrl + 1–9 | Copy that row |
 | Ctrl + C | Copy the 2nd most recent entry |
 | Ctrl + E | Edit image (swappy) |
@@ -73,12 +82,15 @@ While locked, only `lock`, `media`, `mpris`, `brightness`, `volume` and `dim` wo
 | Keys | Action |
 | --- | --- |
 | 1–9 | Activate that row |
+| Enter / Space | Activate the focused row |
 | Enter | Status: use only this audio output |
 | Shift + Enter, Shift + 1–9 | Status: add/remove output from the combined output |
 | Q | Bluetooth / Wi-Fi: power on/off |
 | R | Bluetooth: scan or stop. Wi-Fi: rescan |
 | V | Wi-Fi: toggle VPN |
-| Backspace | Forget the focused device or network |
+| Backspace | Forget the focused device or network; Bluetooth: reject a pairing request |
+| Esc | Wi-Fi: close the password field |
+| Scroll | Status: over the media card, player volume; elsewhere, system volume |
 | Shift + ↑ ↓ / K J | Bluetooth: reorder known devices |
 | ← → / H L | Calendar: previous/next month (Ctrl: year) |
 | T | Calendar: today |
@@ -127,3 +139,19 @@ While locked, only `lock`, `media`, `mpris`, `brightness`, `volume` and `dim` wo
 | --- | --- |
 | Ctrl + R | Reload the page |
 | Ctrl + V | Paste |
+
+## Pinentry
+
+| Keys | Action |
+| --- | --- |
+| Enter | Submit (or confirm) |
+| Esc | Cancel |
+
+## Text fields
+
+| Keys | Action |
+| --- | --- |
+| Ctrl + A | Select all |
+| Ctrl + C / X / V | Copy / cut / paste (no copy or cut in password fields) |
+| Ctrl + Backspace / Delete | Delete a word |
+| Home / End, ← →, Ctrl + ← → | Move: line ends, character, word (Shift selects) |

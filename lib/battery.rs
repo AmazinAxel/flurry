@@ -85,7 +85,8 @@ fn sample() -> Battery {
             continue;
         }
         let Some(cap) = read(&format!("{dir}/capacity")).and_then(|c| c.parse::<f64>().ok()) else { continue };
-        let full = ["energy_full", "charge_full"].iter().find_map(|f| read(&format!("{dir}/{f}")).and_then(|v| v.parse::<f64>().ok())).filter(|&f| f > 0.0).unwrap_or(1.0);
+        let full =
+            ["energy_full", "charge_full"].iter().find_map(|f| read(&format!("{dir}/{f}")).and_then(|v| v.parse::<f64>().ok())).filter(|&f| f > 0.0).unwrap_or(1.0);
         sum += cap.clamp(0.0, 100.0) * full;
         weight += full;
         statuses.push(read(&format!("{dir}/status")).unwrap_or_default());

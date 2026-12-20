@@ -290,7 +290,7 @@ fn request_thumb(item: &Item) {
         })
         .await
         .flatten();
-        let thumb = pix.map(|p| Thumb::Ready(crate::ui::node::Pic::new(p), k)).unwrap_or(Thumb::Failed);
+        let thumb = pix.map_or(Thumb::Failed, |p| Thumb::Ready(crate::ui::node::Pic::new(p), k));
         // dropped meanwhile (hidden, wipe, stale entry): don't resurrect it
         THUMBS.with(|t| t.borrow_mut().get_mut(&id).map(|t| *t = thumb));
         if let Some(w) = window::get("clipboard") {
@@ -386,7 +386,7 @@ fn move_selection(delta: i64) {
         if rows.is_empty() {
             return None;
         }
-        let i = rows.iter().position(|r| Some(r.id) == sel).map(|i| i as i64).unwrap_or(-1);
+        let i = rows.iter().position(|r| Some(r.id) == sel).map_or(-1, |i| i as i64);
         Some(rows[crate::lib::wrapFocus::wrap_index(i, delta, rows.len() as i64) as usize].id)
     });
     if let Some(id) = next {
@@ -686,7 +686,23 @@ mod tests {
     fn sandboxed_video_thumb() {
         let usable = |exe: &str, args: &[&str]| Command::new(exe).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
         let Some(ffmpeg) = on_path("ffmpeg") else { return eprintln!("skipped: no ffmpeg") };
-        if !usable("bwrap", &["--unshare-all", "--unshare-user", "--disable-userns", "--ro-bind", "/nix/store", "/nix/store", "--ro-bind-try", "/usr", "/usr", "--", ffmpeg.to_str().unwrap(), "-version"]) {
+        if !usable(
+            "bwrap",
+            &[
+                "--unshare-all",
+                "--unshare-user",
+                "--disable-userns",
+                "--ro-bind",
+                "/nix/store",
+                "/nix/store",
+                "--ro-bind-try",
+                "/usr",
+                "/usr",
+                "--",
+                ffmpeg.to_str().unwrap(),
+                "-version",
+            ],
+        ) {
             return eprintln!("skipped: bwrap can't run here");
         }
         let dir = std::env::temp_dir().join(format!("flurry-thumb-test-{}", std::process::id()));

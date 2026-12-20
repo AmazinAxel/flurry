@@ -207,7 +207,14 @@ static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // 12x14: a centered 2x4 keyhole slot, 2 under the shackle's opening and 2 above the bottom
     // 14x10: two links, C and reversed C (square corners, like the other solids), 2 apart, a
     // bar through both openings, 2 from their arms and walls
-    ("link", &[lit(&[P(&[(1, 3), (7, 3), (7, 5), (3, 5), (3, 11), (7, 11), (7, 13), (1, 13)]), P(&[(15, 3), (9, 3), (9, 5), (13, 5), (13, 11), (9, 11), (9, 13), (15, 13)]), R(5, 7, 6, 2)])]),
+    (
+        "link",
+        &[lit(&[
+            P(&[(1, 3), (7, 3), (7, 5), (3, 5), (3, 11), (7, 11), (7, 13), (1, 13)]),
+            P(&[(15, 3), (9, 3), (9, 5), (13, 5), (13, 11), (9, 11), (9, 13), (15, 13)]),
+            R(5, 7, 6, 2),
+        ])],
+    ),
     ("lock", &[lit(&[R(4, 1, 8, 2), R(4, 1, 2, 6), R(10, 1, 2, 6), R(2, 7, 12, 8), H(7, 9, 2, 4)])]),
     ("mic", &[lit(&MIC)]),
     ("mic-off", &[lit(&[MIC[0], MIC[1], MIC[2], MIC[3], MIC[4], MIC[5], SLASH_GAP]), SLASH]),

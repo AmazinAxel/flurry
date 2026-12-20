@@ -44,9 +44,7 @@ fn list_files(dir: &str, out: &mut Vec<String>) {
         let p = format!("{dir}/{}", e.file_name().to_string_lossy());
         if e.file_type().is_ok_and(|t| t.is_dir()) {
             list_files(&p, out);
-        } else if p.rsplit_once('.').is_some_and(|(_, x)| ["jpg", "jpeg"].iter().any(|e| x.eq_ignore_ascii_case(e)))
-            && std::fs::metadata(&p).is_ok_and(|m| m.is_file())
-        {
+        } else if p.rsplit_once('.').is_some_and(|(_, x)| ["jpg", "jpeg"].iter().any(|e| x.eq_ignore_ascii_case(e))) && std::fs::metadata(&p).is_ok_and(|m| m.is_file()) {
             out.push(p);
         }
     }

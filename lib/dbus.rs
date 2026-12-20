@@ -40,6 +40,9 @@ pub struct Bus {
     /// well-known name -> unique owner ("" while unowned), for names used as a filter sender
     owners: Rc<RefCell<HashMap<String, String>>>,
     rules: RefCell<HashSet<String>>,
+    /// `private_system`: a lost connection fails its calls instead of exiting
+    closable: bool,
+    lost: std::cell::Cell<bool>,
 }
 
 const DBUS: &str = "org.freedesktop.DBus";
@@ -118,13 +121,35 @@ pub fn session() -> Option<Rc<Bus>> {
     get(&SESSION, BusType::Session)
 }
 
+/// A connection of its own, closed when the last Rc goes (a client a service must see leave,
+/// like fprintd, which stays up while any client that claimed is connected). Losing it
+/// fails its pending calls instead of exiting.
+pub fn private_system() -> Option<Rc<Bus>> {
+    open(BusType::System, true)
+}
+
 fn get(slot: &'static std::thread::LocalKey<RefCell<Option<Rc<Bus>>>>, kind: BusType) -> Option<Rc<Bus>> {
     if let Some(b) = slot.with(|s| s.borrow().clone()) {
         return Some(b);
     }
+    let bus = open(kind, false)?;
+    slot.with(|s| *s.borrow_mut() = Some(bus.clone()));
+    Some(bus)
+}
+
+fn open(kind: BusType, closable: bool) -> Option<Rc<Bus>> {
     let mut ch = Channel::get_private(kind).ok()?;
     ch.set_watch_enabled(true);
-    let bus = Rc::new(Bus { ch, replies: Rc::default(), signals: RefCell::default(), methods: RefCell::default(), owners: Rc::default(), rules: RefCell::default() });
+    let bus = Rc::new(Bus {
+        ch,
+        replies: Rc::default(),
+        signals: RefCell::default(),
+        methods: RefCell::default(),
+        owners: Rc::default(),
+        rules: RefCell::default(),
+        closable,
+        lost: std::cell::Cell::new(false),
+    });
     let fd = bus.ch.watch().fd;
     let weak = Rc::downgrade(&bus);
     runtime::watch(fd, move || {
@@ -133,24 +158,51 @@ fn get(slot: &'static std::thread::LocalKey<RefCell<Option<Rc<Bus>>>>, kind: Bus
         }
     });
     let weak = Rc::downgrade(&bus);
-    runtime::before_poll(move || {
-        if let Some(b) = weak.upgrade() {
-            // never a blocking flush: a stuck bus keeps the rest queued for the next pass
-            if b.ch.has_messages_to_send() {
-                b.pump();
-            } else {
-                // libdbus may have buffered messages already read off the socket
-                b.dispatch();
-            }
+    runtime::before_poll_while(move || {
+        let Some(b) = weak.upgrade() else { return false };
+        if b.lost.get() {
+            return false;
         }
+        // never a blocking flush: a stuck bus keeps the rest queued for the next pass
+        if b.ch.has_messages_to_send() {
+            b.pump();
+        } else {
+            // libdbus may have buffered messages already read off the socket
+            b.dispatch();
+        }
+        true
     });
-    slot.with(|s| *s.borrow_mut() = Some(bus.clone()));
     Some(bus)
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        if !self.lost.get() {
+            runtime::unwatch(self.ch.watch().fd);
+        }
+        // unanswered calls just end (their timeouts with them); the Channel closes the socket
+        for (_, (_, t)) in self.replies.borrow_mut().drain() {
+            t.cancel();
+        }
+    }
 }
 
 impl Bus {
     fn pump(&self) {
+        if self.lost.get() {
+            return;
+        }
         if self.ch.read_write(Some(Duration::ZERO)).is_err() {
+            if self.closable {
+                self.lost.set(true);
+                runtime::unwatch(self.ch.watch().fd);
+                let pending: Vec<_> = self.replies.borrow_mut().drain().collect();
+                for (_, (cb, t)) in pending {
+                    t.cancel();
+                    cb(Err("connection lost".into()));
+                }
+                return;
+            }
             // bus gone (dbus restart, logout): its subscriptions, the sleep inhibitor and the
             // notification name with it. Exit so systemd restarts the shell (the lock marker relocks).
             eprintln!("flurry: D-Bus connection lost, exiting");
@@ -226,6 +278,9 @@ impl Bus {
 
     /// `call_cb` for a call left unanswered longer than usual (one waiting on the user).
     pub fn call_cb_timeout(&self, msg: Message, ms: u64, cb: impl FnOnce(Result<Message, String>) + 'static) {
+        if self.lost.get() {
+            return cb(Err("connection lost".into()));
+        }
         match self.ch.send(msg) {
             Ok(serial) => {
                 let replies = Rc::downgrade(&self.replies);

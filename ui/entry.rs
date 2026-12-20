@@ -39,10 +39,10 @@ pub fn new(placeholder: &str) -> EntryRef {
 }
 
 fn prev_char(s: &str, i: usize) -> usize {
-    s[..i].char_indices().next_back().map(|(j, _)| j).unwrap_or(0)
+    s[..i].char_indices().next_back().map_or(0, |(j, _)| j)
 }
 fn next_char(s: &str, i: usize) -> usize {
-    s[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(i)
+    s[i..].chars().next().map_or(i, |c| i + c.len_utf8())
 }
 fn prev_word(s: &str, i: usize) -> usize {
     s[..i].trim_end_matches(|c: char| !c.is_alphanumeric()).trim_end_matches(char::is_alphanumeric).len()
@@ -311,7 +311,7 @@ impl Entry {
             return byte;
         }
         let chars = self.text[..byte].chars().count();
-        chars * self.invisible_char.map(char::len_utf8).unwrap_or(0)
+        chars * self.invisible_char.map_or(0, char::len_utf8)
     }
 
     /// Scroll that keeps the caret (at `caret_x`) inside a `width` wide area, from the current one,
