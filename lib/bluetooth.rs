@@ -240,7 +240,7 @@ pub fn start() {
         },
         || {
             PENDING.with(|p| p.borrow_mut().take());
-            bt().set(Bt::default())
+            bt().set(Bt::default());
         },
     );
 }

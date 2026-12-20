@@ -84,7 +84,7 @@ extern "C" fn conv(n: c_int, msgs: *mut *const PamMessage, resp: *mut *mut PamRe
             PAM_PROMPT_ECHO_OFF if !d.answered => {
                 // the secret, or an empty answer when it held a NUL
                 d.answered = true;
-                let s = d.password.as_deref().map(|p| p.as_ptr().cast()).unwrap_or(c"".as_ptr());
+                let s = d.password.as_deref().map_or(c"".as_ptr(), |p| p.as_ptr().cast());
                 r.resp = unsafe { libc::strdup(s) };
             }
             PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON => {

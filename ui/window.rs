@@ -198,7 +198,11 @@ impl Win {
                         // the last hidden window gone and nothing modal (keys, a dim) up, only the bar: the
                         // caches go too (never while another hidden window could reopen on them)
                         let busy = |w: &Win| {
-                            if w.visible() { w.spec.borrow().keymode != Keymode::None || w.spec.borrow().dim.is_some() } else { !w.spec.borrow().slide && !w.surfaces.borrow().is_empty() }
+                            if w.visible() {
+                                w.spec.borrow().keymode != Keymode::None || w.spec.borrow().dim.is_some()
+                            } else {
+                                !w.spec.borrow().slide && !w.surfaces.borrow().is_empty()
+                            }
                         };
                         if !WINDOWS.with(|ws| ws.borrow().values().any(|w| busy(w))) {
                             super::node::trim_caches();
@@ -458,7 +462,7 @@ impl Win {
         let mut far = None;
         for _ in 0..list.len() {
             let Some(id) = pick(&list, at, dir.opposite()) else { break };
-            at = list.iter().find(|(i, _)| *i == id).map(|&(_, r)| r).unwrap_or(at);
+            at = list.iter().find(|(i, _)| *i == id).map_or(at, |&(_, r)| r);
             far = Some(id);
         }
         if let Some(id) = far {

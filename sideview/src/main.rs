@@ -33,8 +33,8 @@ use servo::{
 };
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region,
-    wl_registry, wl_seat, wl_subcompositor, wl_subsurface, wl_surface,
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
@@ -274,7 +274,8 @@ impl WebViewDelegate for Frame {
         // as image/png as-is (no decode).
         if let Some(b64) = message.strip_prefix('\u{2}') {
             let recent = self.shared.input_at.get().is_some_and(|(i, at)| i == webview.id() && at.elapsed() < Duration::from_secs(5));
-            if recent && b64.len() <= 32 << 20
+            if recent
+                && b64.len() <= 32 << 20
                 && let Ok(png) = BASE64_STANDARD.decode(b64)
                 && png.starts_with(b"\x89PNG\r\n\x1a\n")
                 && let Some(c) = &self.copier
@@ -629,10 +630,7 @@ fn main() {
     };
     // the outputs' scale to start with: just their first announcement
     let outputs: Vec<wl_output::WlOutput> = globals.contents().with_list(|list| {
-        list.iter()
-            .filter(|g| g.interface == "wl_output" && g.version >= 2)
-            .map(|g| globals.registry().bind(g.name, g.version.min(4), &qh, ()))
-            .collect()
+        list.iter().filter(|g| g.interface == "wl_output" && g.version >= 2).map(|g| globals.registry().bind(g.name, g.version.min(4), &qh, ())).collect()
     });
     if queue.roundtrip(&mut state).is_err() {
         return;
@@ -896,9 +894,7 @@ fn main() {
                 None => {
                     let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(NonNull::new(conn.backend().display_ptr().cast()).unwrap()));
                     let window = RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::new(s.content.id().as_ptr().cast()).unwrap()));
-                    if let Ok(rc) =
-                        WindowRenderingContext::new(unsafe { DisplayHandle::borrow_raw(display) }, unsafe { WindowHandle::borrow_raw(window) }, phys)
-                    {
+                    if let Ok(rc) = WindowRenderingContext::new(unsafe { DisplayHandle::borrow_raw(display) }, unsafe { WindowHandle::borrow_raw(window) }, phys) {
                         let rc = Rc::new(rc);
                         let _ = rc.make_current();
                         *shared.rendering.borrow_mut() = Some(rc.clone());
@@ -1080,7 +1076,8 @@ fn main() {
                     frame.dirty.set(true); // its head parsed (a Servo event; a stalled subresource can't hold it back)
                 }
             }
-            if visible && mapped
+            if visible
+                && mapped
                 && frame.dirty.replace(false)
                 && let Some(rc) = &rendering
             {
@@ -1122,10 +1119,7 @@ fn main() {
             libc::pollfd { fd: shared.receive.borrow().as_ref().map_or(-1, |r| r.file.as_raw_fd()), events: libc::POLLIN, revents: 0 },
         ];
         // rounded up: a truncated wait wakes just before the repeat is due and spins until it is
-        let timeout = state
-            .repeat_key
-            .map(|r| r.1.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32)
-            .unwrap_or(-1);
+        let timeout = state.repeat_key.map(|r| r.1.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32).unwrap_or(-1);
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if fds[0].revents & libc::POLLIN != 0 {
             if guard.read().is_err() {

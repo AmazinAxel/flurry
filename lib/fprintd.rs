@@ -33,7 +33,6 @@ pub fn available(cb: impl FnOnce(bool) + 'static) {
 }
 
 pub struct Verifier {
-    bus: Rc<Bus>,
     on_event: Box<dyn Fn(Event)>,
     /// bumped by every stop: replies and signals of an older run count for nothing
     epoch: Cell<u64>,
@@ -46,21 +45,35 @@ pub struct Verifier {
     device: RefCell<Option<String>>,
     /// VerifyStart answered and no final status since
     verifying: Cell<bool>,
+    /// a connection of its own, open from a start until the reader is let go: fprintd counts a
+    /// client as using the reader until it disconnects (Release isn't enough), and exits only
+    /// once none is left
+    bus: RefCell<Option<Rc<Bus>>>,
+    /// run once the reader is let go (`when_released`)
+    released: RefCell<Vec<Box<dyn FnOnce()>>>,
 }
 
 impl Verifier {
     pub fn new(on_event: impl Fn(Event) + 'static) -> Option<Rc<Self>> {
-        let bus = dbus::system()?;
-        let v = Rc::new(Verifier {
-            bus: bus.clone(),
+        Some(Rc::new(Verifier {
             on_event: Box::new(on_event),
             epoch: Cell::new(0),
             active: Cell::new(false),
             busy: Cell::new(0),
             device: RefCell::default(),
             verifying: Cell::new(false),
-        });
-        let w = Rc::downgrade(&v);
+            bus: RefCell::default(),
+            released: RefCell::default(),
+        }))
+    }
+
+    /// The run's connection, opened (and subscribed) on first use.
+    fn bus(self: &Rc<Self>) -> Option<Rc<Bus>> {
+        if let Some(b) = self.bus.borrow().clone() {
+            return Some(b);
+        }
+        let bus = dbus::private_system()?;
+        let w = Rc::downgrade(self);
         // the sender is checked against fprintd's owner: no other client can fake a match
         let filter = SignalFilter { sender: Some(NAME.into()), interface: Some(DEVICE.into()), member: Some("VerifyStatus".into()), ..Default::default() };
         bus.subscribe(filter, move |m| {
@@ -68,20 +81,56 @@ impl Verifier {
                 v.status(m);
             }
         });
-        let w = Rc::downgrade(&v);
+        let w = Rc::downgrade(self);
         bus.watch_name(
             NAME,
             || {},
             move || {
-                // a restarted fprintd holds no claim of ours
+                // a restarted fprintd holds no claim of ours: nothing to release (which would only
+                // start it again)
                 let Some(v) = w.upgrade() else { return };
-                let claimed = v.device.borrow().is_some();
+                let claimed = v.device.borrow_mut().take().is_some();
                 if claimed {
                     v.fail();
                 }
             },
         );
-        Some(v)
+        *self.bus.borrow_mut() = Some(bus.clone());
+        Some(bus)
+    }
+
+    fn call(self: &Rc<Self>, msg: Message, cb: impl FnOnce(Result<Message, String>) + 'static) {
+        match self.bus() {
+            Some(b) => b.call_cb(msg, cb),
+            None => cb(Err("no system bus".into())),
+        }
+    }
+
+    fn idle(&self) -> bool {
+        !self.active.get() && self.busy.get() == 0 && self.device.borrow().is_none()
+    }
+
+    /// Stopped with nothing in flight: the connection closes (fprintd may exit) and the waiters run.
+    fn settle(&self) {
+        if !self.idle() {
+            return;
+        }
+        // dropped outside the borrow: its pending callbacks hold this Verifier
+        let bus = self.bus.borrow_mut().take();
+        drop(bus);
+        let waiters = std::mem::take(&mut *self.released.borrow_mut());
+        for f in waiters {
+            f();
+        }
+    }
+
+    /// Runs `f` once stopped and the reader is let go (its Release answered or failed): now if so.
+    pub fn when_released(&self, f: impl FnOnce() + 'static) {
+        if self.idle() {
+            f();
+        } else {
+            self.released.borrow_mut().push(Box::new(f));
+        }
     }
 
     fn status(self: &Rc<Self>, m: &Message) {
@@ -114,20 +163,23 @@ impl Verifier {
     }
 
     fn resume(self: &Rc<Self>) {
-        if !self.active.get() || self.busy.get() > 0 || self.device.borrow().is_some() {
+        if !self.active.get() {
+            return self.settle();
+        }
+        if self.busy.get() > 0 || self.device.borrow().is_some() {
             return;
         }
         self.busy.set(1);
         let epoch = self.epoch.get();
         let me = self.clone();
-        self.bus.call_cb(method(NAME, MANAGER_PATH, MANAGER, "GetDefaultDevice"), move |r| {
+        self.call(method(NAME, MANAGER_PATH, MANAGER, "GetDefaultDevice"), move |r| {
             let path = r.ok().and_then(|m| m.read1::<dbus::Path>().ok()).map(|p| p.to_string());
             let (Some(path), true) = (path, me.epoch.get() == epoch) else {
                 me.busy.set(me.busy.get() - 1);
                 return if me.epoch.get() == epoch { me.fail() } else { me.resume() };
             };
             let v = me.clone();
-            me.bus.call_cb(method(NAME, &path, DEVICE, "Claim").append1(""), move |r| {
+            me.call(method(NAME, &path, DEVICE, "Claim").append1(""), move |r| {
                 v.busy.set(v.busy.get() - 1);
                 if v.epoch.get() != epoch {
                     // claimed for a run already stopped
@@ -147,7 +199,7 @@ impl Verifier {
         let Some(path) = self.device.borrow().clone() else { return };
         let epoch = self.epoch.get();
         let me = self.clone();
-        self.bus.call_cb(method(NAME, &path, DEVICE, "VerifyStop"), move |r| {
+        self.call(method(NAME, &path, DEVICE, "VerifyStop"), move |r| {
             if me.epoch.get() != epoch {
                 return;
             }
@@ -161,7 +213,7 @@ impl Verifier {
     fn verify(self: &Rc<Self>, epoch: u64) {
         let Some(path) = self.device.borrow().clone() else { return };
         let me = self.clone();
-        self.bus.call_cb(method(NAME, &path, DEVICE, "VerifyStart").append1("any"), move |r| {
+        self.call(method(NAME, &path, DEVICE, "VerifyStart").append1("any"), move |r| {
             if me.epoch.get() != epoch {
                 return;
             }
@@ -176,7 +228,7 @@ impl Verifier {
     fn release(self: &Rc<Self>, path: String) {
         self.busy.set(self.busy.get() + 1);
         let me = self.clone();
-        self.bus.call_cb(method(NAME, &path, DEVICE, "Release"), move |_| {
+        self.call(method(NAME, &path, DEVICE, "Release"), move |_| {
             me.busy.set(me.busy.get() - 1);
             me.resume();
         });
@@ -188,8 +240,9 @@ impl Verifier {
         self.active.set(false);
         self.verifying.set(false);
         let claimed = self.device.borrow_mut().take();
-        if let Some(path) = claimed {
-            self.release(path);
+        match claimed {
+            Some(path) => self.release(path),
+            None => self.settle(),
         }
     }
 }

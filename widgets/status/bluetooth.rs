@@ -52,7 +52,7 @@ global_state! {
 }
 
 fn name_substitute(n: &str) -> String {
-    crate::settings::BLUETOOTH_NAMES.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()).unwrap_or_else(|| n.to_string())
+    crate::settings::BLUETOOTH_NAMES.iter().find(|(k, _)| *k == n).map_or_else(|| n.to_string(), |(_, v)| v.to_string())
 }
 
 fn is_known(d: &Device) -> bool {
@@ -148,7 +148,7 @@ pub fn start() {
         if !was_on.replace(on) && on {
             FOCUSED.with(FocusMemory::forget);
         }
-        focus_menu("bluetooth", focus_target)
+        focus_menu("bluetooth", focus_target);
     });
 }
 

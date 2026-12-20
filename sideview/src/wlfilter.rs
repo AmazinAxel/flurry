@@ -514,11 +514,15 @@ mod tests {
     fn delivers_the_last_words() {
         let (client, proxy_c) = UnixStream::pair().unwrap();
         let (proxy_s, server) = UnixStream::pair().unwrap();
+        let hangup = proxy_s.as_raw_fd();
         let mut conn = Conn::new(proxy_c.into(), proxy_s.into());
         // a protocol error, then the compositor hangs up: the client still reads the error
         let error = msg(WL_DISPLAY, 0, &[3, 1, 0]);
         send(server.as_raw_fd(), &error, &[]).unwrap();
         drop(server);
+        // a test forking meanwhile holds a copy of the server end until its exec: wait for the hangup
+        let mut p = libc::pollfd { fd: hangup, events: libc::POLLRDHUP, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut p, 1, -1) }, 1);
         assert!(!conn.pump());
         assert_eq!(drain(&client).0, error);
         // a bad size ends it

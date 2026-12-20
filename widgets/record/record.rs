@@ -21,9 +21,7 @@ pub fn record_menu() {
             let hs = header_style(&base);
             let img = hs.inherit();
             let mic = if rec_mic().peek() { "mic" } else { "mic-off" };
-            let header = Node::hbox(hs.inherit(), 0.0, vec![Node::icon(img, mic, HEADER_ICON)])
-                .expand(true, true)
-                .align(Align::Center, Align::Center);
+            let header = Node::hbox(hs.inherit(), 0.0, vec![Node::icon(img, mic, HEADER_ICON)]).expand(true, true).align(Align::Center, Align::Center);
             background_section(&base, header, None, 100.0, 350.0)
         },
         Opts {

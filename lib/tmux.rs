@@ -95,7 +95,7 @@ pub fn query(term: &str, mut hit: impl FnMut(Session)) {
                 hit(Session { host: host(i), name: n.clone() });
             }
         }
-    })
+    });
 }
 
 /// Opens the terminal setting attached to `s` (`=`: exact name). A remote one runs `ssh -t` there,

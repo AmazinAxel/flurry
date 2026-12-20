@@ -228,7 +228,17 @@ fn next_id() -> u32 {
 
 /// Adds a notification (the Notify method body); returns its id. `sender` is "" for local ones.
 #[allow(clippy::too_many_arguments)]
-fn add(app_name: &str, icon: &'static str, replaces_id: u32, summary: &str, body: &str, actions: Vec<(String, String)>, hints: Hints, expire_timeout: i32, sender: &str) -> u32 {
+fn add(
+    app_name: &str,
+    icon: &'static str,
+    replaces_id: u32,
+    summary: &str,
+    body: &str,
+    actions: Vec<(String, String)>,
+    hints: Hints,
+    expire_timeout: i32,
+    sender: &str,
+) -> u32 {
     // a D-Bus client can't take over a local one (its actions would run under the client's label);
     // any client may replace another's: `notify-send -r` connects anew (a new unique name) each time
     let replaced = replaces_id != 0 && NOTIFS.with(|n| n.borrow().map.get(&replaces_id).is_some_and(|x| !x.local || sender.is_empty()));

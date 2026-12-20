@@ -532,7 +532,7 @@ pub fn layout_spaced(
 
 fn layout_uncached(text: &str, font: &Font, max_width: Option<f32>, wrap: Wrap, ellipsize: bool) -> Layout {
     let fam = family(font.family, font.fc_weight());
-    let (ascent, descent) = fam.faces.first().map(|(f, _)| f.extents()).unwrap_or((0.8, 0.2));
+    let (ascent, descent) = fam.faces.first().map_or((0.8, 0.2), |(f, _)| f.extents());
     let (ascent, descent) = (ascent * font.size, descent * font.size);
     // no tab stops or carriage returns: tabs are spaces, CRs are dropped
     let clean;
