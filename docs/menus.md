@@ -34,7 +34,7 @@ Three fields: entry name, user, password. Enter moves to the next field and save
 The panel on the right: clock, battery, media card, volume and brightness, and the audio output list.
 
 - Scroll over the media card to change the player's volume, anywhere else on the card for system volume.
-- Output list: Enter (or its digit) plays through only that output. Shift + Enter (Shift + digit) adds or removes an output from the combined output, to play on two at once (needs the `combined-bt-sink` null sink, see [system setup](/docs/flurry/system-setup)).
+- Output list: Enter (or its digit) plays through only that output. Shift + Enter (Shift + digit) adds or removes an output from the combined output, to play on two at once (needs [system setup](/docs/flurry/system-setup#combined-output); Borealis' [`bluetooth-audio`](/docs/borealis/bluetooth-audio) does it for you).
 - Mod + X closes any menu.
 
 ### Calendar (Ctrl + Mod + C)
@@ -56,6 +56,16 @@ Known devices on top, in your order; nearby ones below while scanning.
 - R rescans, Q turns Wi-Fi on or off, V toggles the VPN (when `vpn` is set).
 - Backspace forgets the focused known network.
 - On a wired connection the menu just shows that (and the VPN when it's up); with `wiredWifiOff` Wi-Fi turns off once a cable has a route.
+
+## Music
+
+Flurry plays music through MPD, and controls any other player (Spotify, a browser) over MPRIS.
+
+- The status menu's media card shows the MPD song, or the other player's track while MPD is paused. Its button plays or pauses.
+- Mod + / plays or pauses MPD; Ctrl + Mod + . / , skip tracks.
+- Mod + > / < switch to the next or previous playlist from the `playlists` setting, shuffled. The media card takes the playlist's color.
+- Shift + volume keys change MPD's own volume.
+- Ctrl + Mod + S, D and A play/pause, skip and go back in the other player.
 
 ## Power menu (Mod + Shift + S or the power key)
 
@@ -88,7 +98,7 @@ Cards stack in the corner, oldest first.
 
 Streaming mode and focus mode hold back other apps' notifications (Flurry's own and critical ones still show); held ones appear when the mode ends. `notificationFilters` drops or rewrites notifications by app or text.
 
-Flurry's own cards: battery at 20, 10 and 3% (suspends 10 s after 3% unless plugged in), a weekly **Sync** reminder (runs `syncCommand`), and a **Cleanup** reminder when Downloads grows large.
+Flurry's own cards: battery at 20, 10 and 3% (suspends 10 s after 3% unless plugged in), a weekly **Sync** reminder (runs `syncCommand`), and a **Cleanup** reminder when Downloads grows past 100 MB (its button opens Downloads in the file manager). Each reminder comes back at most once a day.
 
 ## Sideview (Ctrl + Mod + Q / W / E)
 
@@ -96,16 +106,16 @@ A web panel docked at the side, one page per setting name; the built-in `assista
 
 ## Focus mode (Mod + T)
 
-Type what you're working on and press Enter: it shows at the top of the screen, notifications are held, and `focusBlocked` apps won't open from the launcher. Shift + Enter on a blocked app starts a break: a 10 s wait, then the app runs for 5 minutes and closes after a 15 s warning. Mod + Esc cancels a break; Mod + T again ends focus mode.
+Type what you're working on and press Enter: it shows at the top of the screen, the screen turns grayscale (with sway's Vulkan renderer), notifications are held, and `focusBlocked` apps won't open from the launcher. Shift + Enter on a blocked app starts a break: a 10 s wait, then the app runs for 5 minutes and closes after a 15 s warning. Mod + Esc cancels a break; Mod + T again ends focus mode.
 
 ## Toggles
 
 | Keys | Does |
 | --- | --- |
-| Mod + B | Dark/light theme: GTK (dconf + gtk.css), apps in `signalUnits` (the terminal) and night light follow |
-| Mod + O | Dim the screen to 40% (wl-gammarelay) |
+| Mod + B | Dark/light theme: GTK apps, the terminal and night light follow |
+| Mod + O | Dim the screen to 40% |
 | Mod + I | Random wallpaper from `wallpaperDir` |
-| Mod + S | Streaming mode: holds notifications, hides clipboard thumbnails and the Wi-Fi network list (bell icon in the bar) |
+| Mod + S | Streaming mode: holds notifications, hides clipboard thumbnails and the Wi-Fi network list (a crossed-out bell shows in the status menu) |
 
 ## Pinentry
 

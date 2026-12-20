@@ -1,6 +1,6 @@
 # Sideview
 
-Sideview is a side panel that shows web pages, rendered by Servo in a separate, sandboxed process. It starts on first show.
+Sideview is a web panel docked at the side of the screen. Each page has a name and a key; it starts the first time you open it.
 
 ## Pages
 
@@ -13,8 +13,23 @@ programs.flurry.settings.sideview = {
 };
 ```
 
-Names use `A-Z a-z 0-9 _ -`. The `assistant` page is built in: a chat with Claude, rendered with Markdown and KaTeX, running `claude -p` in its own sandbox. It logs in read-only from `~/.config/flurry-sideview/claude-token` or `~/.claude/.credentials.json`.
+Names may use letters, digits, `_` and `-`. Show a page with `nop flurry sideview <name>`; Borealis binds `plan` (**Ctrl + Mod + Q**), `assistant` (**Ctrl + Mod + W**) and `custom` (**Ctrl + Mod + E**).
 
-## Sandbox
+| Keys (Borealis) | Action |
+| --- | --- |
+| Ctrl + Mod + Tab | Hide, or reopen the last page |
+| Mod + A | Move keyboard focus in or out |
+| Mod + G | Toggle width |
+| Ctrl + Mod + R | Close |
+| Ctrl + R (inside) | Reload the page |
+| Ctrl + V (inside) | Paste |
 
-The browser runs under bubblewrap with seccomp: the Nix store, `/etc`, GPU, network and its own data directory, nothing else writable, no audio. Its Wayland connection goes through a filtering proxy that only allows a list of globals, so pages can't screenshot, read the clipboard in the background, inject input or change gamma. Links open through Flurry, outside the sandbox.
+Links open in your normal browser.
+
+## Assistant
+
+The built-in `assistant` page is a chat with Claude, with Markdown and math rendering. It uses your Claude Code login (`~/.claude/.credentials.json`), or a token saved in `~/.config/flurry-sideview/claude-token`. Claude Code must be installed.
+
+## Privacy
+
+Pages run in a locked-down sandbox: they can reach the network but not your files, and can't take screenshots, read your clipboard in the background, type into other windows or play audio.
