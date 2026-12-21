@@ -335,7 +335,13 @@ pub fn toggle_power() {
 const AGENT: &str = "org.bluez.Agent1";
 const AGENT_PATH: &str = "/org/flurry/BluezAgent";
 
+thread_local! {
+    /// when the current request was shown: an accept within 500 ms is ignored (a stray Enter)
+    static SHOWN: std::cell::Cell<std::time::Instant> = std::cell::Cell::new(std::time::Instant::now());
+}
+
 fn show(device: &str, code: String, confirm: bool) {
+    SHOWN.with(|s| s.set(std::time::Instant::now()));
     let p = Pairing { device: device.into(), code, confirm };
     bt().update(|b| b.pairing.replace(p) != b.pairing);
 }
@@ -346,6 +352,9 @@ fn rejected(m: &Message) -> Message {
 
 /// Answers the waiting confirmation, if any; the code stays until pairing ends.
 pub fn answer(accept: bool) {
+    if accept && SHOWN.with(|s| s.get().elapsed() < std::time::Duration::from_millis(500)) {
+        return;
+    }
     let Some((yes, no)) = PENDING.with(|p| p.borrow_mut().take()) else { return };
     if let Some(bus) = dbus::system() {
         bus.send(if accept { yes } else { no });

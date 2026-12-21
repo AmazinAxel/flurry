@@ -52,7 +52,9 @@ thread_local! {
     /// Bumped on every Locked: a password check only counts for the lock it started in.
     static LOCK_GEN: Cell<u64> = const { Cell::new(0) };
     static FAILURES: Cell<u32> = const { Cell::new(0) };
-    /// past MAX_FAILURES (the reboot was refused or is slow): no guess before this
+    /// past MAX_FAILURES: no guess before this
+    /// (power action key, when): Ctrl+Q/Ctrl+H act only on a second press within 3 s
+    static ARMED: Cell<Option<(Keysym, Instant)>> = const { Cell::new(None) };
     static BACKOFF_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
     static DISPLAY_OFF: Cell<bool> = const { Cell::new(false) };
     static DISPLAY_OFF_ON_LOCK: Cell<bool> = const { Cell::new(false) };
@@ -132,7 +134,7 @@ fn check_login() {
     if checking().peek() {
         return;
     }
-    // too many wrong passwords: the reboot is requested, and guesses wait out a growing delay
+    // too many wrong passwords: guesses wait out a growing delay
     if BACKOFF_UNTIL.with(Cell::get).is_some_and(|t| Instant::now() < t) {
         entry().borrow_mut().set_text("");
         auth_failed().set(Failed::Password);
@@ -172,9 +174,6 @@ fn check_login() {
                 f.set(f.get() + 1);
                 f.get()
             });
-            if n == MAX_FAILURES {
-                logind::reboot();
-            }
             if let Some(wait) = failure_backoff(n) {
                 BACKOFF_UNTIL.with(|b| b.set(Some(Instant::now() + wait)));
             }
@@ -185,8 +184,8 @@ fn check_login() {
 
 const MAX_FAILURES: u32 = 5;
 
-/// The wait before another guess after `n` wrong passwords, from MAX_FAILURES on (the reboot
-/// refused (polkit...) or still coming): 30s, doubling per further miss.
+/// The wait before another guess after `n` wrong passwords, from MAX_FAILURES on:
+/// 30s, doubling per further miss.
 fn failure_backoff(n: u32) -> Option<Duration> {
     (n >= MAX_FAILURES).then(|| Duration::from_secs(30) * (1 << (n - MAX_FAILURES).min(7)))
 }
@@ -216,6 +215,15 @@ fn handle_keys(ev: &KeyEvent) {
             Keysym::c => Some(|| {}), // clear input
             _ => None,
         };
+        if matches!(lower, Keysym::q | Keysym::h) {
+            let now = Instant::now();
+            let armed = ARMED.with(|a| a.replace(Some((lower, now))));
+            if !armed.is_some_and(|(k, t)| k == lower && now.duration_since(t) < Duration::from_secs(3)) {
+                entry().borrow_mut().set_text("");
+                return;
+            }
+            ARMED.with(|a| a.set(None));
+        }
         if let Some(a) = action {
             a();
             entry().borrow_mut().set_text(""); // wipe anything typed

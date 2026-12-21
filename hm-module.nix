@@ -166,6 +166,10 @@ in {
         RestartSec = 1;
         RestartPreventExitStatus = 0; # another shell already holds the lock
         KillMode = "mixed";
+        # no NoNewPrivileges: PAM needs the setuid unix_chkpwd
+        LockPersonality = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
       };
       Install.WantedBy = [ "graphical-session.target" ];
     };

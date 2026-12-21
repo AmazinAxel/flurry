@@ -31,6 +31,7 @@ struct PamConv {
 unsafe extern "C" {
     fn pam_start(service: *const c_char, user: *const c_char, conv: *const PamConv, h: *mut *mut c_void) -> c_int;
     fn pam_authenticate(h: *mut c_void, flags: c_int) -> c_int;
+    fn pam_acct_mgmt(h: *mut c_void, flags: c_int) -> c_int;
     fn pam_end(h: *mut c_void, status: c_int) -> c_int;
 }
 
@@ -165,6 +166,9 @@ pub fn authenticate(service: &str, password: Secret, on_event: impl Fn(Event) + 
         let mut ret = unsafe { pam_start(service.as_ptr(), user.as_ptr(), &c, &mut h) };
         if ret == 0 {
             ret = unsafe { pam_authenticate(h, 0) };
+            if ret == 0 {
+                ret = unsafe { pam_acct_mgmt(h, 0) }; // expired/locked accounts stay locked
+            }
             unsafe { pam_end(h, ret) };
         }
         report(&mut data.out, DONE, ret);

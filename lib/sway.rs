@@ -50,7 +50,11 @@ fn request(sock: &mut UnixStream, kind: u32, payload: &str) -> std::io::Result<S
     sock.write_all(&encode(kind, payload))?;
     let mut head = [0u8; 14];
     sock.read_exact(&mut head)?;
-    let mut body = vec![0; u32::from_le_bytes([head[6], head[7], head[8], head[9]]) as usize];
+    let len = u32::from_le_bytes([head[6], head[7], head[8], head[9]]) as usize;
+    if len > 16 << 20 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "sway reply too large"));
+    }
+    let mut body = vec![0; len];
     sock.read_exact(&mut body)?;
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
