@@ -14,7 +14,8 @@ if [[ ${1:-} != __inner ]]; then
   mkdir -p "$out"
   tools='with import <nixpkgs> {}; buildEnv { name = "flurry-capture"; paths = [
     grim wtype imagemagick dbus glib.bin bubblewrap libnotify (python3.withPackages (p: [ p.python-dbusmock p.pygobject3 ])) ]; }'
-  exec nix shell --impure --expr "$tools" -c dbus-run-session -- "$0" __inner "$flurry" "$out"
+  np=$(nix eval --raw --impure --expr "(builtins.getFlake \"path:$here/../..\").inputs.nixpkgs.outPath") # flake.lock pin, no NIX_PATH needed
+  exec nix shell -I nixpkgs="$np" --impure --expr "$tools" -c dbus-run-session -- "$0" __inner "$flurry" "$out"
 fi
 
 flurry=$2 out=$3
@@ -25,7 +26,10 @@ trap 'mkdir -p "$out/.logs"; cp "$tmp"/*.log "$out/.logs/" 2>/dev/null; kill $(j
 H=$tmp/home
 mkdir -p "$H/.local/share" "$H/.config" "$H/Wallpapers" "$H/Downloads" "$H/.local/state/flurry" "$H/.password-store/web" "$tmp/run" "$tmp/pw"
 chmod 700 "$tmp/run"
-magick -size 2560x1600 gradient:'#2e3440-#5e81ac' -swirl 90 "$H/Wallpapers/dark.jpg"
+# Random real wallpaper (from WALLPAPERS, default ~/Wallpapers, any depth); generated swirl if none
+wp=$(find "${WALLPAPERS:-$HOME/Wallpapers}" -type f -iname '*.jpg' 2>/dev/null | shuf -n 1)
+if [ -n "$wp" ]; then cp "$wp" "$H/Wallpapers/wallpaper.jpg"
+else magick -size 2560x1600 gradient:'#2e3440-#5e81ac' -swirl 90 "$H/Wallpapers/wallpaper.jpg"; fi
 date +%s000 > "$H/.local/state/flurry/lastSync" # just synced: no reminder in the shots
 for e in github.com mail.example.org web/forum.example.net web/shop.example.com; do : > "$H/.password-store/$e.gpg"; done
 

@@ -8,8 +8,8 @@ shot() { sleep "${2:-0.4}"; date '+%F %H:%M' > "$out/$1.time"; grim -o HEADLESS-
 shot focusMenu
 
 # Notifications are hidden while a focus task is set, so capture them first
-swaymsg "exec notify-send -a Mail 'New message' 'Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor.'" >/dev/null
-swaymsg "exec notify-send -a firefox --action=open=Activate --action=no=Dismiss 'Download finished' 'file.zip'" >/dev/null
+swaymsg "exec notify-send -a firefox --action=open=Open --action=folder='Show in Folder' 'Download finished' 'lecture-notes-week-7.pdf'" >/dev/null
+swaymsg "exec notify-send -a Reminders 'Reminder: finish task' 'Make UIs raytrace left and right to prevent wall collisons'" >/dev/null
 shot notifications 0.8
 req hideNotif; shot notifications-one
 req hideNotif
