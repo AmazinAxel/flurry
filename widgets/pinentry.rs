@@ -59,9 +59,7 @@ fn summary(desc: &str) -> String {
 
 /// Control and bidi-override chars dropped, so a crafted desc can't disguise what it shows.
 fn displayable(s: &str) -> String {
-    s.chars()
-        .filter(|&c| !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'))
-        .collect()
+    s.chars().filter(|&c| !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')).collect()
 }
 
 // ---- shell side ----
