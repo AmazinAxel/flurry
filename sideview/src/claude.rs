@@ -109,10 +109,12 @@ fn find_bin() -> Option<PathBuf> {
 }
 
 /// How the broker starts Claude Code: `script <claude> <args...>` (the sandbox launcher), with
-/// the seccomp filter for bwrap at fd 4.
+/// the seccomp filter for bwrap at fd 4, under Landlock ruleset `landlock` (the broker's, -1 for
+/// none: landlock.rs).
 pub struct Sandbox {
     pub script: PathBuf,
     pub seccomp: fn() -> std::io::Result<OwnedFd>,
+    pub landlock: RawFd,
 }
 
 #[derive(Default)]
@@ -182,11 +184,16 @@ impl Chat {
             None => None,
         };
         let filter_fd = filter.as_ref().map_or(-1, |f| f.as_raw_fd());
+        let landlock = sandbox.map_or(-1, |s| s.landlock);
         // dies with the helper, however that goes
         unsafe {
             cmd.pre_exec(move || {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                 if filter_fd >= 0 && libc::dup2(filter_fd, 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // landlock_restrict_self (landlock.rs `restrict_self`; this file is also its own test crate)
+                if landlock >= 0 && (libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || libc::syscall(libc::SYS_landlock_restrict_self, landlock, 0u32) != 0) {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -199,7 +206,8 @@ impl Chat {
             .args(["-p", "--tools", "", "--setting-sources", "", "--strict-mcp-config"])
             .args(if full { ["--model", "opus", "--effort", "medium"] } else { ["--model", "sonnet", "--effort", "low"] })
             // summarized thinking for the status line (billed as thinking already is: no extra tokens)
-            .args(["--settings", r#"{"showThinkingSummaries":true}"#])
+            // transcripts (pasted text and screenshots) kept a week, not Claude Code's 30 days
+            .args(["--settings", r#"{"showThinkingSummaries":true,"cleanupPeriodDays":7}"#])
             .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
             .args(["--system-prompt", SYSTEM])
             // the sandbox launcher binds it and starts there too
@@ -648,7 +656,7 @@ mod tests {
             let fd = unsafe { libc::memfd_create(c"test".as_ptr(), libc::MFD_CLOEXEC) };
             if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }) }
         }
-        let sandbox = Sandbox { script, seccomp: filter };
+        let sandbox = Sandbox { script, seccomp: filter, landlock: -1 };
         let (mut child, mut stdin, mut stdout) = Chat::spawn_bin(&bin, &dir, false, Some(&sandbox)).unwrap();
         unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETFL, 0) };
         unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, 0) };
