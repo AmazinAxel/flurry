@@ -173,7 +173,7 @@ pub fn focus_task() -> Rc<Win> {
 fn grayscale(on: bool) {
     let path = crate::lib::xdg::runtime_dir().map(|d| format!("{d}/flurry-gray.icc"));
     match path {
-        Some(p) if on && std::fs::write(&p, gray_icc()).is_ok() => crate::lib::sway::command(&format!("output * color_profile icc {p}")),
+        Some(p) if on && crate::lib::xdg::write_atomic(&p, &gray_icc(), 0o600).is_ok() => crate::lib::sway::command(&format!("output * color_profile icc {p}")),
         _ => crate::lib::sway::command("output * color_profile gamma22"),
     }
 }

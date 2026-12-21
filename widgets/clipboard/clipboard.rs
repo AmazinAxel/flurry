@@ -609,8 +609,8 @@ pub fn clipboard() {
                 ctrl(Keysym::n, || with_file(None, |f, _| show_in_file_manager(&f))),
             ],
             on_key: Some(Rc::new(|ev| {
-                // Ctrl+digit copies that row, counted from the top whatever is scrolled into view
-                if let Some(d) = ev.digit.filter(|_| ev.ctrl && !ev.alt) {
+                // Shift+digit (or Ctrl+digit) copies that row, counted from the top whatever is scrolled into view
+                if let Some(d) = ev.digit.filter(|_| (ev.ctrl || ev.shift) && !ev.alt) {
                     if let Some(i) = with_visible_rows(|rows| rows.get(usize::from(d) - 1).map(|r| (*r).clone())) {
                         activate(&i);
                     }

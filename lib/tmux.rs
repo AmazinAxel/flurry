@@ -24,10 +24,19 @@ thread_local! {
 
 /// The local server's default socket (tmux's own path rule): while it's missing there is no server,
 /// and no `tmux` needs to run to say so.
-static SOCKET: LazyLock<String> = LazyLock::new(|| {
+static SOCKET: LazyLock<(String, u32)> = LazyLock::new(|| {
     let dir = std::env::var("TMUX_TMPDIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/tmp".into());
-    format!("{}/tmux-{}/default", dir.trim_end_matches('/'), unsafe { libc::getuid() })
+    let uid = unsafe { libc::getuid() };
+    (format!("{}/tmux-{uid}", dir.trim_end_matches('/')), uid)
 });
+
+/// The socket exists, in a dir only we own and can enter (like tmux's own check).
+fn server_socket() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (dir, uid) = &*SOCKET;
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == *uid && m.mode() & 0o077 == 0)
+        && std::fs::symlink_metadata(format!("{dir}/default")).is_ok_and(|m| m.file_type().is_socket())
+}
 
 /// ssh multiplexing private to these queries: the first opens a master lingering 10 minutes, later
 /// ones reuse it (no handshake). Not in ssh config: an interactive ssh riding a master would lose its
@@ -40,7 +49,7 @@ fn host(i: usize) -> Option<&'static str> {
 
 async fn list(host: Option<&'static str>) -> Vec<Rc<str>> {
     let out = match host {
-        None if !std::fs::symlink_metadata(&*SOCKET).is_ok_and(|m| m.file_type().is_socket()) => None,
+        None if !server_socket() => None,
         None => output(&["tmux", "list-sessions", "-F", "#{session_name}"], None).await,
         // BatchMode: a key whose passphrase isn't in the agent yet fails instead of prompting
         Some(h) => {

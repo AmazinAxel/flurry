@@ -31,10 +31,12 @@ pub fn runtime_dir() -> Option<String> {
 /// tmp + fsync + rename: a crash never leaves a torn or empty file under the real name.
 pub fn write_atomic(path: &str, data: &[u8], mode: u32) -> std::io::Result<()> {
     let tmp = format!("{path}.tmp");
+    let _ = std::fs::remove_file(&tmp);
     let res = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+
         .mode(mode)
         .open(&tmp)
         .and_then(|mut f| f.write_all(data).and_then(|_| f.sync_all()))

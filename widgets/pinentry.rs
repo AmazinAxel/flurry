@@ -57,12 +57,44 @@ fn summary(desc: &str) -> String {
     d.lines().next().unwrap_or("").trim().trim_end_matches(':').to_string()
 }
 
+/// Control and bidi-override chars dropped, so a crafted desc can't disguise what it shows.
+fn displayable(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'))
+        .collect()
+}
+
 // ---- shell side ----
 
 struct Pending {
     stream: UnixStream,
     buf: Vec<u8>,
     asked: bool,
+    id: u64,
+    timer: Option<runtime::Timer>,
+}
+
+/// A client must send its request line within this, and the dialog cancels itself after DIALOG_MS.
+const REQUEST_MS: u64 = 5_000;
+const DIALOG_MS: u64 = 120_000;
+
+thread_local! {
+    static NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn current_id() -> Option<u64> {
+    PENDING.with(|p| p.borrow().as_ref().map(|p| p.id))
+}
+
+/// Drops the pending connection without an answer (client gone or too slow).
+fn drop_pending() {
+    let Some(mut p) = PENDING.with(|p| p.borrow_mut().take()) else { return };
+    if let Some(t) = p.timer.take() {
+        t.cancel();
+    }
+    runtime::unwatch(p.stream.as_raw_fd());
+    wipe_bytes(&mut p.buf);
+    window::set_visible(NAME, false);
 }
 
 thread_local! {
@@ -80,6 +112,9 @@ global_state! {
 /// Ends the pending request with `reply` (None: cancelled) and hides the dialog.
 fn finish(reply: Option<&[u8]>) {
     let Some(mut p) = PENDING.with(|p| p.borrow_mut().take()) else { return };
+    if let Some(t) = p.timer.take() {
+        t.cancel();
+    }
     runtime::unwatch(p.stream.as_raw_fd());
     runtime::set_nonblocking(p.stream.as_raw_fd(), false);
     let _ = match reply {
@@ -116,10 +151,8 @@ fn on_readable() {
     });
     // the agent gave up (timeout, gpg killed): the dialog goes with it
     if gone {
-        runtime::unwatch(fd);
-        PENDING.with(|p| p.borrow_mut().take());
-        window::set_visible(NAME, false);
-        return;
+        let _ = fd;
+        return drop_pending();
     }
     let req = PENDING.with(|p| {
         let mut p = p.borrow_mut();
@@ -128,6 +161,15 @@ fn on_readable() {
             return None;
         }
         p.asked = true;
+        if let Some(t) = p.timer.take() {
+            t.cancel();
+        }
+        let id = p.id;
+        p.timer = Some(runtime::timeout(DIALOG_MS, move || {
+            if current_id() == Some(id) {
+                finish(None);
+            }
+        }));
         let line = String::from_utf8_lossy(&p.buf[..p.buf.iter().position(|&b| b == b'\n')?]).into_owned();
         Some(line)
     });
@@ -138,7 +180,7 @@ fn on_readable() {
     if crate::widgets::lockscreen::lockscreen::locked().peek() || crate::ui::wayland::is_locking() {
         return finish(None);
     }
-    who().set(summary(desc));
+    who().set(displayable(&summary(desc)));
     error().set(!err.is_empty());
     confirm().set(kind == "CONFIRM");
     window::set_visible(NAME, true);
@@ -170,7 +212,16 @@ fn accept(listener: &UnixListener) {
         }
         runtime::set_nonblocking(stream.as_raw_fd(), true);
         let fd = stream.as_raw_fd();
-        PENDING.with(|p| *p.borrow_mut() = Some(Pending { stream, buf: Vec::new(), asked: false }));
+        let id = NEXT_ID.with(|n| {
+            n.set(n.get() + 1);
+            n.get()
+        });
+        let timer = runtime::timeout(REQUEST_MS, move || {
+            if current_id() == Some(id) && PENDING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.asked)) {
+                drop_pending();
+            }
+        });
+        PENDING.with(|p| *p.borrow_mut() = Some(Pending { stream, buf: Vec::new(), asked: false, id, timer: Some(timer) }));
         runtime::watch(fd, on_readable);
     }
 }
@@ -186,6 +237,13 @@ pub fn pinentry() {
             return;
         }
     };
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+            eprintln!("flurry: pinentry socket chmod: {e}");
+            return;
+        }
+    }
     runtime::set_nonblocking(listener.as_raw_fd(), true);
     let fd = listener.as_raw_fd();
     runtime::watch(fd, move || accept(&listener));
@@ -269,7 +327,8 @@ fn ask(kind: &str, err: &str, desc: &str, prompt: &str) -> Option<Vec<u8>> {
     }
     let clean = |v: &str| v.replace('\t', " ");
     s.write_all(format!("{kind}\t{}\t{}\t{}\n", clean(err), clean(desc), clean(prompt)).as_bytes()).ok()?;
-    let mut reply = Vec::with_capacity(256);
+    // 4096 up front: a PIN never makes it reallocate (and leave an unwiped copy behind)
+    let mut reply = Vec::with_capacity(4096);
     s.read_to_end(&mut reply).ok()?;
     if reply.first() != Some(&b'D') {
         wipe_bytes(&mut reply);
