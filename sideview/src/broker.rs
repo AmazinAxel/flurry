@@ -5,6 +5,8 @@
 //   - serves the claude page's chat over a socket at the web process's fd 3 (claude.rs `Service`),
 //     running Claude Code in a sandbox of its own: the web process never holds its credentials,
 //   - hands bwrap its seccomp filter at fd 4,
+//   - puts both sandboxes under Landlock (landlock.rs): no abstract sockets or signals outside them
+//     (Xwayland's X socket included), TCP connects to the web ports (Claude Code: HTTPS) only,
 // and exits with the web process (stopping Claude Code). flurry's stdin/stdout pipes go straight
 // to the web process.
 //   flurry-sideview-broker --wayland <compositor socket> --listen <proxy socket>
@@ -13,6 +15,7 @@
 
 #[cfg_attr(not(test), allow(dead_code))] // the Link side is the web process's (tests: its own attribute)
 mod claude;
+mod landlock;
 mod seccomp;
 mod wlfilter;
 
@@ -27,6 +30,12 @@ use std::process::Command;
 /// Wayland connections at once: the web process opens one or two; more is no use of ours, and
 /// each costs a compositor connection.
 const MAX_CONNS: usize = 8;
+
+/// TCP ports the web process may connect to: HTTP, HTTPS, and DNS (glibc's resolver retries a
+/// truncated answer over TCP). flurry's package.nix refuses sideview URLs on other ports.
+const WEB_PORTS: &[u16] = &[80, 443, 53];
+/// Claude Code's: the API over HTTPS, and DNS.
+const CLAUDE_PORTS: &[u16] = &[443, 53];
 
 struct Args {
     wayland: PathBuf,
@@ -96,6 +105,10 @@ fn main() {
         }
     };
     let (t, f) = (theirs.as_raw_fd(), filter.as_raw_fd());
+    // built here, applied in the child (bwrap and the web process inherit it)
+    let web_rules = landlock::for_sandbox("the web process", WEB_PORTS);
+    let claude_rules = landlock::for_sandbox("Claude Code", CLAUDE_PORTS);
+    let rules = web_rules.as_ref().map_or(-1, |r| r.fd());
     let parent = unsafe { libc::getpid() };
     let mut cmd = Command::new(&a.cmd[0]);
     cmd.args(&a.cmd[1..]);
@@ -109,6 +122,9 @@ fn main() {
             if libc::dup2(t, 3) < 0 || libc::dup2(f, 4) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            if rules >= 0 {
+                landlock::restrict_self(rules)?;
+            }
             Ok(())
         });
     }
@@ -120,7 +136,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    drop((theirs, filter));
+    drop((theirs, filter, web_rules));
     // flurry's pipes are the web process's alone from here: its exit is their end
     if let Ok(null) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null") {
         unsafe {
@@ -131,7 +147,8 @@ fn main() {
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) } as i32;
 
     let mut chat = claude::Chat::default();
-    chat.sandbox = a.claude_sandbox.map(|script| claude::Sandbox { script, seccomp: tool_filter });
+    let landlock = claude_rules.as_ref().map_or(-1, |r| r.fd());
+    chat.sandbox = a.claude_sandbox.map(|script| claude::Sandbox { script, seccomp: tool_filter, landlock });
     let mut service = Some(claude::Service::new(ours, chat));
     let mut conns: Vec<wlfilter::Conn> = vec![];
     loop {
@@ -170,6 +187,7 @@ fn main() {
     }
     drop(service);
     drop(conns);
+    drop(claude_rules);
     let _ = std::fs::remove_file(&a.listen);
     let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
     std::process::exit(code);
