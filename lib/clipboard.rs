@@ -2,8 +2,9 @@
 // History: one file per entry (raw bytes, named by content hash) and an index of
 // `id\tmime\tlen\tadded\tpreview` lines, newest first, in $XDG_RUNTIME_DIR/flurry/clipboard: a
 // tmpfs, so copies (passwords from apps that don't mark them included) never reach the disk, a
-// backup or a sync, and go at logout; entries also expire after TTL_SECS. Hashing and file writes
-// run on worker threads, one job at a time; HISTORY itself only changes on the loop.
+// backup or a sync, and go at logout; entries also expire after TTL_SECS, on one wall-clock timer
+// set for the oldest entry (none while the history is empty). Hashing and file writes run on
+// worker threads, one job at a time; HISTORY itself only changes on the loop.
 
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::DirBuilderExt;
@@ -26,8 +27,6 @@ const MAX_BYTES: usize = 32 << 20;
 const BUDGET: u64 = 64 << 20;
 /// An entry's lifetime, from its last copy.
 const TTL_SECS: u64 = 24 * 3600;
-/// How often expired entries are looked for.
-const EXPIRE_EVERY_MS: u64 = 3600 * 1000;
 
 /// One copy of `data`, wiped once the last offer goes.
 fn offer(mimes: &[&str], data: &[u8]) -> Vec<(String, Arc<Secret>)> {
@@ -173,6 +172,8 @@ thread_local! {
     static PENDING: RefCell<Option<(String, Vec<u8>)>> = const { RefCell::new(None) };
     /// a record task is waiting for its disk turn (it takes PENDING then)
     static QUEUED: Cell<bool> = const { Cell::new(false) };
+    /// the oldest entry's expiry, re-armed whenever the history changes
+    static EXPIRY: RefCell<Option<crate::lib::time::WallTimer>> = const { RefCell::new(None) };
 }
 
 /// No runtime dir, no history: there is no private tmpfs to keep it in.
@@ -263,6 +264,7 @@ pub fn history() -> Vec<Entry> {
 }
 
 fn changed() {
+    schedule_expiry();
     if let Some(f) = ON_CHANGE.with(|c| c.borrow().clone()) {
         f();
     }
@@ -358,6 +360,20 @@ fn take_expired(h: &mut Vec<Entry>, now: u64) -> Vec<Entry> {
     h.extract_if(.., |e| e.added <= cutoff).collect()
 }
 
+/// When the next entry expires (unix seconds): the oldest one's TTL end, None with no history.
+fn next_expiry(h: &[Entry]) -> Option<u64> {
+    h.iter().map(|e| e.added).min().map(|a| a.saturating_add(TTL_SECS))
+}
+
+/// One wall-clock timer for the oldest entry, replacing the last: no wakeups while nothing can
+/// expire, and time asleep counts (a clock change runs it early: `expire` finds nothing and sets
+/// it again).
+fn schedule_expiry() {
+    let at = with_history(|h| next_expiry(h));
+    let timer = at.and_then(|at| crate::lib::time::at_wall(at, expire));
+    EXPIRY.with(|e| *e.borrow_mut() = timer);
+}
+
 /// Drops the entries past their TTL (index first, then their files).
 fn expire() {
     spawn(async {
@@ -367,7 +383,8 @@ fn expire() {
             let gone = take_expired(h, now());
             (!gone.is_empty()).then(|| (format_index(h), gone))
         });
-        let Some((index, gone)) = update else { return };
+        // nothing due (an early run, or none yet): only the timer is set again
+        let Some((index, gone)) = update else { return schedule_expiry() };
         changed();
         if write_index(index).await {
             blocking(move || {
@@ -377,13 +394,6 @@ fn expire() {
             })
             .await;
         }
-    });
-}
-
-fn expire_every_hour() {
-    let _ = crate::ui::runtime::timeout(EXPIRE_EVERY_MS, || {
-        expire();
-        expire_every_hour();
     });
 }
 
@@ -433,7 +443,6 @@ pub fn watch(on_change: impl Fn() + 'static) {
     ON_CHANGE.with(|c| *c.borrow_mut() = Some(Rc::new(on_change)));
     cleanup();
     expire();
-    expire_every_hour();
     track_focused_app();
     wayland::on_selection(|mimes| {
         // cleared, or the app that copied it exited: it stays cleared (password managers clear
@@ -530,6 +539,13 @@ mod tests {
         let gone: Vec<u64> = take_expired(&mut h, now).iter().map(|e| e.id).collect();
         assert_eq!(gone, [3, 5]);
         assert_eq!(h.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 4]);
+        // the timer waits for the oldest left, exactly when take_expired would take it
+        let at = next_expiry(&h).expect("entries left");
+        assert_eq!(at, now + 1);
+        assert!(take_expired(&mut h.clone(), at - 1).is_empty());
+        assert_eq!(take_expired(&mut h, at).iter().map(|e| e.id).collect::<Vec<_>>(), [2]);
+        // no history: no timer
+        assert_eq!(next_expiry(&[]), None);
     }
 
     #[test]

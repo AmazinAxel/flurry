@@ -1,8 +1,10 @@
 // The battery, straight from sysfs (/sys/class/power_supply): no UPower. Plugging in or out and
 // charge state changes arrive as kernel uevents on a netlink socket in the poll loop; the level
 // itself has no event on most firmware, so while discharging it is read again on a timer that
-// shortens as the next warning level nears (at the fastest drain seen), every
-// MIN_WAIT_S on a charger (MAX_WAIT_S once Full), and on waking. Below WARN,
+// shortens as the next warning level nears (at the fastest drain seen); on a charger every
+// MIN_WAIT_S for SETTLE_S after a status change, then about once per percent while Charging (at
+// the fastest rise seen) and every MAX_WAIT_S otherwise (Full, or held at a charge limit); and on
+// waking. Below WARN,
 // CRITICAL and DANGER a warning card shows the level; at DANGER
 // the laptop suspends DANGER_WAIT_MS later unless plugged in by then.
 
@@ -22,9 +24,12 @@ const DANGER: u8 = 3;
 const LEVELS: [u8; 3] = [WARN, CRITICAL, DANGER];
 /// Time to find a charger between the DANGER card and the suspend.
 const DANGER_WAIT_MS: u64 = 10_000;
-/// Re-read bounds while discharging; on a charger every MIN_WAIT_S, or MAX_WAIT_S once Full.
+/// Re-read bounds, on battery and on a charger.
 const MIN_WAIT_S: f64 = 10.0;
 const MAX_WAIT_S: f64 = 120.0;
+/// On a charger, how long after a status change the battery is still read every MIN_WAIT_S: on
+/// plug-in it often reads Not charging or Unknown first and turns Charging with no uevent of its own.
+const SETTLE_S: f64 = 60.0;
 /// Seconds per percent assumed until a drop is seen: a fast drain, so the first waits run short.
 const FAST_DRAIN_S: f64 = 60.0;
 
@@ -64,6 +69,11 @@ thread_local! {
     /// the last level change while discharging (when, percent), and the fastest drain seen (s per %)
     static LAST_DROP: Cell<Option<(Instant, u8)>> = const { Cell::new(None) };
     static DRAIN_S: Cell<f64> = const { Cell::new(FAST_DRAIN_S) };
+    /// on a charger: the status last read and since when, the last level change while Charging,
+    /// and the fastest rise seen (s per %)
+    static STATUS: std::cell::RefCell<Option<(Instant, String)>> = const { std::cell::RefCell::new(None) };
+    static LAST_RISE: Cell<Option<(Instant, u8)>> = const { Cell::new(None) };
+    static RISE_S: Cell<f64> = const { Cell::new(FAST_DRAIN_S) };
 }
 
 fn read(path: &str) -> Option<String> {
@@ -110,12 +120,21 @@ fn refresh() {
     let pct = (b.percentage * 100.0).round() as u8;
     if !b.on_battery() {
         plugged_in();
-        // read again soon unless Full: on plug-in the battery often reads Not charging or Unknown first and
-        // turns Charging with no uevent of its own, which once left the bar on the old level for good
-        schedule(Some(if b.status == "Full" { MAX_WAIT_S } else { MIN_WAIT_S }));
+        // read again soon for a while after a status change: on plug-in the battery often reads Not
+        // charging or Unknown first and turns Charging with no uevent of its own, which once left
+        // the bar on the old level for good; then only as often as the level moves
+        let settled = settled_for(&b.status);
+        if b.charging() {
+            track(&LAST_RISE, &RISE_S, pct, true);
+        }
+        schedule(Some(charger_wait(&b.status, settled, RISE_S.with(Cell::get))));
         return;
     }
-    track_drain(pct);
+    // on battery: the charger's status and rise start over at the next plug-in
+    STATUS.with(|s| s.borrow_mut().take());
+    LAST_RISE.with(|l| l.set(None));
+    RISE_S.with(|r| r.set(FAST_DRAIN_S));
+    track(&LAST_DROP, &DRAIN_S, pct, false);
     if let Some(&level) = LEVELS.iter().rev().find(|&&l| pct <= l) {
         warn(pct, level);
     }
@@ -132,17 +151,49 @@ fn schedule(secs: Option<f64>) {
     }
 }
 
-/// Keeps the fastest drain seen this discharge, from the time between level changes.
-fn track_drain(pct: u8) {
+type Last = std::thread::LocalKey<Cell<Option<(Instant, u8)>>>;
+type Rate = std::thread::LocalKey<Cell<f64>>;
+
+/// Keeps the fastest drain (or rise, `up`) seen, from the time between level changes that way.
+fn track(last: &'static Last, rate: &'static Rate, pct: u8, up: bool) {
     let now = Instant::now();
-    match LAST_DROP.with(Cell::get) {
-        Some((at, was)) if pct < was => {
-            let per = now.duration_since(at).as_secs_f64() / f64::from(was - pct);
-            DRAIN_S.with(|d| d.set(d.get().min(per.max(1.0))));
-            LAST_DROP.with(|l| l.set(Some((now, pct))));
+    match last.with(Cell::get) {
+        Some((at, was)) if (up && pct > was) || (!up && pct < was) => {
+            let per = now.duration_since(at).as_secs_f64() / f64::from(was.abs_diff(pct));
+            rate.with(|d| d.set(d.get().min(per.max(1.0))));
+            last.with(|l| l.set(Some((now, pct))));
         }
         Some(_) => {}
-        None => LAST_DROP.with(|l| l.set(Some((now, pct)))),
+        None => last.with(|l| l.set(Some((now, pct)))),
+    }
+}
+
+/// Seconds since the status on a charger last changed (0: it just did).
+fn settled_for(status: &str) -> f64 {
+    STATUS.with(|s| {
+        let mut s = s.borrow_mut();
+        match &*s {
+            Some((at, was)) if was == status => at.elapsed().as_secs_f64(),
+            _ => {
+                *s = Some((Instant::now(), status.to_string()));
+                0.0
+            }
+        }
+    })
+}
+
+/// The next re-read on a charger: soon while a status change settles, then once per percent
+/// while Charging (at the fastest rise seen), else rarely: Full or held at a charge limit, the
+/// level stays put and a change of status or charger comes as a uevent.
+fn charger_wait(status: &str, settled_s: f64, rise_s: f64) -> f64 {
+    if status == "Full" {
+        MAX_WAIT_S
+    } else if settled_s < SETTLE_S {
+        MIN_WAIT_S
+    } else if status == "Charging" {
+        rise_s.clamp(MIN_WAIT_S, MAX_WAIT_S)
+    } else {
+        MAX_WAIT_S
     }
 }
 
@@ -232,4 +283,49 @@ pub fn start() {
         }
     });
     refresh();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charger_reads_soon_only_while_settling() {
+        // right after a plug-in or a status change: soon, whatever it reads (but Full)
+        for status in ["Charging", "Not charging", "Unknown"] {
+            assert_eq!(charger_wait(status, 0.0, FAST_DRAIN_S), MIN_WAIT_S);
+            assert_eq!(charger_wait(status, SETTLE_S - 1.0, FAST_DRAIN_S), MIN_WAIT_S);
+        }
+        assert_eq!(charger_wait("Full", 0.0, FAST_DRAIN_S), MAX_WAIT_S);
+        // settled: Charging about once per percent, within bounds
+        assert_eq!(charger_wait("Charging", SETTLE_S, 45.0), 45.0);
+        assert_eq!(charger_wait("Charging", SETTLE_S, 2.0), MIN_WAIT_S);
+        assert_eq!(charger_wait("Charging", SETTLE_S, 900.0), MAX_WAIT_S);
+        // held at a charge limit, or unknown: the level stays put, uevents bring the rest
+        assert_eq!(charger_wait("Not charging", SETTLE_S, FAST_DRAIN_S), MAX_WAIT_S);
+        assert_eq!(charger_wait("Unknown", 3600.0, FAST_DRAIN_S), MAX_WAIT_S);
+    }
+
+    #[test]
+    fn status_change_restarts_the_settle_window() {
+        assert_eq!(settled_for("Not charging"), 0.0);
+        assert!(settled_for("Not charging") >= 0.0);
+        STATUS.with(|s| s.borrow_mut().as_mut().unwrap().0 -= std::time::Duration::from_secs(90));
+        assert!(settled_for("Not charging") >= 90.0);
+        assert_eq!(settled_for("Charging"), 0.0);
+    }
+
+    #[test]
+    fn tracks_the_fastest_change_each_way() {
+        let now = Instant::now();
+        LAST_RISE.with(|l| l.set(Some((now - std::time::Duration::from_secs(80), 50))));
+        track(&LAST_RISE, &RISE_S, 52, true);
+        assert_eq!(RISE_S.with(Cell::get).round(), 40.0);
+        // a drop doesn't count as a rise
+        track(&LAST_RISE, &RISE_S, 51, true);
+        assert_eq!(LAST_RISE.with(Cell::get).map(|l| l.1), Some(52));
+        LAST_DROP.with(|l| l.set(Some((now - std::time::Duration::from_secs(30), 40))));
+        track(&LAST_DROP, &DRAIN_S, 39, false);
+        assert_eq!(DRAIN_S.with(Cell::get).round(), 30.0);
+    }
 }
