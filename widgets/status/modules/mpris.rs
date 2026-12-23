@@ -97,7 +97,9 @@ fn send_volume(name: String, v: f64) {
 
 /// First string inside a (possibly variant- or array-wrapped) value, truncated.
 fn first_str(v: &dyn RefArg) -> Option<String> {
-    v.as_str().map(|s| s.chars().take(MAX_CHARS).collect()).or_else(|| v.as_iter()?.find_map(first_str))
+    // cut before cleaning: a player sending megabytes costs no full pass
+    let cut = |s: &str| -> String { crate::lib::sanitize::sanitize_display(&s.chars().take(MAX_CHARS).collect::<String>()) };
+    v.as_str().map(cut).or_else(|| v.as_iter()?.find_map(first_str))
 }
 
 /// Applies PlaybackStatus/Metadata present in `props`.
@@ -193,16 +195,22 @@ pub fn start() {
             return;
         }
         // one connection can own several player names
+        let mut matched = false;
         let stale: Vec<String> = PLAYERS.with(|p| {
             let mut p = p.borrow_mut();
             p.iter_mut()
                 .filter(|(_, pl)| pl.owner == *sender)
                 .filter_map(|(name, pl)| {
+                    matched = true;
                     apply(pl, &changed);
                     invalidated.iter().any(|k| k == "PlaybackStatus" || k == "Metadata" || k == "Volume").then(|| name.clone())
                 })
                 .collect()
         });
+        // any session client may send this signal: one from no tracked player changes nothing
+        if !matched {
+            return;
+        }
         for name in stale {
             refresh(name, None);
         }

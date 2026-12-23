@@ -275,12 +275,12 @@ fn refresh_terminal() {
         n.get("focused").bool() == Some(true) || n.get("nodes").arr().iter().chain(n.get("floating_nodes").arr()).any(has_focus)
     }
     fn other(n: &Json) -> bool {
-        let kids: Vec<&Json> = n.get("nodes").arr().iter().chain(n.get("floating_nodes").arr()).collect();
-        if kids.is_empty() {
+        let (tiled, floating) = (n.get("nodes").arr(), n.get("floating_nodes").arr());
+        if tiled.is_empty() && floating.is_empty() {
             let id = n.get("app_id").str().unwrap_or("");
             return n.get("type").str() != Some("workspace") && !TERMINAL_TILED_WITH.iter().any(|p| id.starts_with(p));
         }
-        kids.into_iter().any(other)
+        tiled.iter().chain(floating).any(other)
     }
     if let Some(t) = tree() {
         TERMINAL_FLOATS.with(|f| f.set(focused_ws(&t).is_some_and(other)));
@@ -333,6 +333,32 @@ mod tests {
         assert_eq!(decode(&mut buf), vec![(4, "{}".into()), (0x8000_0000, "[1]".into())]);
         assert_eq!(buf, b"i3-ip");
         assert_eq!(decode(&mut buf), vec![]);
+    }
+
+    /// However the stream is cut into reads, the same messages come out; corrupted ones never panic.
+    #[test]
+    fn framing_survives_any_split_and_corruption() {
+        let msgs = [(0x8000_0003, r#"{"change":"title"}"#), (4, ""), (0x8000_0000, "é[1]")];
+        let whole: Vec<u8> = msgs.iter().flat_map(|(k, b)| encode(*k, b)).collect();
+        let want: Vec<(u32, String)> = msgs.iter().map(|(k, b)| (*k, b.to_string())).collect();
+        for step in 1..=whole.len() {
+            let (mut buf, mut got) = (vec![], vec![]);
+            for c in whole.chunks(step) {
+                buf.extend_from_slice(c);
+                got.extend(decode(&mut buf));
+            }
+            assert_eq!(got, want);
+            assert!(buf.is_empty());
+        }
+        for i in 0..whole.len() {
+            for v in [0, 1, 0x7f, 0xff, b'"', b'\\'] {
+                let mut b = whole.clone();
+                b[i] = v;
+                for (_, body) in decode(&mut b) {
+                    let _ = (change_of(&body), json::parse(&body));
+                }
+            }
+        }
     }
 
     #[test]

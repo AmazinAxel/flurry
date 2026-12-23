@@ -102,19 +102,29 @@ async fn open() -> Option<(OwnedFd, Option<String>)> {
     .flatten()
 }
 
+/// Longest line, and longest reply, taken from a (possibly remote) server.
+const MAX_REPLY: usize = 1 << 20;
+
 async fn read_line(c: &mut Conn) -> Option<String> {
+    // bytes already searched for a newline: each read scans only what it added
+    let mut scanned = 0;
     loop {
-        if let Some(i) = c.buf.iter().position(|&b| b == b'\n') {
+        if let Some(i) = c.buf[scanned..].iter().position(|&b| b == b'\n').map(|i| scanned + i) {
             let line = String::from_utf8_lossy(&c.buf[..i]).into_owned();
             c.buf.drain(..=i);
             return Some(line);
         }
+        scanned = c.buf.len();
+        if scanned > MAX_REPLY {
+            return None;
+        }
+        // before every read: a server that never stops sending can't hold the loop
+        runtime::readable(c.s.as_raw_fd()).await;
         let mut chunk = [0u8; 4096];
         match c.s.read(&mut chunk) {
             Ok(0) => return None,
             Ok(n) => c.buf.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => runtime::readable(c.s.as_raw_fd()).await,
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
             Err(_) => return None,
         }
     }
@@ -133,8 +143,13 @@ async fn connect() -> Option<Conn> {
 }
 
 async fn exchange(c: &mut Conn, cmd: &str) -> Reply {
+    // mpd sends nothing unasked: leftovers would answer this command
+    if !c.buf.is_empty() {
+        return None;
+    }
     c.s.write_all(format!("{cmd}\n").as_bytes()).ok()?;
     let mut lines = vec![];
+    let mut left = MAX_REPLY;
     loop {
         let line = read_line(c).await?;
         if line == "OK" {
@@ -143,6 +158,7 @@ async fn exchange(c: &mut Conn, cmd: &str) -> Reply {
         if line.starts_with("ACK") {
             return Some(Err(line));
         }
+        left = left.checked_sub(line.len() + 1)?;
         lines.push(line);
     }
 }
@@ -180,8 +196,8 @@ pub fn watch() {
                 let file = field(&lines, "file: ");
                 let title = Some(field(&lines, "Title: ")).filter(|t| !t.is_empty()).unwrap_or_else(|| file.rsplit('/').next().unwrap_or_default());
                 is_playing().set(field(&lines, "state: ") == "play");
-                song().set((title.to_string(), field(&lines, "Artist: ").to_string()));
-                volume().set(field(&lines, "volume: ").parse::<f64>().ok().filter(|v| *v >= 0.0).map(|v| v / 100.0));
+                song().set((crate::lib::sanitize::sanitize_display(title), crate::lib::sanitize::sanitize_display(field(&lines, "Artist: "))));
+                volume().set(field(&lines, "volume: ").parse::<f64>().ok().filter(|v| (0.0..=100.0).contains(v)).map(|v| v / 100.0));
                 if !matches!(exchange(&mut c, "idle player mixer").await, Some(Ok(_))) {
                     break;
                 }
@@ -303,5 +319,40 @@ mod tests {
         assert_eq!(parse_host("@mpd"), (None, "@mpd"));
         assert_eq!(parse_host("pw@@mpd"), (Some("pw"), "@mpd"));
         assert_eq!(quote(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+
+    /// `exchange` against a peer that answers with `reply` over and over (once if `once`).
+    fn against(reply: &'static [u8], once: bool) -> Vec<Option<usize>> {
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || while peer.write_all(reply).is_ok() && !once {});
+        let got = Rc::new(Cell::new(None));
+        let g = got.clone();
+        runtime::spawn(async move {
+            let mut c = Conn { s: ours, buf: vec![] };
+            let mut out = vec![];
+            for _ in 0..2 {
+                out.push(exchange(&mut c, "status").await.map(|r| r.unwrap().len()));
+            }
+            g.set(Some(out));
+        });
+        let _wake = runtime::timeout(10_000, || {});
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            runtime::iterate(true);
+            if let Some(v) = got.take() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < end, "exchange never finished");
+        }
+    }
+
+    #[test]
+    fn hostile_server_is_bounded() {
+        assert_eq!(against(b"state: play\nOK\n", true), [Some(1), None]);
+        // endless reply, endless line, answers to commands never sent
+        assert_eq!(against(b"a: b\n", false)[0], None);
+        assert_eq!(against(b"aaaaaaaa", false)[0], None);
+        assert_eq!(against(b"OK\nOK\n", false)[1], None);
     }
 }

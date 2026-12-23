@@ -11,6 +11,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::lib::time::{WallTimer, at_wall};
 use crate::lib::xdg::write_atomic;
 use crate::ui::entry::Secret;
 use crate::ui::runtime::{blocking, spawn};
@@ -18,7 +19,7 @@ use crate::ui::wayland;
 
 const TEXT: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
 /// Offered with secrets: clipboard managers (this history too) skip such selections.
-const SECRET_HINT: &str = "x-kde-passwordManagerHint";
+const SECRET_HINT: &str = wayland::SECRET_HINT;
 /// Entries kept; the oldest go first.
 const CAP: usize = 500;
 /// Bigger selections aren't recorded.
@@ -26,22 +27,22 @@ const MAX_BYTES: usize = 32 << 20;
 /// All entry files together (memory: the runtime dir is a tmpfs); the oldest go first past it.
 const BUDGET: u64 = 64 << 20;
 /// An entry's lifetime, from its last copy.
-const TTL_SECS: u64 = 24 * 3600;
+const TTL_SECS: u64 = 3600;
 
 /// One copy of `data`, wiped once the last offer goes.
-fn offer(mimes: &[&str], data: &[u8]) -> Vec<(String, Arc<Secret>)> {
-    let data = Arc::new(Secret::new(data.to_vec()));
+fn offer(mimes: &[&str], data: Vec<u8>) -> Vec<(String, Arc<wayland::Payload>)> {
+    let data = Arc::new(wayland::Payload::new(Secret::new(data)));
     mimes.iter().map(|m| (m.to_string(), data.clone())).collect()
 }
 
 /// Selections set here list `wayland::OWN_MIME`: the history records them directly instead of
 /// reading them back through a pipe.
-fn set(offers: Vec<(String, Arc<Secret>)>) -> Option<u64> {
+fn set(offers: Vec<(String, Arc<wayland::Payload>)>) -> Option<u64> {
     wayland::set_selection(Arc::new(offers))
 }
 
 pub fn copy(text: &str) {
-    set(offer(&TEXT, text.as_bytes()));
+    set(offer(&TEXT, text.as_bytes().to_vec()));
     record("text/plain", text.as_bytes().to_vec());
 }
 
@@ -78,7 +79,7 @@ pub fn uri(path: &str) -> String {
 
 pub fn copy_uri(path: &str) {
     let data = uri(path) + "\r\n";
-    set(offer(&["text/uri-list"], data.as_bytes()));
+    set(offer(&["text/uri-list"], data.as_bytes().to_vec()));
     record("text/uri-list", data.into_bytes());
 }
 
@@ -89,8 +90,8 @@ pub fn copy_login(user: &str, password: &str) {
 
 /// Never stored in the history; cleared once pasted, or after 15s.
 pub fn copy_sensitive(text: &str) {
-    let mut offers = offer(&TEXT, text.as_bytes());
-    offers.push((SECRET_HINT.into(), Arc::new(Secret::new(b"secret".to_vec()))));
+    let mut offers = offer(&TEXT, text.as_bytes().to_vec());
+    offers.push((SECRET_HINT.into(), Arc::new(wayland::Payload::new(Secret::new(b"secret".to_vec())))));
     if let Some(token) = set(offers) {
         wayland::clear_after_paste(token, SECRET_HINT);
         let _ = crate::ui::runtime::timeout(15_000, move || wayland::clear_selection(token));
@@ -98,7 +99,7 @@ pub fn copy_sensitive(text: &str) {
 }
 
 pub fn copy_png(png: Vec<u8>) {
-    set(offer(&["image/png"], &png));
+    set(offer(&["image/png"], png.clone()));
     record("image/png", png);
 }
 
@@ -107,13 +108,13 @@ pub fn copy_entry(id: u64, mime: &str) {
     let (path, mime) = (entry_file(id, mime), mime.to_string());
     spawn(async move {
         let Some(data) = blocking(move || std::fs::read(path).ok()).await.flatten() else { return };
-        set(stored_offer(&mime, &data));
+        set(stored_offer(&mime, data));
         promote(id);
     });
 }
 
 /// What an entry stored as `mime` is offered as.
-fn stored_offer(mime: &str, data: &[u8]) -> Vec<(String, Arc<Secret>)> {
+fn stored_offer(mime: &str, data: Vec<u8>) -> Vec<(String, Arc<wayland::Payload>)> {
     let mut mimes = if mime.starts_with("image/") { vec![mime] } else { TEXT.to_vec() };
     if mime == "text/uri-list" {
         mimes.insert(0, mime); // paste the ACTUAL file
@@ -172,8 +173,8 @@ thread_local! {
     static PENDING: RefCell<Option<(String, Vec<u8>)>> = const { RefCell::new(None) };
     /// a record task is waiting for its disk turn (it takes PENDING then)
     static QUEUED: Cell<bool> = const { Cell::new(false) };
-    /// the oldest entry's expiry, re-armed whenever the history changes
-    static EXPIRY: RefCell<Option<crate::lib::time::WallTimer>> = const { RefCell::new(None) };
+    /// fires when the oldest entry's TTL ends; none while the history is empty
+    static EXPIRY: RefCell<Option<WallTimer>> = const { RefCell::new(None) };
 }
 
 /// No runtime dir, no history: there is no private tmpfs to keep it in.
@@ -264,7 +265,7 @@ pub fn history() -> Vec<Entry> {
 }
 
 fn changed() {
-    schedule_expiry();
+    arm_expiry();
     if let Some(f) = ON_CHANGE.with(|c| c.borrow().clone()) {
         f();
     }
@@ -274,7 +275,8 @@ fn preview(mime: &str, data: &[u8]) -> Option<String> {
     if mime.starts_with("image/") {
         return crate::ui::image::dims(data).map(|(w, h)| format!("{w}x{h}"));
     }
-    let text = String::from_utf8_lossy(&data[..data.len().min(4096)]).split_whitespace().collect::<Vec<_>>().join(" ");
+    // the index line is shown: hidden characters (bidi overrides, zero-width) dropped like any untrusted text
+    let text = crate::lib::sanitize::sanitize_display(&String::from_utf8_lossy(&data[..data.len().min(4096)])).split_whitespace().collect::<Vec<_>>().join(" ");
     match text.char_indices().nth(100) {
         Some((i, _)) => Some(format!("{}…", &text[..i])),
         None => (!text.is_empty()).then_some(text),
@@ -368,9 +370,9 @@ fn next_expiry(h: &[Entry]) -> Option<u64> {
 /// One wall-clock timer for the oldest entry, replacing the last: no wakeups while nothing can
 /// expire, and time asleep counts (a clock change runs it early: `expire` finds nothing and sets
 /// it again).
-fn schedule_expiry() {
+fn arm_expiry() {
     let at = with_history(|h| next_expiry(h));
-    let timer = at.and_then(|at| crate::lib::time::at_wall(at, expire));
+    let timer = at.and_then(|at| at_wall(at, expire));
     EXPIRY.with(|e| *e.borrow_mut() = timer);
 }
 
@@ -383,8 +385,8 @@ fn expire() {
             let gone = take_expired(h, now());
             (!gone.is_empty()).then(|| (format_index(h), gone))
         });
-        // nothing due (an early run, or none yet): only the timer is set again
-        let Some((index, gone)) = update else { return schedule_expiry() };
+        // nothing due (the clock was set, or the start): only the timer is set again
+        let Some((index, gone)) = update else { return arm_expiry() };
         changed();
         if write_index(index).await {
             blocking(move || {
@@ -546,6 +548,17 @@ mod tests {
         assert_eq!(take_expired(&mut h, at).iter().map(|e| e.id).collect::<Vec<_>>(), [2]);
         // no history: no timer
         assert_eq!(next_expiry(&[]), None);
+    }
+
+    #[test]
+    fn expiry_is_armed_only_with_entries() {
+        let armed = || EXPIRY.with(|e| e.borrow().is_some());
+        HISTORY.with(|h| *h.borrow_mut() = Some(vec![Entry { id: 1, mime: "text/plain".into(), len: 1, added: now(), preview: "x".into() }]));
+        arm_expiry();
+        assert!(armed());
+        with_history(Vec::clear);
+        arm_expiry();
+        assert!(!armed());
     }
 
     #[test]

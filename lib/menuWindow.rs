@@ -93,6 +93,7 @@ pub fn menu_window() -> Rc<Win> {
     watch_in(&w, &crate::lib::audio::speakers(), STATUS);
     watch_in(&w, &crate::lib::audio::default_name(), STATUS);
     watch_in(&w, &crate::lib::brightness::brightness(), STATUS);
+    watch_in(&w, &crate::lib::privacy::captures(), STATUS);
     watch_in(&w, &crate::widgets::status::quicksettings::sound::selected(), STATUS);
     watch_in(&w, &crate::lib::bluetooth::bt(), &["status", "bluetooth"]);
     watch_in(&w, &bluetooth::order(), &["bluetooth"]);

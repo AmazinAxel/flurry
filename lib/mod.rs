@@ -22,9 +22,11 @@ pub mod notifySend;
 pub mod outTransition;
 pub mod pam;
 pub mod pipewire;
+pub mod privacy;
 pub mod process;
 pub mod random;
 pub mod reminders;
+pub mod sanitize;
 pub mod scrollStep;
 // shared with the Servo helper's sandboxes (std + libc only)
 pub mod searchDialog;

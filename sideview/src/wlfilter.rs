@@ -8,12 +8,19 @@
 // Only the registry is understood: wl_display.get_registry requests name the registry objects;
 // their global events are dropped unless allowed (and their global_remove with them), and a bind
 // of any name not announced as allowed ends the connection. Everything else is relayed as is,
-// message by message, with its file descriptors.
+// message by message, with its file descriptors. Besides, layer-shell (the web process is the
+// panel) is held to the panel's one overlay surface (`Filter`, counted across connections), its
+// keyboard exclusive only while flurry says focused, every surface to the panel's bounds (viewport
+// destinations, buffer sizes, subsurface positions; no cursor or drag icon surfaces), and a
+// connection's unrelayed bytes and descriptors are capped.
 // std + libc only: flurry's Cargo.toml tests it (CI can't build Servo).
 
-use std::collections::{HashSet, VecDeque};
+use std::cell::Cell;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::rc::Rc;
 
 /// What the panel, Servo's GL (Mesa's EGL/Vulkan WSI) and the page clipboard (wl_data_device:
 /// focus-gated, unlike data-control) use.
@@ -24,7 +31,6 @@ pub const ALLOWED: &[&str] = &[
     "wl_seat",
     "wl_output",
     "wl_data_device_manager",
-    "xdg_wm_base",
     "zwlr_layer_shell_v1",
     "wp_viewporter",
     "wp_fractional_scale_manager_v1",
@@ -43,12 +49,71 @@ const MAX_FDS_PER_SEND: usize = 28;
 const MAX_FDS_RECV: usize = 253;
 /// A side isn't read while this much waits to go to the other.
 const BACKLOG: usize = 4 << 20;
+/// Bytes read per round before they are framed (one recv can bring 64 KiB more).
+const MAX_INBUF: usize = 1 << 20;
+/// Asked of one recvmsg.
+const RECV: usize = 65536;
+/// Descriptors waiting to be relayed: far beyond any legitimate client's (each costs one of our
+/// fds, and the broker has a limit); more ends the connection.
+const MAX_QUEUED_FDS: usize = 512;
 
 const WL_DISPLAY: u32 = 1;
 const GET_REGISTRY: u16 = 1;
 const BIND: u16 = 0;
 const GLOBAL: u16 = 0;
 const GLOBAL_REMOVE: u16 = 1;
+/// Ids from here on are the compositor's to give out.
+const SERVER_IDS: u32 = 0xff00_0000;
+const LS_GET_LAYER_SURFACE: u16 = 0;
+const LSURF_SET_SIZE: u16 = 0;
+const LSURF_SET_ANCHOR: u16 = 1;
+const LSURF_SET_EXCLUSIVE_ZONE: u16 = 2;
+const LSURF_SET_MARGIN: u16 = 3;
+const LSURF_SET_KEYBOARD_INTERACTIVITY: u16 = 4;
+const LSURF_SET_EXCLUSIVE_EDGE: u16 = 9;
+/// The panel's geometry (main.rs `map`): a right-edge strip, full height minus the margins, at most the wide width
+/// (lib/style.rs SIDEVIEW_WIDE). Anything else could cover the screen with a fake prompt while holding the keyboard.
+const ANCHOR: u32 = 1 | 2 | 8; // top | bottom | right
+const MARGIN: [u32; 4] = [5, 0, 5, 0]; // top, right, bottom, left
+const MAX_WIDTH: u32 = 700;
+const LSURF_GET_POPUP: u16 = 5;
+const LSURF_SET_LAYER: u16 = 8;
+/// What main.rs asks for: the overlay layer, namespace "sideview".
+const LAYER: u32 = 3;
+const NAMESPACE: &str = "sideview";
+/// keyboard_interactivity values
+const KB_EXCLUSIVE: u32 = 1;
+const KB_ON_DEMAND: u32 = 2;
+/// main.rs BORDER: the page's subsurface sits this far into the border surface
+const BORDER: i32 = 3;
+/// The height cap while no output has announced a mode.
+const DEFAULT_MAX_HEIGHT: u32 = 4320;
+
+// requests and events of the objects whose geometry is checked
+const COMPOSITOR_CREATE_SURFACE: u16 = 0;
+const SURFACE_ATTACH: u16 = 1;
+const SURFACE_COMMIT: u16 = 6;
+const SURFACE_SET_BUFFER_TRANSFORM: u16 = 7;
+const SURFACE_SET_BUFFER_SCALE: u16 = 8;
+const SURFACE_OFFSET: u16 = 10;
+const SUBCOMPOSITOR_GET_SUBSURFACE: u16 = 1;
+const SUBSURFACE_SET_POSITION: u16 = 1;
+const VIEWPORTER_GET_VIEWPORT: u16 = 1;
+const VIEWPORT_SET_SOURCE: u16 = 1;
+const VIEWPORT_SET_DESTINATION: u16 = 2;
+const SEAT_GET_POINTER: u16 = 0;
+const POINTER_SET_CURSOR: u16 = 0;
+const DDM_GET_DATA_DEVICE: u16 = 1;
+const DATA_DEVICE_START_DRAG: u16 = 0;
+const SHM_CREATE_POOL: u16 = 0;
+const SHM_POOL_CREATE_BUFFER: u16 = 0;
+const DMABUF_CREATE_PARAMS: u16 = 1;
+const PARAMS_CREATE_IMMED: u16 = 3;
+const DRM_CREATE_BUFFER: u16 = 1;
+const DRM_CREATE_PLANAR_BUFFER: u16 = 2;
+const DRM_CREATE_PRIME_BUFFER: u16 = 3;
+const SINGLE_PIXEL_CREATE: u16 = 1;
+const OUTPUT_MODE: u16 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -62,10 +127,25 @@ fn word(msg: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_ne_bytes(msg.get(at..at + 4)?.try_into().ok()?))
 }
 
+fn int(msg: &[u8], at: usize) -> Option<i32> {
+    word(msg, at).map(|w| w as i32)
+}
+
 /// (object, opcode, size) of the message at the start of `buf`; None if its header isn't all in.
 fn header(buf: &[u8]) -> Option<(u32, u16, usize)> {
     let (obj, op) = (word(buf, 0)?, word(buf, 4)?);
     Some((obj, (op & 0xffff) as u16, (op >> 16) as usize))
+}
+
+/// A whole message from its words.
+fn message(obj: u32, op: u16, args: &[u32]) -> Vec<u8> {
+    let size = 8 + 4 * args.len();
+    let mut m = obj.to_ne_bytes().to_vec();
+    m.extend_from_slice(&(((size as u32) << 16) | op as u32).to_ne_bytes());
+    for a in args {
+        m.extend_from_slice(&a.to_ne_bytes());
+    }
+    m
 }
 
 /// A wl_registry.global event's (name, interface).
@@ -81,42 +161,463 @@ fn global(msg: &[u8]) -> Option<(u32, &str)> {
     Some((name, std::str::from_utf8(text).ok()?))
 }
 
-/// One connection's view of the registry.
+/// A string argument at `at`: (text, offset after it).
+fn string(msg: &[u8], at: usize) -> Option<(&str, usize)> {
+    let len = word(msg, at)? as usize;
+    let bytes = msg.get(at + 4..at + 4 + len)?;
+    let (nul, text) = bytes.split_last()?;
+    if *nul != 0 {
+        return None;
+    }
+    Some((std::str::from_utf8(text).ok()?, at + 4 + len.div_ceil(4) * 4))
+}
+
+/// What every connection of one broker shares: the panel's one layer surface is counted across
+/// them (a second connection gets no second one), and the keyboard is the panel's to hold
+/// (exclusive) only while flurry says it is focused (the broker reads that off flurry's
+/// "focus true|false" lines to the web process).
+#[derive(Default)]
+pub struct Shared {
+    pub focused: Cell<bool>,
+    layer_surfaces: Cell<usize>,
+}
+
+/// The kinds of object the filter follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Registry,
+    LayerShell,
+    LayerSurface,
+    Compositor,
+    Surface,
+    Subcompositor,
+    Subsurface,
+    Viewporter,
+    Viewport,
+    Seat,
+    Pointer,
+    DataDeviceManager,
+    DataDevice,
+    Output,
+    Shm,
+    ShmPool,
+    Dmabuf,
+    DmabufParams,
+    Drm,
+    SinglePixel,
+}
+
+/// Whether `op` destroys an object of this kind (every destructor of the protocols followed here: a
+/// missed one would leave the kind on an id the client then reuses for something else).
+fn destroys(kind: Kind, op: u16) -> bool {
+    use Kind::*;
+    let destructor = match kind {
+        Registry | Drm => return false,
+        Surface | Subcompositor | Subsurface | Viewporter | Viewport | Output | Dmabuf | DmabufParams | SinglePixel => 0,
+        LayerShell | Pointer | Shm | ShmPool => 1,
+        Compositor | DataDeviceManager | DataDevice => 2,
+        Seat => 3,
+        LayerSurface => 7,
+    };
+    op == destructor
+}
+
+fn bound_kind(iface: &str) -> Option<Kind> {
+    Some(match iface {
+        "zwlr_layer_shell_v1" => Kind::LayerShell,
+        "wl_compositor" => Kind::Compositor,
+        "wl_subcompositor" => Kind::Subcompositor,
+        "wp_viewporter" => Kind::Viewporter,
+        "wl_seat" => Kind::Seat,
+        "wl_data_device_manager" => Kind::DataDeviceManager,
+        "wl_output" => Kind::Output,
+        "wl_shm" => Kind::Shm,
+        "zwp_linux_dmabuf_v1" => Kind::Dmabuf,
+        "wl_drm" => Kind::Drm,
+        "wp_single_pixel_buffer_manager_v1" => Kind::SinglePixel,
+        _ => return None,
+    })
+}
+
+/// What a surface was last given (the state its next commit applies).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attached {
+    Null,
+    /// a buffer of known size, in buffer px
+    Sized(u32, u32),
+    /// one from a source the filter doesn't follow
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+struct SurfaceState {
+    buffer: Attached,
+    scale: u32,
+    transform: u32,
+    viewport: Option<u32>,
+    /// the viewport's destination, or its source's size (none set: -1)
+    dest: Option<(u32, u32)>,
+    source: Option<(u32, u32)>,
+    /// has been a subsurface, or the parent of one
+    child: bool,
+    parent: bool,
+}
+
+impl Default for SurfaceState {
+    fn default() -> Self {
+        Self { buffer: Attached::Null, scale: 1, transform: 0, viewport: None, dest: None, source: None, child: false, parent: false }
+    }
+}
+
+impl SurfaceState {
+    /// The surface size (logical px) its next commit gives; None if it can't be known.
+    fn size(&self) -> Option<(u32, u32)> {
+        if let Some(d) = self.dest.or(self.source) {
+            return Some(d);
+        }
+        match self.buffer {
+            Attached::Null => Some((0, 0)),
+            Attached::Unknown => None,
+            Attached::Sized(w, h) => {
+                let (w, h) = if self.transform % 2 == 1 { (h, w) } else { (w, h) };
+                Some((w.div_ceil(self.scale), h.div_ceil(self.scale)))
+            }
+        }
+    }
+}
+
+struct LayerState {
+    id: u32,
+    surface: u32,
+    keyboard: u32,
+}
+
+/// One connection's view of the registry, and of what bounds the panel on screen: layer-shell
+/// (one overlay surface, on main.rs's layer and namespace, counted across connections, its
+/// keyboard exclusive only while flurry says focused) and every surface's size (no wider than the
+/// panel, no taller than the tallest output; subsurfaces at most the border inset in, no cursor
+/// or drag icon surfaces: main.rs sets none).
 #[derive(Default)]
 pub struct Filter {
-    registries: HashSet<u32>,
-    /// global names announced to the client (all allowed ones)
-    allowed: HashSet<u32>,
+    shared: Rc<Shared>,
+    /// global names announced to the client (allowed ones), with their interfaces
+    allowed: HashMap<u32, String>,
     logged: HashSet<String>,
+    objects: HashMap<u32, Kind>,
+    surfaces: HashMap<u32, SurfaceState>,
+    /// viewport -> its surface
+    viewports: HashMap<u32, u32>,
+    /// wl_buffer -> its size (a new buffer on a reused id replaces it)
+    buffers: HashMap<u32, (u32, u32)>,
+    /// the longest side of any output mode seen
+    tallest: u32,
+    layer: Option<LayerState>,
+}
+
+impl Drop for Filter {
+    fn drop(&mut self) {
+        if self.layer.is_some() {
+            self.shared.layer_surfaces.set(self.shared.layer_surfaces.get().saturating_sub(1));
+        }
+    }
 }
 
 impl Filter {
-    /// A whole request from the client.
-    pub fn request(&mut self, msg: &[u8]) -> Verdict {
-        let Some((obj, op, _)) = header(msg) else { return Verdict::Kill };
-        if obj == WL_DISPLAY && op == GET_REGISTRY {
-            let Some(id) = word(msg, 8) else { return Verdict::Kill };
-            self.registries.insert(id);
-        } else if self.registries.contains(&obj) && op == BIND {
-            match word(msg, 8) {
-                Some(name) if self.allowed.contains(&name) => {}
-                _ => return Verdict::Kill,
+    pub fn new(shared: Rc<Shared>) -> Self {
+        let mut f = Self::default();
+        f.shared = shared;
+        f
+    }
+
+    fn max_height(&self) -> u32 {
+        if self.tallest == 0 { DEFAULT_MAX_HEIGHT } else { self.tallest }
+    }
+
+    fn drop_layer(&mut self) {
+        if self.layer.take().is_some() {
+            self.shared.layer_surfaces.set(self.shared.layer_surfaces.get().saturating_sub(1));
+        }
+    }
+
+    /// Follows the object the request makes (its new id at `at`); None on a violation: an id still
+    /// in use, or the compositor's to give.
+    fn track(&mut self, msg: &[u8], at: usize, kind: Kind) -> Option<u32> {
+        let id = new_id(msg, at).filter(|&id| id < SERVER_IDS)?;
+        match self.objects.entry(id) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(e) => {
+                e.insert(kind);
+                Some(id)
             }
         }
+    }
+
+    /// The client's destroy request: the compositor frees the id right then, so it is let go here
+    /// and never on delete_id, which comes later: the client may have reused the id by then
+    /// (libwayland's server allows it), and the new object would go unwatched.
+    fn forget(&mut self, id: u32, kind: Kind) {
+        self.objects.remove(&id);
+        match kind {
+            Kind::Surface => {
+                self.surfaces.remove(&id);
+            }
+            Kind::Viewport => {
+                if let Some(s) = self.viewports.remove(&id).and_then(|s| self.surfaces.get_mut(&s)).filter(|s| s.viewport == Some(id)) {
+                    (s.viewport, s.dest, s.source) = (None, None, None);
+                }
+            }
+            Kind::LayerSurface => self.drop_layer(),
+            _ => {}
+        }
+    }
+
+    /// Whether `surface`'s next commit keeps it within the panel's bounds.
+    fn commit_ok(&self, surface: u32) -> bool {
+        let Some(s) = self.surfaces.get(&surface) else { return true };
+        matches!(s.size(), Some((w, h)) if w <= MAX_WIDTH && h <= self.max_height())
+    }
+
+    /// A whole request from the client (rewritten in place where it is tamed).
+    pub fn request(&mut self, msg: &mut [u8]) -> Verdict {
+        let Some((obj, op, _)) = header(msg) else { return Verdict::Kill };
+        if obj == WL_DISPLAY && op == GET_REGISTRY {
+            return if self.track(msg, 8, Kind::Registry).is_some() { Verdict::Forward } else { Verdict::Kill };
+        }
+        let Some(&kind) = self.objects.get(&obj) else {
+            // a buffer's, region's, callback's...: nothing to check
+            return Verdict::Forward;
+        };
+        if destroys(kind, op) {
+            self.forget(obj, kind);
+            return Verdict::Forward;
+        }
+        match (kind, op) {
+            (Kind::Registry, BIND) => {
+                // name, interface, version, new id
+                let Some(name) = word(msg, 8) else { return Verdict::Kill };
+                let Some(iface) = self.allowed.get(&name) else { return Verdict::Kill };
+                let Some((asked, at)) = string(msg, 12) else { return Verdict::Kill };
+                if asked != iface {
+                    return Verdict::Kill;
+                }
+                if let Some(k) = bound_kind(iface)
+                    && self.track(msg, at + 4, k).is_none()
+                {
+                    return Verdict::Kill;
+                }
+            }
+            // get_layer_surface(new id, surface, output, layer, namespace)
+            (Kind::LayerShell, LS_GET_LAYER_SURFACE) => {
+                let (Some(surface), Some(layer), Some((ns, _))) = (word(msg, 12), word(msg, 20), string(msg, 24)) else {
+                    return Verdict::Kill;
+                };
+                if layer != LAYER || ns != NAMESPACE || self.shared.layer_surfaces.get() > 0 {
+                    eprintln!("flurry-sideview: the web process asked for a second or foreign layer surface");
+                    return Verdict::Kill;
+                }
+                let Some(id) = self.track(msg, 8, Kind::LayerSurface) else { return Verdict::Kill };
+                self.shared.layer_surfaces.set(self.shared.layer_surfaces.get() + 1);
+                self.layer = Some(LayerState { id, surface, keyboard: 0 });
+            }
+            (Kind::LayerShell, _) => return Verdict::Kill,
+            (Kind::LayerSurface, op) => match op {
+                // set_layer: the panel never moves
+                LSURF_GET_POPUP | LSURF_SET_LAYER | LSURF_SET_EXCLUSIVE_EDGE => return Verdict::Kill,
+                // set_size(width, height): height 0 = stretch between the anchors
+                LSURF_SET_SIZE if !matches!((word(msg, 8), word(msg, 12)), (Some(w), Some(0)) if w <= MAX_WIDTH) => {
+                    return Verdict::Kill;
+                }
+                LSURF_SET_ANCHOR if word(msg, 8) != Some(ANCHOR) => return Verdict::Kill,
+                // -1 (ignore others' zones) or a zone no wider than the panel
+                LSURF_SET_EXCLUSIVE_ZONE if !matches!(int(msg, 8), Some(z) if z == -1 || (0..=MAX_WIDTH as i32).contains(&z)) => {
+                    return Verdict::Kill;
+                }
+                LSURF_SET_MARGIN if (0..4).any(|i| word(msg, 8 + 4 * i) != Some(MARGIN[i])) => return Verdict::Kill,
+                LSURF_SET_KEYBOARD_INTERACTIVITY => {
+                    let Some(mut k) = word(msg, 8).filter(|&k| k <= 2) else { return Verdict::Kill };
+                    // exclusive only while flurry says focused: else on demand (a click away)
+                    if k == KB_EXCLUSIVE && !self.shared.focused.get() {
+                        k = KB_ON_DEMAND;
+                        msg[8..12].copy_from_slice(&k.to_ne_bytes());
+                    }
+                    if let Some(l) = self.layer.as_mut().filter(|l| l.id == obj) {
+                        l.keyboard = k;
+                    }
+                }
+                _ => {}
+            },
+            (Kind::Compositor, COMPOSITOR_CREATE_SURFACE) => {
+                let Some(id) = self.track(msg, 8, Kind::Surface) else { return Verdict::Kill };
+                self.surfaces.insert(id, SurfaceState::default());
+            }
+            (Kind::Surface, op) => {
+                let tallest = self.max_height();
+                match op {
+                    SURFACE_ATTACH => {
+                        // (buffer, x, y): an offset would move the surface off its place
+                        let (Some(buffer), Some(0), Some(0)) = (word(msg, 8), word(msg, 12), word(msg, 16)) else { return Verdict::Kill };
+                        let attached = match buffer {
+                            0 => Attached::Null,
+                            b => self.buffers.get(&b).map_or(Attached::Unknown, |&(w, h)| Attached::Sized(w, h)),
+                        };
+                        if let Some(s) = self.surfaces.get_mut(&obj) {
+                            s.buffer = attached;
+                        }
+                    }
+                    SURFACE_OFFSET if (word(msg, 8), word(msg, 12)) != (Some(0), Some(0)) => return Verdict::Kill,
+                    SURFACE_SET_BUFFER_TRANSFORM => {
+                        let Some(t) = word(msg, 8) else { return Verdict::Kill };
+                        if let Some(s) = self.surfaces.get_mut(&obj) {
+                            s.transform = t;
+                        }
+                    }
+                    SURFACE_SET_BUFFER_SCALE => {
+                        let Some(scale) = int(msg, 8).filter(|&s| s >= 1) else { return Verdict::Kill };
+                        if let Some(s) = self.surfaces.get_mut(&obj) {
+                            s.scale = scale as u32;
+                        }
+                    }
+                    SURFACE_COMMIT if !self.commit_ok(obj) => {
+                        let size = self.surfaces.get(&obj).and_then(SurfaceState::size);
+                        eprintln!("flurry-sideview: the web process committed a surface of {size:?} (at most {MAX_WIDTH} x {tallest})");
+                        return Verdict::Kill;
+                    }
+                    _ => {}
+                }
+            }
+            (Kind::Subcompositor, SUBCOMPOSITOR_GET_SUBSURFACE) => {
+                // (new id, surface, parent): one level only, as nested insets would add up past the strip
+                let (Some(surface), Some(parent)) = (word(msg, 12), word(msg, 16)) else { return Verdict::Kill };
+                if self.surfaces.get(&surface).is_none_or(|s| s.parent) || self.surfaces.get(&parent).is_none_or(|s| s.child) || self.track(msg, 8, Kind::Subsurface).is_none() {
+                    return Verdict::Kill;
+                }
+                if let Some(s) = self.surfaces.get_mut(&surface) {
+                    s.child = true;
+                }
+                if let Some(s) = self.surfaces.get_mut(&parent) {
+                    s.parent = true;
+                }
+            }
+            // the page's subsurface sits the border inset in: anywhere else could reach past the strip
+            (Kind::Subsurface, SUBSURFACE_SET_POSITION) => {
+                let inset = 0..=BORDER;
+                if !matches!((int(msg, 8), int(msg, 12)), (Some(x), Some(y)) if inset.contains(&x) && inset.contains(&y)) {
+                    return Verdict::Kill;
+                }
+            }
+            (Kind::Viewporter, VIEWPORTER_GET_VIEWPORT) => {
+                let (Some(surface), Some(id)) = (word(msg, 12), self.track(msg, 8, Kind::Viewport)) else { return Verdict::Kill };
+                self.viewports.insert(id, surface);
+                if let Some(s) = self.surfaces.get_mut(&surface) {
+                    s.viewport = Some(id);
+                }
+            }
+            (Kind::Viewport, op) => {
+                let surface = self.viewports.get(&obj).copied();
+                let tallest = self.max_height();
+                let state = surface.and_then(|s| self.surfaces.get_mut(&s)).filter(|s| s.viewport == Some(obj));
+                match op {
+                    // (x, y, width, height) in 24.8 fixed, all -1 to unset: without a destination,
+                    // the surface takes the source's size
+                    VIEWPORT_SET_SOURCE => {
+                        let (Some(w), Some(h)) = (int(msg, 16), int(msg, 20)) else { return Verdict::Kill };
+                        if let Some(s) = state {
+                            s.source = (w > 0 && h > 0).then(|| ((w as u32).div_ceil(256), (h as u32).div_ceil(256)));
+                        }
+                    }
+                    VIEWPORT_SET_DESTINATION => {
+                        let (Some(w), Some(h)) = (int(msg, 8), int(msg, 12)) else { return Verdict::Kill };
+                        let dest = match (w, h) {
+                            (-1, -1) => None,
+                            (w, h) if w > 0 && h > 0 && w as u32 <= MAX_WIDTH && h as u32 <= tallest => Some((w as u32, h as u32)),
+                            _ => {
+                                eprintln!("flurry-sideview: the web process asked for a {w} x {h} viewport");
+                                return Verdict::Kill;
+                            }
+                        };
+                        if let Some(s) = state {
+                            s.dest = dest;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (Kind::Seat, SEAT_GET_POINTER) => {
+                if self.track(msg, 8, Kind::Pointer).is_none() {
+                    return Verdict::Kill;
+                }
+            }
+            // set_cursor(serial, surface, x, y): main.rs only ever hides it (a cursor surface
+            // has no size bound: a full-screen one could fake a prompt)
+            (Kind::Pointer, POINTER_SET_CURSOR) if word(msg, 12) != Some(0) => return Verdict::Kill,
+            (Kind::DataDeviceManager, DDM_GET_DATA_DEVICE) => {
+                if self.track(msg, 8, Kind::DataDevice).is_none() {
+                    return Verdict::Kill;
+                }
+            }
+            // start_drag(source, origin, icon, serial): a drag icon is another unbounded surface
+            (Kind::DataDevice, DATA_DEVICE_START_DRAG) if word(msg, 16) != Some(0) => return Verdict::Kill,
+            (Kind::Shm, SHM_CREATE_POOL) => {
+                if self.track(msg, 8, Kind::ShmPool).is_none() {
+                    return Verdict::Kill;
+                }
+            }
+            // create_buffer(new id, offset, width, height, stride, format)
+            (Kind::ShmPool, SHM_POOL_CREATE_BUFFER) => {
+                let (Some(id), Some(w), Some(h)) = (new_id(msg, 8), word(msg, 16), word(msg, 20)) else { return Verdict::Kill };
+                self.buffers.insert(id, (w, h));
+            }
+            (Kind::Dmabuf, DMABUF_CREATE_PARAMS) => {
+                if self.track(msg, 8, Kind::DmabufParams).is_none() {
+                    return Verdict::Kill;
+                }
+            }
+            // (its plain create gives a buffer of unknown size: fine under a viewport destination)
+            (Kind::DmabufParams, PARAMS_CREATE_IMMED) => {
+                let (Some(id), Some(w), Some(h)) = (new_id(msg, 8), word(msg, 12), word(msg, 16)) else { return Verdict::Kill };
+                self.buffers.insert(id, (w, h));
+            }
+            // (id, name, width, height, ...); the prime one's fd takes no bytes
+            (Kind::Drm, DRM_CREATE_BUFFER | DRM_CREATE_PLANAR_BUFFER) => {
+                let (Some(id), Some(w), Some(h)) = (new_id(msg, 8), word(msg, 16), word(msg, 20)) else { return Verdict::Kill };
+                self.buffers.insert(id, (w, h));
+            }
+            (Kind::Drm, DRM_CREATE_PRIME_BUFFER) => {
+                let (Some(id), Some(w), Some(h)) = (new_id(msg, 8), word(msg, 12), word(msg, 16)) else { return Verdict::Kill };
+                self.buffers.insert(id, (w, h));
+            }
+            (Kind::SinglePixel, SINGLE_PIXEL_CREATE) => {
+                let Some(id) = new_id(msg, 8) else { return Verdict::Kill };
+                self.buffers.insert(id, (1, 1));
+            }
+            _ => {}
+        }
         Verdict::Forward
+    }
+
+    /// flurry took the focus away: a layer surface still holding the keyboard exclusively gets
+    /// on_demand and a commit, as if the client had sent them. None: nothing to send; Err: its
+    /// pending state wouldn't pass that commit (the connection ends).
+    pub fn unfocus(&mut self) -> Result<Option<Vec<u8>>, ()> {
+        let Some(l) = self.layer.as_ref().filter(|l| l.keyboard == KB_EXCLUSIVE) else { return Ok(None) };
+        let (id, surface) = (l.id, l.surface);
+        if !self.commit_ok(surface) {
+            return Err(());
+        }
+        if let Some(l) = self.layer.as_mut() {
+            l.keyboard = KB_ON_DEMAND;
+        }
+        Ok(Some([message(id, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]), message(surface, SURFACE_COMMIT, &[])].concat()))
     }
 
     /// A whole event from the compositor.
     pub fn event(&mut self, msg: &[u8]) -> Verdict {
         let Some((obj, op, _)) = header(msg) else { return Verdict::Kill };
-        if !self.registries.contains(&obj) {
-            return Verdict::Forward;
-        }
-        match op {
-            GLOBAL => {
+        match (self.objects.get(&obj).copied(), op) {
+            (Some(Kind::Registry), GLOBAL) => {
                 let Some((name, iface)) = global(msg) else { return Verdict::Kill };
                 if ALLOWED.contains(&iface) {
-                    self.allowed.insert(name);
+                    self.allowed.insert(name, iface.to_string());
                     return Verdict::Forward;
                 }
                 if self.logged.insert(iface.to_string()) {
@@ -124,14 +625,26 @@ impl Filter {
                 }
                 Verdict::Drop
             }
-            GLOBAL_REMOVE => match word(msg, 8) {
-                Some(name) if self.allowed.remove(&name) => Verdict::Forward,
+            (Some(Kind::Registry), GLOBAL_REMOVE) => match word(msg, 8) {
+                Some(name) if self.allowed.remove(&name).is_some() => Verdict::Forward,
                 Some(_) => Verdict::Drop,
                 None => Verdict::Kill,
             },
+            // mode(flags, width, height, refresh): physical px, at least the logical size
+            (Some(Kind::Output), OUTPUT_MODE) => {
+                if let (Some(w), Some(h)) = (word(msg, 12), word(msg, 16)) {
+                    self.tallest = self.tallest.max(w.max(h));
+                }
+                Verdict::Forward
+            }
             _ => Verdict::Forward,
         }
     }
+}
+
+/// A new_id argument (never 0).
+fn new_id(msg: &[u8], at: usize) -> Option<u32> {
+    word(msg, at).filter(|&id| id != 0)
 }
 
 /// Reads what `fd` has (bytes onto `buf`, descriptors onto `fds`); Ok(false) at its end.
@@ -140,18 +653,21 @@ fn recv(fd: RawFd, buf: &mut Vec<u8>, fds: &mut VecDeque<OwnedFd>) -> std::io::R
         match recv_one(fd, buf, fds)? {
             None => return Ok(true),
             Some(0) => return Ok(false),
+            // a round's worth: the rest waits for the next poll, after framing (BACKLOG)
+            Some(_) if buf.len() >= MAX_INBUF || fds.len() > MAX_QUEUED_FDS => return Ok(true),
             Some(_) => {}
         }
     }
 }
 
 /// One recvmsg: Some(bytes read, 0 at the end), None if there was nothing.
-fn recv_one(fd: RawFd, buf: &mut Vec<u8>, fds: &mut VecDeque<OwnedFd>) -> std::io::Result<Option<usize>> {
-    let mut data = [0u8; 65536];
+pub fn recv_one(fd: RawFd, buf: &mut Vec<u8>, fds: &mut VecDeque<OwnedFd>) -> std::io::Result<Option<usize>> {
+    // straight into the buffer's spare room: nothing zeroed or copied per read
+    buf.reserve(RECV);
     // u64s: aligned for cmsghdr
     let mut cmsg = [0u64; (MAX_FDS_RECV * 4 + 64) / 8];
     loop {
-        let mut iov = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+        let mut iov = libc::iovec { iov_base: buf.spare_capacity_mut().as_mut_ptr().cast(), iov_len: RECV };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
@@ -183,13 +699,14 @@ fn recv_one(fd: RawFd, buf: &mut Vec<u8>, fds: &mut VecDeque<OwnedFd>) -> std::i
         if msg.msg_flags & libc::MSG_CTRUNC != 0 {
             return Err(std::io::Error::from(ErrorKind::InvalidData));
         }
-        buf.extend_from_slice(&data[..n as usize]);
+        // the kernel wrote n (at most RECV) bytes there
+        unsafe { buf.set_len(buf.len() + n as usize) };
         return Ok(Some(n as usize));
     }
 }
 
 /// Sends `bytes` (some of them) with `fds`; Ok(None) if the socket is full.
-fn send(fd: RawFd, bytes: &[u8], fds: &[RawFd]) -> std::io::Result<Option<usize>> {
+pub fn send(fd: RawFd, bytes: &[u8], fds: &[RawFd]) -> std::io::Result<Option<usize>> {
     let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut _, iov_len: bytes.len() };
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -236,7 +753,7 @@ struct Dir {
 
 impl Dir {
     /// Moves the whole messages in `inbuf` out, as `judge` says; false on a violation.
-    fn frame(&mut self, mut judge: impl FnMut(&[u8]) -> Verdict) -> bool {
+    fn frame(&mut self, mut judge: impl FnMut(&mut [u8]) -> Verdict) -> bool {
         let mut at = 0;
         while let Some((_, _, size)) = header(&self.inbuf[at..]) {
             if size < 8 || size % 4 != 0 {
@@ -245,7 +762,7 @@ impl Dir {
             if self.inbuf.len() - at < size {
                 break;
             }
-            let msg = &self.inbuf[at..at + size];
+            let msg = &mut self.inbuf[at..at + size];
             match judge(msg) {
                 Verdict::Forward => {
                     self.out.extend_from_slice(msg);
@@ -305,15 +822,34 @@ pub struct Conn {
 }
 
 impl Conn {
-    pub fn new(client: OwnedFd, server: OwnedFd) -> Self {
-        Self { client, server, up: Dir::default(), down: Dir::default(), filter: Filter::default() }
+    pub fn new(client: OwnedFd, server: OwnedFd, shared: Rc<Shared>) -> Self {
+        Self { client, server, up: Dir::default(), down: Dir::default(), filter: Filter::new(shared) }
+    }
+
+    /// flurry took the focus away (`Filter::unfocus`); false: the connection ends.
+    pub fn unfocus(&mut self) -> bool {
+        match self.filter.unfocus() {
+            Ok(Some(msgs)) => {
+                let mut at = 0;
+                while let Some((_, _, size)) = header(&msgs[at..]) {
+                    self.up.lens.push_back(size);
+                    at += size;
+                }
+                self.up.out.extend_from_slice(&msgs);
+                true
+            }
+            Ok(None) => true,
+            Err(()) => false,
+        }
     }
 
     /// What to wait on: (client events, server events).
     pub fn interest(&self) -> (libc::pollfd, libc::pollfd) {
+        // nothing to wait for: no fd at all, as poll reports a hangup whatever is asked (a spin)
+        let pfd = |fd: &OwnedFd, events: i16| libc::pollfd { fd: if events == 0 { -1 } else { fd.as_raw_fd() }, events, revents: 0 };
         let ev = |reading: bool, writing: bool| (if reading { libc::POLLIN } else { 0 }) | (if writing { libc::POLLOUT } else { 0 });
-        let c = libc::pollfd { fd: self.client.as_raw_fd(), events: ev(!self.up.eof && self.up.out.len() < BACKLOG, !self.down.out.is_empty()), revents: 0 };
-        let s = libc::pollfd { fd: self.server.as_raw_fd(), events: ev(!self.down.eof && self.down.out.len() < BACKLOG, !self.up.out.is_empty()), revents: 0 };
+        let c = pfd(&self.client, ev(!self.up.eof && self.up.out.len() < BACKLOG, !self.down.out.is_empty()));
+        let s = pfd(&self.server, ev(!self.down.eof && self.down.out.len() < BACKLOG, !self.up.out.is_empty()));
         (c, s)
     }
 
@@ -326,6 +862,9 @@ impl Conn {
                 match recv(from.as_raw_fd(), &mut dir.inbuf, &mut dir.fds) {
                     Ok(open) => dir.eof = !open,
                     Err(_) => return false,
+                }
+                if dir.fds.len() > MAX_QUEUED_FDS {
+                    return false;
                 }
             }
             let ok = if is_request { dir.frame(|m| filter.request(m)) } else { dir.frame(|m| filter.event(m)) };
@@ -379,10 +918,50 @@ mod tests {
         msg(reg, BIND, &args)
     }
 
+    /// Requests and events at random (over few ids, so they meet): never a panic, bytes in order.
+    #[test]
+    fn hostile_messages() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 8) as usize % n
+        };
+        let mut killed = 0;
+        for _ in 0..4000 {
+            let mut f = Filter::default();
+            assert_eq!(f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2])), Verdict::Forward);
+            for (i, iface) in ALLOWED.iter().enumerate() {
+                assert_eq!(f.event(&global_ev(2, i as u32, iface)), Verdict::Forward);
+                assert_eq!(f.request(&mut bind_req(2, i as u32, iface, 3 + i as u32)), Verdict::Forward);
+            }
+            let mut dir = Dir::default();
+            for _ in 0..60 {
+                let args: Vec<u32> = (0..random(8)).map(|_| [0, 1, 2, 3, u32::MAX, 0x7fff_ffff, 1 << 31, 20 + random(12) as u32][random(8)]).collect();
+                let m = msg(1 + random(32) as u32, random(11) as u16, &args);
+                f.event(&m);
+                dir.inbuf.extend(&m);
+                // cut or changed on the way, now and then
+                if random(60) == 0 {
+                    let at = random(dir.inbuf.len());
+                    dir.inbuf[at] = random(256) as u8;
+                }
+                if !dir.frame(|m| f.request(m)) {
+                    killed += 1;
+                    break;
+                }
+                assert_eq!(dir.lens.iter().sum::<usize>(), dir.out.len());
+            }
+            let _ = f.unfocus();
+        }
+        assert!(killed > 0);
+    }
+
     #[test]
     fn filters_the_registry() {
         let mut f = Filter::default();
-        assert_eq!(f.request(&msg(WL_DISPLAY, GET_REGISTRY, &[2])), Verdict::Forward);
+        assert_eq!(f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2])), Verdict::Forward);
         assert_eq!(f.event(&global_ev(2, 1, "wl_compositor")), Verdict::Forward);
         assert_eq!(f.event(&global_ev(2, 2, "zwp_virtual_keyboard_manager_v1")), Verdict::Drop);
         assert_eq!(f.event(&global_ev(2, 3, "zwlr_data_control_manager_v1")), Verdict::Drop);
@@ -390,16 +969,16 @@ mod tests {
         assert_eq!(f.event(&global_ev(2, 5, "zwlr_layer_shell_v1")), Verdict::Forward);
         // another object's opcode 0 is no global
         assert_eq!(f.event(&msg(9, 0, &[1, 2])), Verdict::Forward);
-        assert_eq!(f.request(&bind_req(2, 1, "wl_compositor", 10)), Verdict::Forward);
+        assert_eq!(f.request(&mut bind_req(2, 1, "wl_compositor", 10)), Verdict::Forward);
         // a hidden global, whether its name was seen or guessed: the end
-        assert_eq!(f.request(&bind_req(2, 2, "zwp_virtual_keyboard_manager_v1", 11)), Verdict::Kill);
-        assert_eq!(f.request(&bind_req(2, 77, "wl_seat", 11)), Verdict::Kill);
+        assert_eq!(f.request(&mut bind_req(2, 2, "zwp_virtual_keyboard_manager_v1", 11)), Verdict::Kill);
+        assert_eq!(f.request(&mut bind_req(2, 77, "wl_seat", 11)), Verdict::Kill);
         // a removal: forwarded only for what the client saw, which can't be bound after
         assert_eq!(f.event(&msg(2, GLOBAL_REMOVE, &[3])), Verdict::Drop);
         assert_eq!(f.event(&msg(2, GLOBAL_REMOVE, &[5])), Verdict::Forward);
-        assert_eq!(f.request(&bind_req(2, 5, "zwlr_layer_shell_v1", 12)), Verdict::Kill);
+        assert_eq!(f.request(&mut bind_req(2, 5, "zwlr_layer_shell_v1", 12)), Verdict::Kill);
         // a second registry is filtered the same
-        assert_eq!(f.request(&msg(WL_DISPLAY, GET_REGISTRY, &[20])), Verdict::Forward);
+        assert_eq!(f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[20])), Verdict::Forward);
         assert_eq!(f.event(&global_ev(20, 6, "zwlr_virtual_pointer_manager_v1")), Verdict::Drop);
         // malformed globals end it
         let mut bad = global_ev(2, 8, "wl_shm");
@@ -408,6 +987,261 @@ mod tests {
         bad[4..8].copy_from_slice(&size.to_ne_bytes());
         assert_eq!(f.event(&bad), Verdict::Kill);
         assert_eq!(f.event(&msg(2, GLOBAL, &[8, 100, 0])), Verdict::Kill);
+    }
+
+    fn get_layer_surface(shell: u32, id: u32, layer: u32, ns: &str) -> Vec<u8> {
+        let mut args = vec![id, 20, 0, layer];
+        args.extend(string_args(ns));
+        msg(shell, LS_GET_LAYER_SURFACE, &args)
+    }
+
+    #[test]
+    fn one_panel_layer_surface() {
+        let setup = || {
+            let mut f = Filter::default();
+            f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2]));
+            f.event(&global_ev(2, 5, "zwlr_layer_shell_v1"));
+            assert_eq!(f.request(&mut bind_req(2, 5, "zwlr_layer_shell_v1", 10)), Verdict::Forward);
+            f
+        };
+        let mut f = setup();
+        // a bind naming another interface than the global's
+        assert_eq!(f.request(&mut bind_req(2, 5, "wl_seat", 11)), Verdict::Kill);
+        for (layer, ns) in [(2, "sideview"), (3, "prompt")] {
+            assert_eq!(setup().request(&mut get_layer_surface(10, 30, layer, ns)), Verdict::Kill);
+        }
+        assert_eq!(f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
+        assert_eq!(f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[1])), Verdict::Forward);
+        assert_eq!(f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[7])), Verdict::Kill);
+        assert_eq!(setup_with_surface(&mut setup()).request(&mut msg(30, LSURF_SET_LAYER, &[0])), Verdict::Kill);
+        // a second one while the first lives: the end
+        assert_eq!(setup_with_surface(&mut setup()).request(&mut get_layer_surface(10, 31, LAYER, NAMESPACE)), Verdict::Kill);
+        // destroyed, a new one is fine (before its delete_id too)
+        assert_eq!(f.request(&mut msg(30, 7, &[])), Verdict::Forward);
+        assert_eq!(f.request(&mut get_layer_surface(10, 31, LAYER, NAMESPACE)), Verdict::Forward);
+        // an id destroyed and reused is no longer the layer shell
+        assert_eq!(f.request(&mut msg(10, 1, &[])), Verdict::Forward);
+        assert_eq!(f.request(&mut get_layer_surface(10, 32, 0, "x")), Verdict::Forward);
+
+        fn setup_with_surface(f: &mut Filter) -> &mut Filter {
+            assert_eq!(f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
+            f
+        }
+    }
+
+    #[test]
+    fn panel_geometry_only() {
+        let with_surface = || {
+            let mut f = Filter::default();
+            f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2]));
+            f.event(&global_ev(2, 5, "zwlr_layer_shell_v1"));
+            assert_eq!(f.request(&mut bind_req(2, 5, "zwlr_layer_shell_v1", 10)), Verdict::Forward);
+            assert_eq!(f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
+            f
+        };
+        let mut f = with_surface();
+        // what main.rs sends, at both widths
+        for mut m in [
+            msg(30, LSURF_SET_ANCHOR, &[ANCHOR]),
+            msg(30, LSURF_SET_MARGIN, &MARGIN),
+            msg(30, LSURF_SET_SIZE, &[400, 0]),
+            msg(30, LSURF_SET_SIZE, &[700, 0]),
+            msg(30, LSURF_SET_EXCLUSIVE_ZONE, &[700]),
+            msg(30, LSURF_SET_EXCLUSIVE_ZONE, &[-1i32 as u32]),
+            msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[1]),
+        ] {
+            assert_eq!(f.request(&mut m), Verdict::Forward);
+        }
+        // a full-screen cover, a wider strip, another edge, no margin, a huge zone, an exclusive edge
+        for mut m in [
+            msg(30, LSURF_SET_ANCHOR, &[1 | 2 | 4 | 8]),
+            msg(30, LSURF_SET_SIZE, &[701, 0]),
+            msg(30, LSURF_SET_SIZE, &[400, 300]),
+            msg(30, LSURF_SET_ANCHOR, &[1 | 2 | 4]),
+            msg(30, LSURF_SET_MARGIN, &[0, 0, 0, 0]),
+            msg(30, LSURF_SET_EXCLUSIVE_ZONE, &[5000]),
+            msg(30, LSURF_SET_EXCLUSIVE_EDGE, &[8]),
+        ] {
+            assert_eq!(with_surface().request(&mut m), Verdict::Kill);
+        }
+    }
+
+    /// A filter with every global bound: compositor 3, subcompositor 4, viewporter 5, seat 6,
+    /// data device manager 7, shm 8, output 9, layer shell 10, dmabuf 11.
+    fn bound(shared: Rc<Shared>) -> Filter {
+        let mut f = Filter::new(shared);
+        f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2]));
+        let ifaces = ["wl_compositor", "wl_subcompositor", "wp_viewporter", "wl_seat", "wl_data_device_manager", "wl_shm", "wl_output", "zwlr_layer_shell_v1", "zwp_linux_dmabuf_v1"];
+        for (i, iface) in ifaces.iter().enumerate() {
+            let (name, id) = (i as u32 + 1, i as u32 + 3);
+            f.event(&global_ev(2, name, iface));
+            assert_eq!(f.request(&mut bind_req(2, name, iface, id)), Verdict::Forward);
+        }
+        f
+    }
+
+    #[test]
+    fn surface_geometry_is_bounded() {
+        let mut f = bound(Rc::default());
+        // what main.rs does: border 20 (on the layer surface), content 21 a subsurface BORDER in
+        for mut m in [
+            msg(3, COMPOSITOR_CREATE_SURFACE, &[20]),
+            msg(3, COMPOSITOR_CREATE_SURFACE, &[21]),
+            msg(4, SUBCOMPOSITOR_GET_SUBSURFACE, &[22, 21, 20]),
+            msg(22, SUBSURFACE_SET_POSITION, &[3, 3]),
+            msg(5, VIEWPORTER_GET_VIEWPORT, &[23, 20]),
+            msg(5, VIEWPORTER_GET_VIEWPORT, &[24, 21]),
+            msg(23, VIEWPORT_SET_DESTINATION, &[700, 1400]),
+            msg(24, VIEWPORT_SET_DESTINATION, &[697, 1394]),
+            msg(20, SURFACE_SET_BUFFER_SCALE, &[2]),
+            msg(20, SURFACE_COMMIT, &[]),
+            msg(6, SEAT_GET_POINTER, &[25]),
+            msg(25, POINTER_SET_CURSOR, &[1, 0, 0, 0]),
+            msg(7, DDM_GET_DATA_DEVICE, &[26, 6]),
+            msg(26, DATA_DEVICE_START_DRAG, &[0, 20, 0, 1]),
+        ] {
+            assert_eq!(f.request(&mut m), Verdict::Forward);
+        }
+        // with no output mode seen, 4320 tall at most
+        assert_eq!(f.request(&mut msg(23, VIEWPORT_SET_DESTINATION, &[700, 4320])), Verdict::Forward);
+        for mut m in [
+            msg(22, SUBSURFACE_SET_POSITION, &[-500i32 as u32, 0]),
+            msg(22, SUBSURFACE_SET_POSITION, &[0, 4]),
+            msg(23, VIEWPORT_SET_DESTINATION, &[701, 100]),
+            msg(23, VIEWPORT_SET_DESTINATION, &[700, 4321]),
+            msg(20, SURFACE_SET_BUFFER_SCALE, &[0]),
+            msg(20, SURFACE_SET_BUFFER_SCALE, &[-1i32 as u32]),
+            msg(20, SURFACE_OFFSET, &[-10i32 as u32, 0]),
+            msg(25, POINTER_SET_CURSOR, &[1, 21, 0, 0]),
+            msg(26, DATA_DEVICE_START_DRAG, &[0, 20, 21, 1]),
+        ] {
+            let mut f = bound(Rc::default());
+            for mut setup in [
+                msg(3, COMPOSITOR_CREATE_SURFACE, &[20]),
+                msg(3, COMPOSITOR_CREATE_SURFACE, &[21]),
+                msg(4, SUBCOMPOSITOR_GET_SUBSURFACE, &[22, 21, 20]),
+                msg(5, VIEWPORTER_GET_VIEWPORT, &[23, 20]),
+                msg(6, SEAT_GET_POINTER, &[25]),
+                msg(7, DDM_GET_DATA_DEVICE, &[26, 6]),
+            ] {
+                f.request(&mut setup);
+            }
+            assert_eq!(f.request(&mut m), Verdict::Kill, "{m:?}");
+        }
+        // the tallest output's mode caps the height
+        let mut f = bound(Rc::default());
+        assert_eq!(f.event(&msg(9, OUTPUT_MODE, &[1, 2560, 1440, 60000])), Verdict::Forward);
+        f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
+        f.request(&mut msg(5, VIEWPORTER_GET_VIEWPORT, &[23, 20]));
+        assert_eq!(f.request(&mut msg(23, VIEWPORT_SET_DESTINATION, &[700, 2560])), Verdict::Forward);
+        assert_eq!(f.request(&mut msg(23, VIEWPORT_SET_DESTINATION, &[700, 2561])), Verdict::Kill);
+    }
+
+    #[test]
+    fn buffers_without_a_viewport_are_bounded() {
+        let mut f = bound(Rc::default());
+        f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
+        f.request(&mut msg(8, SHM_CREATE_POOL, &[30, 1 << 24]));
+        f.request(&mut msg(30, SHM_POOL_CREATE_BUFFER, &[31, 0, 1400, 2000, 5600, 0]));
+        f.request(&mut msg(30, SHM_POOL_CREATE_BUFFER, &[32, 0, 1402, 2000, 5608, 0]));
+        // 1400 px at scale 2 is the panel's 700
+        f.request(&mut msg(20, SURFACE_ATTACH, &[31, 0, 0]));
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Kill);
+        f.request(&mut msg(20, SURFACE_SET_BUFFER_SCALE, &[2]));
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Forward);
+        f.request(&mut msg(20, SURFACE_ATTACH, &[32, 0, 0]));
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Kill);
+        // a viewport destination sets the size whatever the buffer
+        f.request(&mut msg(5, VIEWPORTER_GET_VIEWPORT, &[23, 20]));
+        f.request(&mut msg(23, VIEWPORT_SET_DESTINATION, &[400, 1000]));
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Forward);
+        // gone, the buffer counts again
+        f.request(&mut msg(23, 0, &[]));
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Kill);
+        // dmabuf; buffers of unknown size (a plain params create's too) only under a destination
+        let mut f = bound(Rc::default());
+        f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
+        f.request(&mut msg(11, DMABUF_CREATE_PARAMS, &[40]));
+        f.request(&mut msg(40, PARAMS_CREATE_IMMED, &[41, 3000, 100, 0, 0]));
+        f.request(&mut msg(40, PARAMS_CREATE_IMMED, &[43, 600, 100, 0, 0]));
+        f.request(&mut msg(20, SURFACE_ATTACH, &[43, 0, 0]));
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Forward);
+        f.request(&mut msg(20, SURFACE_ATTACH, &[41, 0, 0]));
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Kill);
+        f.request(&mut msg(20, SURFACE_ATTACH, &[99, 0, 0]));
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Kill);
+        assert_eq!(f.request(&mut msg(20, SURFACE_ATTACH, &[0, 5, 0])), Verdict::Kill);
+    }
+
+    #[test]
+    fn reused_ids_stay_watched() {
+        // an untracked object (a region) at 30 destroyed, 30 reused at once: its delete_id, coming
+        // after, must not untrack the new layer surface
+        let shared: Rc<Shared> = Rc::default();
+        let mut f = bound(shared.clone());
+        f.request(&mut msg(3, 1, &[30]));
+        f.request(&mut msg(30, 0, &[]));
+        assert_eq!(f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
+        assert_eq!(f.event(&msg(WL_DISPLAY, 1, &[30])), Verdict::Forward);
+        assert_eq!(shared.layer_surfaces.get(), 1);
+        assert_eq!(f.request(&mut msg(30, LSURF_SET_ANCHOR, &[15])), Verdict::Kill);
+        // a new object on an id in use, or on the compositor's
+        assert_eq!(f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[30])), Verdict::Kill);
+        assert_eq!(f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[SERVER_IDS])), Verdict::Kill);
+    }
+
+    #[test]
+    fn subsurfaces_dont_nest() {
+        let mut f = bound(Rc::default());
+        for id in 20..=23 {
+            f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[id]));
+        }
+        assert_eq!(f.request(&mut msg(4, SUBCOMPOSITOR_GET_SUBSURFACE, &[30, 21, 20])), Verdict::Forward);
+        assert_eq!(f.request(&mut msg(4, SUBCOMPOSITOR_GET_SUBSURFACE, &[31, 22, 20])), Verdict::Forward);
+        assert_eq!(f.request(&mut msg(4, SUBCOMPOSITOR_GET_SUBSURFACE, &[32, 23, 21])), Verdict::Kill);
+        assert_eq!(f.request(&mut msg(4, SUBCOMPOSITOR_GET_SUBSURFACE, &[32, 20, 23])), Verdict::Kill);
+    }
+
+    #[test]
+    fn exclusive_keyboard_only_while_focused() {
+        let shared: Rc<Shared> = Rc::default();
+        let mut f = bound(shared.clone());
+        f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
+        assert_eq!(f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
+        // unfocused: exclusive becomes on demand
+        let mut m = msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]);
+        assert_eq!(f.request(&mut m), Verdict::Forward);
+        assert_eq!(m, msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]));
+        assert_eq!(f.unfocus(), Ok(None));
+        shared.focused.set(true);
+        let mut m = msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]);
+        assert_eq!(f.request(&mut m), Verdict::Forward);
+        assert_eq!(m, msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]));
+        // focus gone while it holds it: the filter takes it back, with a commit
+        shared.focused.set(false);
+        assert_eq!(f.unfocus(), Ok(Some([msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]), msg(20, SURFACE_COMMIT, &[])].concat())));
+        assert_eq!(f.unfocus(), Ok(None));
+        // ...unless that commit would show a bad pending state
+        shared.focused.set(true);
+        f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]));
+        f.request(&mut msg(20, SURFACE_ATTACH, &[99, 0, 0]));
+        shared.focused.set(false);
+        assert_eq!(f.unfocus(), Err(()));
+    }
+
+    #[test]
+    fn one_layer_surface_across_connections() {
+        let shared: Rc<Shared> = Rc::default();
+        let mut a = bound(shared.clone());
+        assert_eq!(a.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
+        let mut b = bound(shared.clone());
+        assert_eq!(b.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Kill);
+        // the first connection gone, its surface with it
+        drop(a);
+        let mut c = bound(shared.clone());
+        assert_eq!(c.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
+        assert_eq!(c.request(&mut msg(30, 7, &[])), Verdict::Forward);
+        assert_eq!(shared.layer_surfaces.get(), 0);
     }
 
     #[test]
@@ -456,7 +1290,7 @@ mod tests {
     fn relays_with_descriptors() {
         let (client, proxy_c) = UnixStream::pair().unwrap();
         let (proxy_s, server) = UnixStream::pair().unwrap();
-        let mut conn = Conn::new(proxy_c.into(), proxy_s.into());
+        let mut conn = Conn::new(proxy_c.into(), proxy_s.into(), Rc::default());
         // the client asks for the registry and sends a request with an fd, split over two writes
         let get = msg(WL_DISPLAY, GET_REGISTRY, &[2]);
         let with_fd = msg(5, 3, &[64]);
@@ -483,7 +1317,7 @@ mod tests {
     fn many_descriptors_never_trail_their_message() {
         let (client, proxy_c) = UnixStream::pair().unwrap();
         let (proxy_s, server) = UnixStream::pair().unwrap();
-        let mut conn = Conn::new(proxy_c.into(), proxy_s.into());
+        let mut conn = Conn::new(proxy_c.into(), proxy_s.into(), Rc::default());
         // two batches of 28 (two client flushes), one fd per message, read by one pump
         let fds: Vec<OwnedFd> = (0..56).map(|_| memfd()).collect();
         let one = msg(5, 3, &[1]);
@@ -515,7 +1349,7 @@ mod tests {
         let (client, proxy_c) = UnixStream::pair().unwrap();
         let (proxy_s, server) = UnixStream::pair().unwrap();
         let hangup = proxy_s.as_raw_fd();
-        let mut conn = Conn::new(proxy_c.into(), proxy_s.into());
+        let mut conn = Conn::new(proxy_c.into(), proxy_s.into(), Rc::default());
         // a protocol error, then the compositor hangs up: the client still reads the error
         let error = msg(WL_DISPLAY, 0, &[3, 1, 0]);
         send(server.as_raw_fd(), &error, &[]).unwrap();
@@ -528,7 +1362,7 @@ mod tests {
         // a bad size ends it
         let (client, proxy_c) = UnixStream::pair().unwrap();
         let (proxy_s, _server) = UnixStream::pair().unwrap();
-        let mut conn = Conn::new(proxy_c.into(), proxy_s.into());
+        let mut conn = Conn::new(proxy_c.into(), proxy_s.into(), Rc::default());
         send(client.as_raw_fd(), &[1, 0, 0, 0, 0, 0, 6, 0], &[]).unwrap();
         assert!(!conn.pump());
     }

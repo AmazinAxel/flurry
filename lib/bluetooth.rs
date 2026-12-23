@@ -88,7 +88,7 @@ fn set_device(d: &mut Device, p: &PropMap) {
         d.address = v;
     }
     if let Some(v) = prop_str(p, "Alias") {
-        d.alias = v;
+        d.alias = crate::lib::sanitize::sanitize_display(&v);
     }
     if let Some(v) = prop_str(p, "Icon") {
         d.icon = v;
@@ -127,6 +127,11 @@ fn apply(path: &str, iface: &str, p: &PropMap) {
             }
         }
         "org.bluez.Device1" | "org.bluez.Battery1" => {
+            // discovery floods RSSI-only changes: no device clone for those
+            const KEYS: [&str; 8] = ["Address", "Alias", "Icon", "Adapter", "Paired", "Trusted", "Connected", "Percentage"];
+            if !KEYS.iter().any(|k| p.contains_key(*k)) && bt().with(|b| b.devices.iter().any(|d| d.path == path)) {
+                return;
+            }
             let cur = bt().with(|b| b.devices.iter().find(|d| d.path == path).cloned());
             let mut d = match &cur {
                 Some(d) => d.clone(),

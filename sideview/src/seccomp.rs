@@ -12,9 +12,9 @@ use std::os::fd::{FromRawFd, OwnedFd};
 /// What else a sandbox refuses, beyond the common list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Profile {
-    /// Claude Code (Node/Bun: libuv may use io_uring, falls back on its own)
+    /// Claude Code
     Tool,
-    /// web content and media decoders: no io_uring either
+    /// web content and media decoders
     Untrusted,
 }
 
@@ -31,6 +31,18 @@ const RET_K: u16 = 0x06; // BPF_RET | BPF_K
 const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 const OFF_ARG0: u32 = 16;
+const OFF_ARG1: u32 = 24;
+
+/// Newer than libc's list; the same number on every architecture.
+const SYS_OPEN_TREE_ATTR: libc::c_long = 467;
+
+/// personality() flags refused: READ_IMPLIES_EXEC, ADDR_NO_RANDOMIZE (the 0xffffffff query, which
+/// has every bit, is let through first)
+const PERSONALITY_BAD: u32 = 0x0040_0000 | 0x0004_0000;
+const TIOCLINUX: u32 = 0x541c;
+/// line discipline changes (a kernel attack surface) and console redirection
+const TIOCSETD: u32 = 0x5423;
+const TIOCCONS: u32 = 0x541d;
 
 #[cfg(target_arch = "x86_64")]
 const NATIVE_ARCH: Option<u32> = Some(0xc000_003e); // AUDIT_ARCH_X86_64
@@ -72,6 +84,7 @@ fn common() -> Vec<libc::c_long> {
         libc::SYS_fsmount,
         libc::SYS_fspick,
         libc::SYS_mount_setattr,
+        SYS_OPEN_TREE_ATTR,
         libc::SYS_kexec_load,
         libc::SYS_kexec_file_load,
         libc::SYS_init_module,
@@ -94,9 +107,17 @@ fn common() -> Vec<libc::c_long> {
         libc::SYS_adjtimex,
         libc::SYS_sethostname,
         libc::SYS_setdomainname,
+        libc::SYS_fanotify_init,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_kcmp,
+        libc::SYS_memfd_secret,
+        // a favorite of kernel exploits; libuv (Claude Code) falls back to epoll without it
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
     ];
     #[cfg(target_arch = "x86_64")]
-    v.extend([libc::SYS_iopl, libc::SYS_ioperm, libc::SYS_uselib]);
+    v.extend([libc::SYS_iopl, libc::SYS_ioperm, libc::SYS_uselib, libc::SYS_modify_ldt]);
     v
 }
 
@@ -111,9 +132,7 @@ pub fn program(profile: Profile) -> Vec<libc::sock_filter> {
         return vec![ins(RET_K, 0, 0, RET_ALLOW)];
     };
     let mut rules: Vec<(libc::c_long, u32)> = common().into_iter().map(|nr| (nr, errno(libc::EPERM))).collect();
-    if profile == Profile::Untrusted {
-        rules.extend([libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register].map(|nr| (nr, errno(libc::EPERM))));
-    }
+    let _ = profile; // both refuse the same since io_uring went into the common list
     // glibc's pthread_create and posix_spawn fall back to clone() on ENOSYS (not on EPERM), whose
     // flags a filter can read (clone3's sit behind a pointer)
     rules.push((libc::SYS_clone3, errno(libc::ENOSYS)));
@@ -121,16 +140,45 @@ pub fn program(profile: Profile) -> Vec<libc::sock_filter> {
     let mut p = vec![ins(LD_W_ABS, 0, 0, OFF_ARCH), ins(JEQ_K, 1, 0, arch), ins(RET_K, 0, 0, errno(libc::EPERM)), ins(LD_W_ABS, 0, 0, OFF_NR)];
     #[cfg(target_arch = "x86_64")]
     p.extend([ins(JGE_K, 0, 1, 0x4000_0000), ins(RET_K, 0, 0, errno(libc::EPERM))]); // x32
-    for (nr, ret) in rules {
-        p.extend([ins(JEQ_K, 0, 1, nr as u32), ins(RET_K, 0, 0, ret)]);
-    }
+    // syscalls refused by argument: each block decides its syscall alone. First, ioctl ahead of all:
+    // the kernel skips the filter for syscalls it always allows, but runs it for these (the GPU's ioctls)
     p.extend([
-        ins(JEQ_K, 0, 3, libc::SYS_clone as u32),
+        // ioctl: no typing into, poking, re-disciplining or redirecting the console to a terminal it was handed
+        ins(JEQ_K, 0, 7, libc::SYS_ioctl as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG1),
+        ins(JEQ_K, 4, 0, libc::TIOCSTI as u32),
+        ins(JEQ_K, 3, 0, TIOCLINUX),
+        ins(JEQ_K, 2, 0, TIOCSETD),
+        ins(JEQ_K, 1, 0, TIOCCONS),
+        ins(RET_K, 0, 0, RET_ALLOW),
+        ins(RET_K, 0, 0, errno(libc::EPERM)),
+        // socket: local, IP and netlink (address lookups) only; with the host's network, the rest is
+        // Bluetooth to paired devices and rarely used kernel code (AF_ALG, vsock...)
+        ins(JEQ_K, 0, 7, libc::SYS_socket as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG0),
+        ins(JEQ_K, 4, 0, libc::AF_UNIX as u32),
+        ins(JEQ_K, 3, 0, libc::AF_INET as u32),
+        ins(JEQ_K, 2, 0, libc::AF_INET6 as u32),
+        ins(JEQ_K, 1, 0, libc::AF_NETLINK as u32),
+        ins(RET_K, 0, 0, errno(libc::EAFNOSUPPORT)),
+        ins(RET_K, 0, 0, RET_ALLOW),
+        ins(JEQ_K, 0, 4, libc::SYS_clone as u32),
         ins(LD_W_ABS, 0, 0, OFF_ARG0),
         ins(JSET_K, 0, 1, CLONE_NS),
         ins(RET_K, 0, 0, errno(libc::EPERM)),
         ins(RET_K, 0, 0, RET_ALLOW),
+        // personality: no executable heap/stack, no ASLR off (queries and PER_LINUX stay fine)
+        ins(JEQ_K, 0, 5, libc::SYS_personality as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG0),
+        ins(JEQ_K, 2, 0, 0xffff_ffff),
+        ins(JSET_K, 0, 1, PERSONALITY_BAD),
+        ins(RET_K, 0, 0, errno(libc::EPERM)),
+        ins(RET_K, 0, 0, RET_ALLOW),
     ]);
+    for (nr, ret) in rules {
+        p.extend([ins(JEQ_K, 0, 1, nr as u32), ins(RET_K, 0, 0, ret)]);
+    }
+    p.push(ins(RET_K, 0, 0, RET_ALLOW));
     p
 }
 
@@ -184,7 +232,7 @@ mod tests {
         for profile in [Profile::Tool, Profile::Untrusted] {
             let p = program(profile);
             assert!(p.len() < u16::MAX as usize);
-            assert!(p.iter().all(|i| i.jt <= 3 && i.jf <= 3));
+            assert!(p.iter().all(|i| i.jt <= 7 && i.jf <= 7));
             assert_eq!(p.last().unwrap().k, RET_ALLOW);
         }
     }
@@ -226,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn io_uring_only_for_untrusted() {
+    fn refuses_io_uring() {
         fn try_uring() -> i32 {
             let mut params = [0u8; 120];
             let r = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, params.as_mut_ptr()) };
@@ -236,9 +284,46 @@ mod tests {
             if errno_now() == libc::EPERM { 1 } else { 2 }
         }
         assert_eq!(under_filter(Profile::Untrusted, try_uring), 1);
-        // allowed by the filter (the kernel itself may still refuse it: not EPERM from us, or EPERM
-        // from a sysctl, so only the untrusted case is checked strictly)
-        let _ = under_filter(Profile::Tool, try_uring);
+        assert_eq!(under_filter(Profile::Tool, try_uring), 1);
+    }
+
+    #[test]
+    fn refuses_by_argument() {
+        let code = under_filter(Profile::Untrusted, || unsafe {
+            if libc::syscall(libc::SYS_personality, 0xffff_ffffu64) == -1 {
+                return 1;
+            }
+            if libc::syscall(libc::SYS_personality, 0x0040_0000u64) != -1 || errno_now() != libc::EPERM {
+                return 2;
+            }
+            if libc::syscall(libc::SYS_ioctl, 0, libc::TIOCSTI, c"x".as_ptr()) != -1 || errno_now() != libc::EPERM {
+                return 3;
+            }
+            if libc::syscall(libc::SYS_kcmp, 0, 0, 0, 0, 0) != -1 || errno_now() != libc::EPERM {
+                return 4;
+            }
+            for req in [TIOCSETD, TIOCCONS] {
+                if libc::syscall(libc::SYS_ioctl, 0, req as u64, 0) != -1 || errno_now() != libc::EPERM {
+                    return 6;
+                }
+            }
+            // other ioctls pass the filter (ENOTTY/EBADF from the kernel, not EPERM)
+            if libc::syscall(libc::SYS_ioctl, -1, libc::FIONREAD, 0) != -1 || errno_now() == libc::EPERM {
+                return 5;
+            }
+            for family in [libc::AF_BLUETOOTH, libc::AF_ALG, libc::AF_VSOCK] {
+                if libc::socket(family, libc::SOCK_SEQPACKET, 0) != -1 || errno_now() != libc::EAFNOSUPPORT {
+                    return 7;
+                }
+            }
+            for family in [libc::AF_UNIX, libc::AF_INET] {
+                if libc::socket(family, libc::SOCK_STREAM, 0) < 0 {
+                    return 8;
+                }
+            }
+            0
+        });
+        assert_eq!(code, 0);
     }
 
     #[test]

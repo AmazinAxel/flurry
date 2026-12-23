@@ -156,7 +156,15 @@ impl P<'_> {
             return None;
         }
         self.i += 1;
-        let mut out = Vec::new();
+        // the common escape-free string: one slice, validated once
+        let run = self.s[self.i..].iter().position(|&c| c == b'"' || c == b'\\')?;
+        if self.s[self.i + run] == b'"' {
+            let s = std::str::from_utf8(&self.s[self.i..self.i + run]).ok()?.to_owned();
+            self.i += run + 1;
+            return Some(s);
+        }
+        let mut out = self.s[self.i..self.i + run].to_vec();
+        self.i += run;
         while let Some(&c) = self.s.get(self.i) {
             self.i += 1;
             match c {
@@ -233,6 +241,18 @@ mod tests {
         assert_eq!(parse(r#""\ud800\ud800""#).unwrap().str(), Some("\u{fffd}\u{fffd}"));
         assert_eq!(parse(r#""\ud83d\ude00""#).unwrap().str(), Some("😀"));
         assert_eq!(parse(r#""\ud800x""#).unwrap().str(), Some("\u{fffd}x"));
+    }
+
+    #[test]
+    fn malformed_never_panics() {
+        let s = r#"{"a":[1,-2.5e3,true,null,"x\u00e9\ud83d\ude00é"],"b":{"c":"\\\""}}"#;
+        assert!(parse(s).is_some());
+        for i in (0..s.len()).filter(|&i| s.is_char_boundary(i)) {
+            assert!(parse(&s[..i]).is_none());
+            for c in ["\"", "\\", "\\u", "{", "]", "é", "\0", "9"] {
+                let _ = parse(&format!("{}{c}{}", &s[..i], &s[i..]));
+            }
+        }
     }
 
     #[test]

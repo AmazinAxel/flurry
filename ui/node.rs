@@ -476,12 +476,16 @@ impl Node {
         let inner_w = (width - self.frame_h()).max(0.0);
         let (min, nat) = match &self.kind {
             Kind::Box { vertical, spacing } => {
-                let visible: Vec<&Node> = self.children.iter().filter(|c| c.visible).collect();
                 if *vertical {
-                    let gaps = spacing * visible.len().saturating_sub(1) as f32;
-                    let (a, b) = visible.iter().map(|c| c.outer_h(inner_w)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+                    // one pass, no list of the visible children
+                    let (n, a, b) = self.children.iter().filter(|c| c.visible).fold((0usize, 0.0, 0.0), |(n, a, b), c| {
+                        let h = c.outer_h(inner_w);
+                        (n + 1, a + h.0, b + h.1)
+                    });
+                    let gaps = spacing * n.saturating_sub(1) as f32;
                     (a + gaps, b + gaps)
                 } else {
+                    let visible: Vec<&Node> = self.children.iter().filter(|c| c.visible).collect();
                     let widths = self.distribute(&visible, inner_w, *spacing, None);
                     visible.iter().zip(widths).map(|(c, w)| c.outer_h(w)).fold((0.0f32, 0.0f32), |a, b| (a.0.max(b.0), a.1.max(b.1)))
                 }

@@ -82,16 +82,19 @@ fn read(path: &str) -> Option<String> {
 
 /// Every battery (type Battery, present, with a scope other than Device: not a mouse or a headset),
 /// combined: the level weighted by each one's full charge, Charging or Discharging if any one is.
-fn sample() -> Battery {
+/// None: the machine has none, not even one absent or unreadable right now.
+fn sample() -> Option<Battery> {
     let mut b = Battery::default();
     let (mut sum, mut weight) = (0.0, 0.0);
     let mut statuses = vec![];
+    let mut any = false;
     for e in std::fs::read_dir(SYS).into_iter().flatten().flatten() {
         let dir = e.path().to_string_lossy().into_owned();
-        if read(&format!("{dir}/type")).as_deref() != Some("Battery")
-            || read(&format!("{dir}/scope")).as_deref() == Some("Device")
-            || read(&format!("{dir}/present")).as_deref() == Some("0")
-        {
+        if read(&format!("{dir}/type")).as_deref() != Some("Battery") || read(&format!("{dir}/scope")).as_deref() == Some("Device") {
+            continue;
+        }
+        any = true;
+        if read(&format!("{dir}/present")).as_deref() == Some("0") {
             continue;
         }
         let Some(cap) = read(&format!("{dir}/capacity")).and_then(|c| c.parse::<f64>().ok()) else { continue };
@@ -106,12 +109,14 @@ fn sample() -> Battery {
         b.percentage = sum / weight / 100.0;
         b.status = ["Charging", "Discharging", "Not charging", "Full"].iter().find(|s| statuses.iter().any(|x| x == *s)).map_or("Unknown", |s| s).to_string();
     }
-    b
+    any.then_some(b)
 }
 
 /// Reads the battery, warns or clears the warning, and sets the next re-read.
 fn refresh() {
-    let b = sample();
+    let found = sample();
+    let none = found.is_none();
+    let b = found.unwrap_or_default();
     battery().update(|old| {
         let changed = *old != b;
         *old = b.clone();
@@ -123,11 +128,12 @@ fn refresh() {
         // read again soon for a while after a status change: on plug-in the battery often reads Not
         // charging or Unknown first and turns Charging with no uevent of its own, which once left
         // the bar on the old level for good; then only as often as the level moves
+        // (no battery at all, a desktop: one showing up is a uevent)
         let settled = settled_for(&b.status);
         if b.charging() {
             track(&LAST_RISE, &RISE_S, pct, true);
         }
-        schedule(Some(charger_wait(&b.status, settled, RISE_S.with(Cell::get))));
+        schedule((!none).then(|| charger_wait(&b.status, settled, RISE_S.with(Cell::get))));
         return;
     }
     // on battery: the charger's status and rise start over at the next plug-in
@@ -266,6 +272,11 @@ pub fn start() {
                 // SAFETY: reads into a stack buffer of its length
                 let n = unsafe { libc::recv(raw, buf.as_mut_ptr().cast(), buf.len(), 0) };
                 if n <= 0 {
+                    // the kernel dropped events: one may have been the charger's
+                    if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOBUFS) {
+                        power = true;
+                        continue;
+                    }
                     break;
                 }
                 // "action@devpath\0KEY=value\0...": only power supply events matter

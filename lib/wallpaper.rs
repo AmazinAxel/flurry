@@ -97,8 +97,9 @@ pub fn random_wallpaper() {
 
 /// The wallpaper as a cover-fit picture node (BackgroundSection header, lockscreen).
 pub fn picture(style: Style, blur: f32) -> Node {
-    match current().peek() {
-        Some(w) => Node::new(Kind::Picture { pixmap: Img::Shm(w.shm), cover: true, blur, density: 1.0 }, style),
+    // only the image Rc: no copy of the path per build
+    match current().with(|c| c.as_ref().map(|w| w.shm.clone())) {
+        Some(shm) => Node::new(Kind::Picture { pixmap: Img::Shm(shm), cover: true, blur, density: 1.0 }, style),
         None => Node::new(Kind::Custom { width: 0.0, height: 0.0, key: Some(0), paint: Rc::new(|_, _, _| {}) }, style),
     }
 }

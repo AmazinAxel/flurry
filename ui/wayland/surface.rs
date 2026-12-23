@@ -612,9 +612,9 @@ impl Surface {
             s.step_slide();
         }
     }
-    /// Size in surface (logical) pixels, as last configured.
+    /// Size in surface (logical) pixels, as last configured (0 before that).
     pub fn size(&self) -> (u32, u32) {
-        self.0.size.get()
+        if self.0.configured.get() { self.0.size.get() } else { (0, 0) }
     }
     /// Called with the laid-out tree after every render (focus/scroll bookkeeping).
     pub fn after_render(&self, f: impl Fn(&Node) + 'static) {
@@ -717,7 +717,10 @@ impl Surface {
     }
     /// `redraw` that doesn't wait out a frame in flight: what's on screen is already wrong.
     pub fn redraw_now(&self) {
-        self.0.frame_pending.set(false);
+        if self.0.frame_pending.replace(false) {
+            // a redraw waiting on that frame has no idle pass queued
+            self.0.redraw_queued.set(false);
+        }
         self.redraw();
     }
     pub fn set_keymode(&self, k: Keymode) {
@@ -1104,6 +1107,11 @@ impl Inner {
         if target != self.wl {
             self.wl.commit();
         }
+        self.run_committed();
+    }
+
+    /// What waited on the frame just committed.
+    fn run_committed(&self) {
         for f in self.on_commit.take() {
             f();
         }
@@ -1263,6 +1271,7 @@ impl Inner {
         self.wl.attach(Some(&img.buffer), 0, 0);
         self.wl.damage_buffer(0, 0, img.width as i32, img.height as i32);
         self.wl.commit();
+        self.run_committed();
     }
 }
 

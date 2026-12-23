@@ -50,14 +50,14 @@ export MPD_HOST=127.0.0.1 MPD_PORT=1 # refused: never the live mpd
 [[ ${DBUS_SESSION_BUS_ADDRESS:-} == *"/run/user/"* || -z ${DBUS_SESSION_BUS_ADDRESS:-} ]] && { echo "refusing: not on a private session bus" >&2; exit 1; }
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME WAYLAND_DISPLAY SWAYSOCK DISPLAY I3SOCK
 # clipboard history: entry files plus the index (newest first)
-C=$H/.cache/flurry/clipboard url=https://example.org/a/very/long/link/that/should/wrap/inside/the/clipboard/list/item
+C=$XDG_RUNTIME_DIR/flurry/clipboard now=$(date +%s) url=https://example.org/a/very/long/link/that/should/wrap/inside/the/clipboard/list/item
 mkdir -p "$C"
 printf 'hello from the clipboard' > "$C/1"
 printf '%s' "$url" > "$C/2"
 printf 'second line\nthird line' > "$C/3"
 magick -size 320x200 gradient:"#bf616a-#5e81ac" "png:$C/4.png"
-printf '4\timage/png\t%s\t320x200\n3\ttext/plain\t%s\tsecond line third line\n2\ttext/plain\t%s\t%s\n1\ttext/plain\t%s\thello from the clipboard\n' \
-  "$(stat -c %s "$C/4.png")" "$(stat -c %s "$C/3")" "$(stat -c %s "$C/2")" "$url" "$(stat -c %s "$C/1")" > "$C/index"
+printf '4\timage/png\t%s\t%s\t320x200\n3\ttext/plain\t%s\t%s\tsecond line third line\n2\ttext/plain\t%s\t%s\t%s\n1\ttext/plain\t%s\t%s\thello from the clipboard\n' \
+  "$(stat -c %s "$C/4.png")" "$now" "$(stat -c %s "$C/3")" "$now" "$(stat -c %s "$C/2")" "$now" "$url" "$(stat -c %s "$C/1")" "$now" > "$C/index"
 
 mkdir -p "$tmp/bin"
 printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/gpu-screen-recorder"
