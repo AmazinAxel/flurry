@@ -113,6 +113,9 @@ const DRM_CREATE_BUFFER: u16 = 1;
 const DRM_CREATE_PLANAR_BUFFER: u16 = 2;
 const DRM_CREATE_PRIME_BUFFER: u16 = 3;
 const SINGLE_PIXEL_CREATE: u16 = 1;
+/// wp_linux_drm_syncobj_manager_v1.get_surface, wp_fifo_manager_v1.get_fifo,
+/// wp_commit_timing_manager_v1.get_timer: all (new id, surface)
+const COMMIT_DELAY_GET: u16 = 1;
 const OUTPUT_MODE: u16 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -205,6 +208,8 @@ enum Kind {
     DmabufParams,
     Drm,
     SinglePixel,
+    /// a manager whose objects can hold a surface's commits back
+    CommitDelay,
 }
 
 /// Whether `op` destroys an object of this kind (every destructor of the protocols followed here: a
@@ -213,7 +218,7 @@ fn destroys(kind: Kind, op: u16) -> bool {
     use Kind::*;
     let destructor = match kind {
         Registry | Drm => return false,
-        Surface | Subcompositor | Subsurface | Viewporter | Viewport | Output | Dmabuf | DmabufParams | SinglePixel => 0,
+        Surface | Subcompositor | Subsurface | Viewporter | Viewport | Output | Dmabuf | DmabufParams | SinglePixel | CommitDelay => 0,
         LayerShell | Pointer | Shm | ShmPool => 1,
         Compositor | DataDeviceManager | DataDevice => 2,
         Seat => 3,
@@ -235,6 +240,7 @@ fn bound_kind(iface: &str) -> Option<Kind> {
         "zwp_linux_dmabuf_v1" => Kind::Dmabuf,
         "wl_drm" => Kind::Drm,
         "wp_single_pixel_buffer_manager_v1" => Kind::SinglePixel,
+        "wp_linux_drm_syncobj_manager_v1" | "wp_fifo_manager_v1" | "wp_commit_timing_manager_v1" => Kind::CommitDelay,
         _ => return None,
     })
 }
@@ -261,11 +267,13 @@ struct SurfaceState {
     /// has been a subsurface, or the parent of one
     child: bool,
     parent: bool,
+    /// its commits may wait (explicit sync, fifo, commit timing), for good if the client likes
+    delayed: bool,
 }
 
 impl Default for SurfaceState {
     fn default() -> Self {
-        Self { buffer: Attached::Null, scale: 1, transform: 0, viewport: None, dest: None, source: None, child: false, parent: false }
+        Self { buffer: Attached::Null, scale: 1, transform: 0, viewport: None, dest: None, source: None, child: false, parent: false, delayed: false }
     }
 }
 
@@ -289,7 +297,9 @@ impl SurfaceState {
 struct LayerState {
     id: u32,
     surface: u32,
-    keyboard: u32,
+    /// asked for the keyboard exclusively since the focus last went: what the compositor has may
+    /// still be that, whatever was asked for since (a request counts from the next commit)
+    exclusive: bool,
 }
 
 /// One connection's view of the registry, and of what bounds the panel on screen: layer-shell
@@ -411,13 +421,18 @@ impl Filter {
                 let (Some(surface), Some(layer), Some((ns, _))) = (word(msg, 12), word(msg, 20), string(msg, 24)) else {
                     return Verdict::Kill;
                 };
+                // a commit that waits would keep the keyboard past `unfocus`: the page's own surface may use
+                // them (Mesa does), the panel's never
+                if self.surfaces.get(&surface).is_some_and(|s| s.delayed) {
+                    return Verdict::Kill;
+                }
                 if layer != LAYER || ns != NAMESPACE || self.shared.layer_surfaces.get() > 0 {
                     eprintln!("flurry-sideview: the web process asked for a second or foreign layer surface");
                     return Verdict::Kill;
                 }
                 let Some(id) = self.track(msg, 8, Kind::LayerSurface) else { return Verdict::Kill };
                 self.shared.layer_surfaces.set(self.shared.layer_surfaces.get() + 1);
-                self.layer = Some(LayerState { id, surface, keyboard: 0 });
+                self.layer = Some(LayerState { id, surface, exclusive: false });
             }
             (Kind::LayerShell, _) => return Verdict::Kill,
             (Kind::LayerSurface, op) => match op {
@@ -441,7 +456,7 @@ impl Filter {
                         msg[8..12].copy_from_slice(&k.to_ne_bytes());
                     }
                     if let Some(l) = self.layer.as_mut().filter(|l| l.id == obj) {
-                        l.keyboard = k;
+                        l.exclusive |= k == KB_EXCLUSIVE;
                     }
                 }
                 _ => {}
@@ -503,6 +518,15 @@ impl Filter {
                 let inset = 0..=BORDER;
                 if !matches!((int(msg, 8), int(msg, 12)), (Some(x), Some(y)) if inset.contains(&x) && inset.contains(&y)) {
                     return Verdict::Kill;
+                }
+            }
+            (Kind::CommitDelay, COMMIT_DELAY_GET) => {
+                let Some(surface) = word(msg, 12) else { return Verdict::Kill };
+                if self.layer.as_ref().is_some_and(|l| l.surface == surface) {
+                    return Verdict::Kill;
+                }
+                if let Some(s) = self.surfaces.get_mut(&surface) {
+                    s.delayed = true;
                 }
             }
             (Kind::Viewporter, VIEWPORTER_GET_VIEWPORT) => {
@@ -595,17 +619,17 @@ impl Filter {
         Verdict::Forward
     }
 
-    /// flurry took the focus away: a layer surface still holding the keyboard exclusively gets
+    /// flurry took the focus away: a layer surface that may still hold the keyboard exclusively gets
     /// on_demand and a commit, as if the client had sent them. None: nothing to send; Err: its
     /// pending state wouldn't pass that commit (the connection ends).
     pub fn unfocus(&mut self) -> Result<Option<Vec<u8>>, ()> {
-        let Some(l) = self.layer.as_ref().filter(|l| l.keyboard == KB_EXCLUSIVE) else { return Ok(None) };
+        let Some(l) = self.layer.as_ref().filter(|l| l.exclusive) else { return Ok(None) };
         let (id, surface) = (l.id, l.surface);
         if !self.commit_ok(surface) {
             return Err(());
         }
         if let Some(l) = self.layer.as_mut() {
-            l.keyboard = KB_ON_DEMAND;
+            l.exclusive = false;
         }
         Ok(Some([message(id, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]), message(surface, SURFACE_COMMIT, &[])].concat()))
     }
@@ -1221,6 +1245,14 @@ mod tests {
         shared.focused.set(false);
         assert_eq!(f.unfocus(), Ok(Some([msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]), msg(20, SURFACE_COMMIT, &[])].concat())));
         assert_eq!(f.unfocus(), Ok(None));
+        // asked back, but never committed: the compositor still has it exclusive
+        shared.focused.set(true);
+        f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]));
+        f.request(&mut msg(20, SURFACE_COMMIT, &[]));
+        f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]));
+        shared.focused.set(false);
+        assert!(matches!(f.unfocus(), Ok(Some(_))));
+        assert_eq!(f.unfocus(), Ok(None));
         // ...unless that commit would show a bad pending state
         shared.focused.set(true);
         f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]));
@@ -1229,6 +1261,29 @@ mod tests {
         assert_eq!(f.unfocus(), Err(()));
     }
 
+    /// A commit held back would leave the keyboard with the panel after `unfocus`'s own commit.
+    #[test]
+    fn panel_commits_cant_be_held_back() {
+        for iface in ["wp_linux_drm_syncobj_manager_v1", "wp_fifo_manager_v1", "wp_commit_timing_manager_v1"] {
+            let with_manager = || {
+                let mut f = bound(Rc::default());
+                f.event(&global_ev(2, 20, iface));
+                assert_eq!(f.request(&mut bind_req(2, 20, iface, 19)), Verdict::Forward);
+                f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
+                f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[21]));
+                f
+            };
+            // the page's own surface may, the panel's not
+            let mut f = with_manager();
+            assert_eq!(f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
+            assert_eq!(f.request(&mut msg(19, COMMIT_DELAY_GET, &[31, 21])), Verdict::Forward);
+            assert_eq!(f.request(&mut msg(19, COMMIT_DELAY_GET, &[32, 20])), Verdict::Kill, "{iface}");
+            // nor one that becomes the panel's afterwards
+            let mut f = with_manager();
+            assert_eq!(f.request(&mut msg(19, COMMIT_DELAY_GET, &[31, 20])), Verdict::Forward);
+            assert_eq!(f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Kill, "{iface}");
+        }
+    }
     #[test]
     fn one_layer_surface_across_connections() {
         let shared: Rc<Shared> = Rc::default();

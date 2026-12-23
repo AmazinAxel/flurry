@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use crate::lib::backgroundSection::{HEADER_ICON, background_section, header_style};
 use crate::lib::inputControl::{EntryBinding, Opts, input_control};
+use crate::lib::sanitize::sanitize_display;
 use crate::lib::style::*;
 use crate::ui::entry::{self, wipe_bytes};
 use crate::ui::node::{Align, Node, Style};
@@ -55,13 +56,6 @@ fn summary(desc: &str) -> String {
         return who.trim().to_string();
     }
     d.lines().next().unwrap_or("").trim().trim_end_matches(':').to_string()
-}
-
-/// Control and bidi-override chars dropped, so a crafted desc can't disguise what it shows.
-fn displayable(s: &str) -> String {
-    s.chars()
-        .filter(|&c| !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'))
-        .collect()
 }
 
 // ---- shell side ----
@@ -186,7 +180,8 @@ fn on_readable() {
     if crate::widgets::lockscreen::lockscreen::locked().peek() || crate::ui::wayland::is_locking() {
         return finish(None);
     }
-    who().set(displayable(&summary(desc)));
+    // a crafted description can't disguise what it shows
+    who().set(sanitize_display(&summary(desc)));
     error().set(!err.is_empty());
     confirm().set(kind == "CONFIRM");
     window::set_visible(NAME, true);

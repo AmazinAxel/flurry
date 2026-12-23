@@ -52,9 +52,9 @@ thread_local! {
     /// Bumped on every Locked: a password check only counts for the lock it started in.
     static LOCK_GEN: Cell<u64> = const { Cell::new(0) };
     static FAILURES: Cell<u32> = const { Cell::new(0) };
-    /// past MAX_FAILURES: no guess before this
     /// (power action key, when): Ctrl+Q/Ctrl+H act only on a second press within 3 s
     static ARMED: Cell<Option<(Keysym, Instant)>> = const { Cell::new(None) };
+    /// past MAX_FAILURES: no guess before this
     static BACKOFF_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
     static DISPLAY_OFF: Cell<bool> = const { Cell::new(false) };
     static DISPLAY_OFF_ON_LOCK: Cell<bool> = const { Cell::new(false) };
