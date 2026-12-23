@@ -47,6 +47,10 @@ fn host(i: usize) -> Option<&'static str> {
     i.checked_sub(1).map(|h| TMUX_HOSTS[h])
 }
 
+/// Bounds on what a (remote) host lists.
+const MAX_NAME: usize = 256;
+const MAX_SESSIONS: usize = 256;
+
 async fn list(host: Option<&'static str>) -> Vec<Rc<str>> {
     let out = match host {
         None if !server_socket() => None,
@@ -63,7 +67,10 @@ async fn list(host: Option<&'static str>) -> Vec<Rc<str>> {
         }
     };
     // no server, tmux missing, host unreachable: no sessions
-    out.filter(|o| o.code == 0).map(|o| o.stdout.lines().map(Rc::from).collect()).unwrap_or_default()
+    // a remote host names its own sessions: one hiding characters (bidi, zero-width) to pass for
+    // another isn't listed
+    let shown = |l: &&str| !l.is_empty() && l.len() <= MAX_NAME && !l.chars().any(crate::lib::sanitize::hidden);
+    out.filter(|o| o.code == 0).map(|o| o.stdout.lines().filter(shown).take(MAX_SESSIONS).map(Rc::from).collect()).unwrap_or_default()
 }
 
 /// Re-lists every source not already being queried; `changed` (non-capturing) runs once on idle
@@ -93,7 +100,20 @@ pub fn refresh<F: FnOnce() + Copy + 'static>(changed: F) {
 /// A session matches by prefix of its name or of its shown "host: name" (local: "tmux: name");
 /// a remote one also as "tmux: name", so "tmux" lists every host's sessions.
 fn matches(host: Option<&str>, name: &str, term: &str) -> bool {
-    starts_with_ci(name, term) || [Some("tmux"), host].into_iter().flatten().any(|w| starts_with_ci(&format!("{w}: {name}"), term))
+    starts_with_ci(name, term) || [Some("tmux"), host].into_iter().flatten().any(|w| joined_starts_with_ci(&[w, ": ", name], term))
+}
+
+/// `starts_with_ci(&parts.concat(), term)` without building the string (per session, per keystroke).
+fn joined_starts_with_ci(parts: &[&str], term: &str) -> bool {
+    let mut t = term.as_bytes();
+    for p in parts {
+        let n = t.len().min(p.len());
+        if !p.as_bytes()[..n].eq_ignore_ascii_case(&t[..n]) {
+            return false;
+        }
+        t = &t[n..];
+    }
+    t.is_empty()
 }
 
 /// Hands each session matching `term` to `hit`.
@@ -118,4 +138,19 @@ pub fn attach(s: &Session) {
         Some(h) => argv.extend(["ssh".into(), "-t".into(), h.into(), shell_line(&tmux)]),
     }
     launch(&argv);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_shown_name() {
+        assert!(matches(None, "work", "WO"));
+        assert!(matches(None, "work", "tmux: w"));
+        assert!(matches(Some("box"), "work", "box: work"));
+        assert!(matches(Some("box"), "work", "tm"));
+        assert!(!matches(Some("box"), "work", "box: works"));
+        assert!(!matches(None, "work", "box"));
+    }
 }

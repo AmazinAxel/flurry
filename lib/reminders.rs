@@ -193,6 +193,8 @@ fn watch(ino: Option<OwnedFd>) {
     WATCH.with(|w| *w.borrow_mut() = Some(ino));
     runtime::watch(fd, move || {
         runtime::unwatch(fd);
+        // closed: the kernel stops queueing events nobody reads
+        WATCH.with(|w| w.borrow_mut().take());
         STALE.with(|s| s.set(true));
         runtime::idle_once(check);
     });

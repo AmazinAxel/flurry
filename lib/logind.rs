@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 use std::rc::Rc;
 
 use crate::lib::dbus::{self, SignalFilter, method};
+use crate::ui::runtime::{self, Timer};
 use crate::ui::state::global_state;
 
 const NAME: &str = "org.freedesktop.login1";
@@ -14,7 +15,14 @@ const SESSION: &str = "org.freedesktop.login1.Session";
 
 thread_local! {
     static INHIBITOR: RefCell<Option<OwnedFd>> = const { RefCell::new(None) };
-    static WANTED: Cell<bool> = const { Cell::new(false) };
+    /// the sleep inhibitor is wanted, with this reason
+    static SLEEP_WHY: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// an Inhibit call is out
+    static PENDING: Cell<bool> = const { Cell::new(false) };
+    /// bumped when logind leaves: replies to calls made before are void
+    static INHIBIT_GEN: Cell<u64> = const { Cell::new(0) };
+    static RETAKE: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    static RETAKE_MS: Cell<u64> = const { Cell::new(RETAKE_MIN) };
     /// this session's object path, once GetSession answers
     static SESSION_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
     static ON_LOCK: RefCell<Option<Rc<dyn Fn()>>> = RefCell::default();
@@ -65,6 +73,12 @@ pub fn start() {
             }
         },
     );
+    // a restarted logind holds none of our inhibitors: take them again
+    let retake = || {
+        take_sleep();
+        inhibit_lid(LID_WANTED.with(Cell::get));
+    };
+    bus.watch_name(NAME, retake, logind_gone);
     let id = session_id();
     if id.is_empty() {
         return;
@@ -95,20 +109,80 @@ pub fn set_locked_hint(locked: bool) {
     }
 }
 
+/// Holds a sleep delay inhibitor with `why` until `release_sleep`: taken now, and again (after a
+/// backoff) whenever the call fails or logind restarts, so every suspend waits for the lock.
 pub fn inhibit_sleep(why: &str) {
-    if WANTED.with(|w| w.replace(true)) {
+    SLEEP_WHY.with(|w| *w.borrow_mut() = Some(why.to_string()));
+    take_sleep();
+}
+
+fn take_sleep() {
+    let Some(why) = SLEEP_WHY.with(|w| w.borrow().clone()) else { return };
+    if INHIBITOR.with(|i| i.borrow().is_some()) || PENDING.with(Cell::get) {
         return;
     }
-    let Some(bus) = dbus::system() else { return };
-    let msg = method(NAME, PATH, MANAGER, "Inhibit").append3("sleep", "flurry", why).append1("delay");
-    bus.call_cb(msg, |r| match r.ok().and_then(|m| m.read1::<OwnedFd>().ok()) {
-        Some(fd) => {
-            if WANTED.with(Cell::get) {
-                INHIBITOR.with(|i| *i.borrow_mut() = Some(fd));
+    let Some(bus) = dbus::system() else {
+        schedule_retake();
+        return;
+    };
+    PENDING.with(|p| p.set(true));
+    let generation = INHIBIT_GEN.with(Cell::get);
+    let msg = method(NAME, PATH, MANAGER, "Inhibit").append3("sleep", "flurry", why.as_str()).append1("delay");
+    bus.call_cb(msg, move |r| {
+        // logind went away meanwhile: that reply is void, a newer call follows its return
+        if generation != INHIBIT_GEN.with(Cell::get) {
+            return;
+        }
+        PENDING.with(|p| p.set(false));
+        match r.ok().and_then(|m| m.read1::<OwnedFd>().ok()) {
+            Some(fd) => {
+                RETAKE_MS.with(|m| m.set(RETAKE_MIN));
+                // released while the call was pending: the fd drops here
+                if SLEEP_WHY.with(|w| w.borrow().is_some()) {
+                    INHIBITOR.with(|i| *i.borrow_mut() = Some(fd));
+                }
+            }
+            None => {
+                eprintln!("flurry: no sleep inhibitor: retrying");
+                schedule_retake();
             }
         }
-        None => WANTED.with(|w| w.set(false)),
     });
+}
+
+const RETAKE_MIN: u64 = 1000;
+const RETAKE_MAX: u64 = 60_000;
+
+/// Deliberate timer (an exception to the event-driven rule): a failed Inhibit call has no event to wait on. Bounded in
+/// practice: if the system bus or logind stays broken, the shell exits on bus loss or the system goes down after a few
+/// retries, so this never spins for long.
+fn schedule_retake() {
+    if RETAKE.with(|r| r.borrow().is_some()) {
+        return;
+    }
+    let ms = RETAKE_MS.with(|m| m.replace((m.get() * 2).min(RETAKE_MAX)));
+    let t = runtime::timeout(ms, || {
+        RETAKE.with(|r| r.borrow_mut().take());
+        take_sleep();
+    });
+    RETAKE.with(|r| *r.borrow_mut() = Some(t));
+}
+
+/// logind restarted (or left): its inhibitors went with it
+fn logind_gone() {
+    INHIBIT_GEN.with(|g| g.set(g.get() + 1));
+    PENDING.with(|p| p.set(false));
+    INHIBITOR.with(|i| i.borrow_mut().take());
+    LID.with(|l| l.borrow_mut().take());
+}
+
+/// Lets a pending sleep go: only once the session is locked.
+pub fn release_sleep() {
+    SLEEP_WHY.with(|w| w.borrow_mut().take());
+    INHIBITOR.with(|i| i.borrow_mut().take());
+    if let Some(t) = RETAKE.with(|r| r.borrow_mut().take()) {
+        t.cancel();
+    }
 }
 
 /// Holds (or drops) a block on logind's lid action, so closing the lid with the display off doesn't
@@ -134,10 +208,6 @@ pub fn inhibit_lid(on: bool) {
     });
 }
 
-pub fn release_sleep() {
-    WANTED.with(|w| w.set(false));
-    INHIBITOR.with(|i| i.borrow_mut().take());
-}
 
 fn power(action: &str) {
     if let Some(bus) = dbus::system() {

@@ -59,6 +59,12 @@ thread_local! {
     static DISPLAY_OFF: Cell<bool> = const { Cell::new(false) };
     static DISPLAY_OFF_ON_LOCK: Cell<bool> = const { Cell::new(false) };
     static AFTER_LOCK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// a sleep came (or went) before Locked: keep trying until the session is locked
+    static MUST_LOCK: Cell<bool> = const { Cell::new(false) };
+    /// relocking after the compositor ended a held lock, no Locked since: a second Finished backs off
+    static RELOCKING: Cell<bool> = const { Cell::new(false) };
+    static RELOCK: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    static RELOCK_MS: Cell<u64> = const { Cell::new(RELOCK_MIN) };
     static FPRINT: RefCell<Option<Rc<Fprint>>> = const { RefCell::new(None) };
 }
 
@@ -90,8 +96,10 @@ fn fprint_kick() {
     }
 }
 
+/// Locked arrived for the lock object held now: only then may it be unlocked (unlocking a relock
+/// still waiting for it is a protocol error, which kills the shell with the marker gone).
 fn is_locked() -> bool {
-    wayland::is_locking() && locked().peek()
+    wayland::is_locking() && locked().peek() && !RELOCKING.with(Cell::get)
 }
 
 /// Marks a held lock in the runtime dir, so a restarted shell locks again.
@@ -310,12 +318,16 @@ fn on_lock_event(ev: LockEvent) {
         LockEvent::Locked => {
             LOCK_GEN.with(|g| g.set(g.get() + 1));
             locked().set(true);
+            MUST_LOCK.with(|m| m.set(false));
+            RELOCKING.with(|r| r.set(false));
+            RELOCK_MS.with(|m| m.set(RELOCK_MIN));
+            if let Some(t) = RELOCK.with(|r| r.borrow_mut().take()) {
+                t.cancel();
+            }
             logind::set_locked_hint(true);
             // whatever was typed before the lock came up is no attempt
             entry().borrow_mut().set_text("");
-            if sleeping().peek() {
-                release_sleep();
-            }
+            crate::widgets::pinentry::cancel_open();
             if DISPLAY_OFF_ON_LOCK.with(|d| d.replace(false)) {
                 set_display(false);
             }
@@ -333,17 +345,80 @@ fn on_lock_event(ev: LockEvent) {
                 f.backoff.set(FPRINT_BACKOFF_MIN);
                 f.sync();
             }
+            // only now may a pending sleep go
+            if sleeping().peek() {
+                release_for_sleep();
+            }
         }
-        // refused (another locker) or ended by the compositor: never leave a half-locked state behind
-        LockEvent::Finished => end_lock(),
+        // refused (another locker) or ended by the compositor
+        LockEvent::Finished => {
+            SURFACES.with(|l| l.borrow_mut().clear());
+            if locked().peek() {
+                // a held lock ended without our unlock: never fail open, lock again at once (a
+                // second Finished before Locked backs off instead of spinning)
+                let again = RELOCKING.with(|r| r.replace(true));
+                // a match can't unlock until Locked, which starts the reader again
+                if let Some(f) = FPRINT.with(|f| f.borrow().clone()) {
+                    f.sync();
+                }
+                if again { schedule_relock() } else { lock_screen() }
+            } else if must_lock() {
+                schedule_relock(); // a sleep is waiting on this lock: keep the inhibitor, retry
+            } else {
+                end_lock(); // refused: no half-locked state behind
+            }
+        }
     }
 }
 
-/// Everything a lock held, undone: shared by unlocking and a lock the compositor ended.
+/// a sleep is pending (or happened) unlocked, or a held lock was lost: locking is not optional
+fn must_lock() -> bool {
+    locked().peek() || MUST_LOCK.with(Cell::get)
+}
+
+const RELOCK_MIN: u64 = 250;
+const RELOCK_MAX: u64 = 10_000;
+
+/// No event says when locking can succeed again: retry after a backoff while it must. Deliberate timer (an exception
+/// to the event-driven rule), kept on purpose: it only runs while a lock is owed, and after a few retries the system
+/// goes down anyway (logind's sleep delay runs out and it suspends), so it never spins for long.
+fn schedule_relock() {
+    if RELOCK.with(|r| r.borrow().is_some()) {
+        return;
+    }
+    let ms = RELOCK_MS.with(|m| m.replace((m.get() * 2).min(RELOCK_MAX)));
+    let t = runtime::timeout(ms, || {
+        RELOCK.with(|r| r.borrow_mut().take());
+        if must_lock() && !wayland::is_locking() {
+            lock_screen();
+        }
+    });
+    RELOCK.with(|r| *r.borrow_mut() = Some(t));
+}
+
+/// The inhibitor goes once locked, after the reader let go: fprintd closing it mid-suspend can
+/// fail and leave it open for good. A wake in between keeps the new inhibitor.
+fn release_for_sleep() {
+    match FPRINT.with(|f| f.borrow().clone()) {
+        Some(f) => f.reader.when_released(|| {
+            if sleeping().peek() && is_locked() {
+                release_sleep();
+            }
+        }),
+        None => release_sleep(),
+    }
+}
+
+/// Everything a lock held, undone: unlocking, or a lock refused while nothing required it.
 fn end_lock() {
     SURFACES.with(|l| l.borrow_mut().clear());
     set_marker(false);
     locked().set(false);
+    MUST_LOCK.with(|m| m.set(false));
+    RELOCKING.with(|r| r.set(false));
+    if let Some(t) = RELOCK.with(|r| r.borrow_mut().take()) {
+        t.cancel();
+    }
     FAILURES.with(|f| f.set(0));
     BACKOFF_UNTIL.with(|b| b.set(None));
     checking().set(false);
@@ -364,9 +439,7 @@ fn end_lock() {
     }
     DISPLAY_OFF_ON_LOCK.with(|d| d.set(false));
     AFTER_LOCK.with(|a| a.borrow_mut().take());
-    if sleeping().peek() {
-        release_sleep();
-    }
+    // the sleep inhibitor stays: only Locked releases it
     logind::set_locked_hint(false);
 }
 
@@ -382,6 +455,10 @@ pub fn lock_screen() {
     }
     if !wayland::lock(on_lock_event) {
         if fresh && !wayland::is_locking() {
+            if must_lock() {
+                schedule_relock(); // marker, inhibitor and pending actions kept for the retry
+                return;
+            }
             set_marker(false); // refused
             crate::lib::notifySend::notify_send("Lock", "warning", "Can't lock screen", Vec::new());
         }
@@ -393,9 +470,17 @@ pub fn lock_screen() {
         }
         return;
     }
+    crate::widgets::pinentry::cancel_open(); // nothing waits for a passphrase behind the lock
+    crate::widgets::clipboard::clipboard::wipe_history(); // no copied secrets or thumbnails survive into the lock
     for o in wayland::outputs() {
         assign_lock_window(&o);
     }
+}
+
+/// A restarted shell whose marker says locked: locking is required, retried until it holds.
+pub fn relock() {
+    MUST_LOCK.with(|m| m.set(true));
+    lock_screen();
 }
 
 pub fn lock_display_off() {
@@ -408,9 +493,19 @@ pub fn lock_then(action: Box<dyn FnOnce()>) {
     lock_screen();
 }
 
+/// the sleep inhibitor's reason
+const REASON: &str = "Lock screen before sleep";
+
 fn unlock_screen() {
     wayland::unlock();
     end_lock();
+    // unlocked inside a sleep's window: that sleep still gets its lock, the inhibitor (re)taken
+    // first (a release raced in, or logind restarted) so it can't suspend before the relock holds
+    if sleeping().peek() {
+        inhibit_sleep(REASON);
+        MUST_LOCK.with(|m| m.set(true));
+        lock_screen();
+    }
 }
 
 fn prepare_unlock() {
@@ -587,7 +682,6 @@ pub fn start() {
         }
     });
 
-    const REASON: &str = "Lock screen before sleep";
     inhibit_sleep(REASON);
     // every PrepareForSleep(true) notifies, even a repeated one: lock now, or let sleep go if locked
     sleeping().subscribe(|| {
@@ -603,17 +697,11 @@ pub fn start() {
             inhibit_sleep(REASON);
             pam::warm("flurry-auth"); // the first check after a wake skips loading PAM cold
         } else if is_locked() {
-            // the reader let go first: fprintd closing it mid-suspend can fail and leave it
-            // open for good. A wake in between keeps the new inhibitor.
-            match FPRINT.with(|f| f.borrow().clone()) {
-                Some(f) => f.reader.when_released(|| {
-                    if sleeping().peek() {
-                        release_sleep();
-                    }
-                }),
-                None => release_sleep(),
-            }
+            release_for_sleep();
         } else {
+            // not locked yet: the inhibitor holds until Locked, retrying a refused lock until then
+            // (and after a wake, should logind's delay run out first)
+            MUST_LOCK.with(|m| m.set(true));
             lock_screen();
         }
     });

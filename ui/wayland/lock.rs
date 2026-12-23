@@ -70,7 +70,7 @@ impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ObjectId> fo
         _: &QueueHandle<Self>,
     ) {
         if let ext_session_lock_surface_v1::Event::Configure { serial, width, height } = ev {
-            l.ack_configure(serial);
+            push(Ev::AckLock(l.clone(), serial));
             push(Ev::Configure(id.clone(), width, height));
         }
     }

@@ -12,7 +12,6 @@ use crate::ui::runtime;
 pub struct App {
     pub name: String,
     pub executable: String,
-    pub keywords: Vec<String>,
 }
 
 thread_local! {
@@ -99,7 +98,7 @@ fn parse(text: &str, desktops: &[String]) -> Option<App> {
     if list("NotShowIn").iter().any(|d| desktops.contains(d)) {
         return None;
     }
-    Some(App { name: kv.get("Name")?.to_string(), executable: kv.get("Exec").filter(|e| !e.is_empty())?.to_string(), keywords: list("Keywords") })
+    Some(App { name: kv.get("Name")?.to_string(), executable: kv.get("Exec").filter(|e| !e.is_empty())?.to_string() })
 }
 
 /// Rescans the desktop entries on a worker thread (hundreds of file reads).
@@ -300,8 +299,8 @@ mod tests {
         assert!(parse("[Desktop Entry]\nName=A\nExec=a\nNoDisplay=true\n", &d).is_none());
         assert!(parse("[Desktop Entry]\nName=A\nExec=a\nOnlyShowIn=GNOME;\n", &d).is_none());
         assert!(parse("[Desktop Entry]\nName=A\n", &d).is_none());
-        let a = parse("[Desktop Entry]\nName=A\nExec=a %U\nKeywords=x;y;\n[Desktop Action n]\nName=B\n", &d).unwrap();
-        assert_eq!((a.name.as_str(), a.keywords.len()), ("A", 2));
+        let a = parse("[Desktop Entry]\nName=A\nExec=a %U\n[Desktop Action n]\nName=B\n", &d).unwrap();
+        assert_eq!((a.name.as_str(), a.executable.as_str()), ("A", "a %U"));
     }
 
     #[test]

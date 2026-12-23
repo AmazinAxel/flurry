@@ -166,10 +166,8 @@ in {
         RestartSec = 1;
         RestartPreventExitStatus = 0; # another shell already holds the lock
         KillMode = "mixed";
-        # no NoNewPrivileges: PAM needs the setuid unix_chkpwd
-        LockPersonality = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
+        # no sandbox options: in a user unit nearly all of them (LockPersonality, Restrict*, ...) imply
+        # NoNewPrivileges, and unlocking needs the setuid unix_chkpwd, recording the gsr-kms-server wrapper
       };
       Install.WantedBy = [ "graphical-session.target" ];
     };

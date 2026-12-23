@@ -9,7 +9,8 @@ use crate::ui::node::{Align, Node};
 use crate::ui::{runtime, window};
 
 thread_local! {
-    static ENTRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// (name, its lowercase): lowered once per load, not per entry on every keystroke
+    static ENTRIES: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     /// bumped per show and hide: a walk finishing after either is dropped
     static SHOWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// a `pass show` running: further Enters wait for it
@@ -56,9 +57,15 @@ fn load_entries() {
         if let Some(out) = out
             && SHOWS.with(|s| s.get()) == show
         {
-            ENTRIES.with(|e| *e.borrow_mut() = out);
+            ENTRIES.with(|e| *e.borrow_mut() = out.into_iter().map(with_lower).collect());
         }
     });
+}
+
+/// An entry name with its lowercase, for the search.
+fn with_lower(n: String) -> (String, String) {
+    let l = n.to_lowercase();
+    (n, l)
 }
 
 pub fn search(q: &str) -> Vec<String> {
@@ -66,7 +73,7 @@ pub fn search(q: &str) -> Vec<String> {
         return vec![];
     }
     let ql = q.to_lowercase();
-    let mut hits: Vec<(String, usize)> = ENTRIES.with(|e| e.borrow().iter().filter_map(|n| n.to_lowercase().find(&ql).map(|i| (n.clone(), i))).collect());
+    let mut hits: Vec<(String, usize)> = ENTRIES.with(|e| e.borrow().iter().filter_map(|(n, l)| l.find(&ql).map(|i| (n.clone(), i))).collect());
     hits.sort_by_key(|h| h.1);
     hits.into_iter().take(5).map(|h| h.0).collect()
 }
@@ -151,7 +158,7 @@ mod tests {
 
     #[test]
     fn search_orders_by_match_position() {
-        ENTRIES.with(|e| *e.borrow_mut() = vec!["web/example.net".into(), "example.org".into(), "zzz".into()]);
+        ENTRIES.with(|e| *e.borrow_mut() = ["web/example.net", "example.org", "zzz"].map(|n| (n.into(), n.into())).to_vec());
         assert_eq!(search("ex"), vec!["example.org".to_string(), "web/example.net".to_string()]);
         assert!(search("e").is_empty());
     }

@@ -27,6 +27,8 @@ thread_local! {
     static SIZE: Cell<Option<(usize, (f32, f32))>> = const { Cell::new(None) };
     /// queued for the next idle pass: (full GET_WORKSPACES, focus flash with the scratchpad count)
     static QUEUED: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
+    /// windows came, went or moved since the last tree read: the next flash reads it first
+    static STALE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Focused from GET_WORKSPACES; occupied (workspaces holding windows, so an empty one visible on
@@ -37,6 +39,7 @@ fn update() {
         focused().set(f);
     }
     let Some(tree) = sway::tree() else { return };
+    STALE.set(false);
     let workspaces = || tree.get("nodes").arr().iter().flat_map(|o| o.get("nodes").arr());
     occupied().set(
         workspaces()
@@ -127,10 +130,10 @@ pub fn workspaces() {
         // window events carry the container, workspace events don't; windows opening, closing or
         // moving change which workspaces hold any (and the scratchpad)
         let (full, focus) = if ev.get("container").get("id").int().is_some() {
-            if !matches!(ev.get("change").str(), Some("new" | "move" | "close" | "floating")) {
-                return;
+            if matches!(ev.get("change").str(), Some("new" | "move" | "close" | "floating")) {
+                STALE.set(true);
             }
-            (true, false)
+            return;
         } else {
             (apply_event(ev), ev.get("change").str() == Some("focus"))
         };
@@ -142,7 +145,7 @@ pub fn workspaces() {
         let (flash, w) = (flash.clone(), w.clone());
         runtime::idle(move || {
             let Some((full, focus)) = QUEUED.with(Cell::take) else { return };
-            if full {
+            if full || focus && STALE.get() {
                 update();
             }
             if focus {

@@ -19,7 +19,7 @@ use wayland_client::protocol::{
     wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, backend::ObjectId, delegate_noop};
-use wayland_protocols::ext::session_lock::v1::client::{ext_session_lock_manager_v1, ext_session_lock_v1};
+use wayland_protocols::ext::session_lock::v1::client::{ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1;
@@ -32,7 +32,7 @@ use xkbcommon::xkb::compose;
 use super::runtime;
 use surface::Inner;
 
-pub use clipboard::{OWN_MIME, clear_after_paste, clear_selection, on_selection, paste, read_selection, set_selection};
+pub use clipboard::{OWN_MIME, Payload, SECRET_HINT, clear_after_paste, clear_selection, on_selection, paste, read_selection, set_selection};
 pub use lock::{is_locking, lock, lock_surface, unlock};
 pub use screencopy::{Capture, capture};
 pub use shm::{ShmImage, ShmPixels};
@@ -158,6 +158,9 @@ pub enum LockEvent {
 
 enum Ev {
     Configure(ObjectId, u32, u32),
+    /// a lock surface's configure serial, acked right before its Configure is handled: committing the
+    /// old size after the ack (a scale change queued ahead of it) is a protocol error
+    AckLock(ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, u32),
     Closed(ObjectId),
     Key(xkb::Keycode, bool),
     KeyboardEnter(ObjectId),
@@ -288,6 +291,12 @@ fn handle(ev: Ev) {
         Ev::Configure(id, w, h) => {
             if let Some(s) = surface(&id) {
                 s.configure(w, h);
+            }
+        }
+        Ev::AckLock(l, serial) => {
+            // gone with its output meanwhile
+            if l.is_alive() {
+                l.ack_configure(serial);
             }
         }
         Ev::Closed(id) => {

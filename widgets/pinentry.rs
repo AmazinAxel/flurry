@@ -125,6 +125,12 @@ fn finish(reply: Option<&[u8]>) {
     window::set_visible(NAME, false);
 }
 
+/// The lock engaged: an open (or still arriving) request is cancelled to the agent and the dialog
+/// hidden, its field cleared with it.
+pub fn cancel_open() {
+    finish(None);
+}
+
 fn on_readable() {
     let fd = PENDING.with(|p| p.borrow().as_ref().map(|p| p.stream.as_raw_fd()));
     let Some(fd) = fd else { return };
@@ -329,7 +335,12 @@ fn ask(kind: &str, err: &str, desc: &str, prompt: &str) -> Option<Vec<u8>> {
     s.write_all(format!("{kind}\t{}\t{}\t{}\n", clean(err), clean(desc), clean(prompt)).as_bytes()).ok()?;
     // 4096 up front: a PIN never makes it reallocate (and leave an unwiped copy behind)
     let mut reply = Vec::with_capacity(4096);
-    s.read_to_end(&mut reply).ok()?;
+    crate::ui::entry::mlock(reply.as_ptr(), reply.capacity());
+    // capped at the capacity: a longer reply is cut, never reallocated; a failed read wipes what came
+    if std::io::Read::take(&mut s, 4096).read_to_end(&mut reply).is_err() {
+        wipe_bytes(&mut reply);
+        return None;
+    }
     if reply.first() != Some(&b'D') {
         wipe_bytes(&mut reply);
         return None;
@@ -381,6 +392,7 @@ pub fn client() -> ! {
                 match r {
                     Some(mut pin) => {
                         let mut buf = Vec::with_capacity(pin.len() * 3 + 8);
+                        crate::ui::entry::mlock(buf.as_ptr(), buf.capacity());
                         if !pin.is_empty() {
                             buf.extend_from_slice(b"D ");
                             escape_into(&mut buf, &pin);

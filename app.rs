@@ -101,6 +101,7 @@ fn single_instance() {
     let lock = std::fs::OpenOptions::new().write(true).create(true).mode(0o600).open(format!("{dir}/flurry.lock"));
     match lock {
         Ok(f) if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 => std::mem::forget(f),
+        // the only exit 0 (RestartPreventExitStatus=0): nothing is locked or locking yet here
         Ok(_) => std::process::exit(0),
         Err(e) => eprintln!("flurry: lock file: {e}"),
     }
@@ -125,6 +126,10 @@ fn parse_request(line: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn main() {
+    // passwords and passphrases pass through here: no core dumps, no same-user ptrace/proc/mem
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
     // gpg-agent runs this binary as pinentry-flurry: forward to the running shell, no Wayland
     if std::env::args_os().next().is_some_and(|a| a.to_string_lossy().ends_with("pinentry-flurry")) {
         widgets::pinentry::client();
@@ -153,6 +158,7 @@ fn main() {
     clipboard::clipboard::clipboard();
     clipboard::compress::compress_window();
     clipboard::compress::compress_progress();
+    clipboard::compress::expire_outputs(); // left by an earlier run
     widgets::record::record::record_menu();
     focus::focus_task();
     widgets::osd::osd::osd();
@@ -173,7 +179,7 @@ fn main() {
         lib::logind::start();
         lockscreen::start();
         if lockscreen::was_locked() {
-            lockscreen::lock_screen(); // restarted while locked: lock again
+            lockscreen::relock(); // restarted while locked: lock again, retrying until it holds
         }
         lib::notifd::start();
         lib::battery::start();
