@@ -160,7 +160,7 @@ fn filter_files(load: WebResourceLoad, page: Option<&url::Url>) {
     let dir = page.and_then(|p| p.to_file_path().ok()).and_then(|p| p.parent()?.canonicalize().ok());
     let own = dir.is_some_and(|dir| url.to_file_path().ok().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(&dir)));
     if !own {
-        let url = url.clone();
+        let url = url.as_url().clone();
         load.intercept(WebResourceResponse::new(url)).cancel();
     }
 }
@@ -655,7 +655,7 @@ fn main() {
     prefs.dom_intersection_observer_enabled = true;
     prefs.dom_async_clipboard_enabled = true;
     prefs.dom_fontface_enabled = true;
-    prefs.layout_variable_fonts_enabled = true;
+    prefs.layout_css_font_variations_enabled = true;
     prefs.user_agent = SAFARI_UA.into();
     prefs.editing_caret_blink_time = 0; // steady caret
     if let Some(bg) = std::env::args().nth(1).and_then(|a| u32::from_str_radix(&a, 16).ok()) {
@@ -1308,7 +1308,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 // A wheel notch is 15 compositor units; Servo scrolls that 1:1, far too slow.
                 let k = if state.wheel_source { 4.0 } else { 1.0 };
                 let delta = WheelDelta { x: x * k, y: y * k, z: 0.0, mode: WheelMode::DeltaPixel };
-                state.events.push(InputEvent::Wheel(WheelEvent::new(delta, point(state.pointer))));
+                state.events.push(InputEvent::Wheel(WheelEvent::new(delta, point(state.pointer), Modifiers::empty())));
             }
             _ => {}
         }
