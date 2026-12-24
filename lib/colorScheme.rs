@@ -4,6 +4,7 @@
 use crate::lib::dbus::{self, SignalFilter, method, set_prop};
 use crate::lib::xdg;
 use crate::settings;
+use crate::ui::runtime;
 use crate::ui::state::global_state;
 
 global_state! {
@@ -54,6 +55,7 @@ fn parse_scheme(out: &str) -> Option<bool> {
 thread_local! {
     /// flurry owns the dim: no read per press, reapplied when wl-gammarelay (re)appears
     static DIMMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LINKS: std::rc::Rc<runtime::Queue> = std::rc::Rc::default();
 }
 
 fn apply_dim() {
@@ -113,13 +115,22 @@ pub fn toggle_theme() {
             bus.send(method("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "KillUnit").append3(*u, "main", sig));
         }
     }
-    // GTK 4 takes its theme from gtk.css only; swapped in atomically
-    let css = format!("{}/gtk-4.0/gtk.css", xdg::config_dir());
-    let tmp = format!("{css}.flurry");
-    let _ = std::fs::remove_file(&tmp);
-    if let Err(e) = std::os::unix::fs::symlink(format!("{dir}/{theme}/gtk-4.0/gtk.css"), &tmp).and_then(|_| std::fs::rename(&tmp, &css)) {
-        eprintln!("flurry: {css}: {e}");
-    }
+    // GTK 4 takes its theme from gtk.css only; swapped in atomically, off the loop (a busy disk), one
+    // at a time and for the theme by then
+    runtime::spawn(async move {
+        let links = LINKS.with(Clone::clone);
+        let _turn = links.lock().await;
+        let theme = if dark().peek() { dark_theme } else { light_theme };
+        runtime::blocking(move || {
+            let css = format!("{}/gtk-4.0/gtk.css", xdg::config_dir());
+            let tmp = format!("{css}.flurry");
+            let _ = std::fs::remove_file(&tmp);
+            if let Err(e) = std::os::unix::fs::symlink(format!("{dir}/{theme}/gtk-4.0/gtk.css"), &tmp).and_then(|_| std::fs::rename(&tmp, &css)) {
+                eprintln!("flurry: {css}: {e}");
+            }
+        })
+        .await;
+    });
 }
 
 pub fn start() {

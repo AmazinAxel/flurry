@@ -213,6 +213,17 @@ impl Win {
         }
     }
 
+    /// Lays a hidden dialog out as its next show will on each output: its text is shaped and its
+    /// wallpaper blurs noted (`wallpaper::warm_blurs` makes them). `paint`: glyphs and shadows too.
+    pub fn rehearse(&self, paint: bool) {
+        if self.visible() {
+            return;
+        }
+        for o in wayland::outputs() {
+            wayland::rehearse(&mut (self.build)(None), &o, paint);
+        }
+    }
+
     /// The surfaces, collected: what's called on them may call back into the window.
     fn surfaces(&self) -> Vec<Rc<Surface>> {
         self.surfaces.borrow().iter().map(|(_, s)| s.clone()).collect()

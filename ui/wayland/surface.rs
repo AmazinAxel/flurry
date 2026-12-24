@@ -53,6 +53,37 @@ fn to_px(logical: u32, scale: u32) -> Option<u32> {
     u32::try_from(px.max(1)).ok()
 }
 
+/// What `node`, laid out in a `w`x`h` surface, paints: x, y, w, h in logical px, on whole buffer
+/// pixels (the step), so the subsurface lands on output pixels, unresampled.
+fn content_box(node: &Node, (w, h): (u32, u32), scale: u32) -> (f32, f32, u32, u32) {
+    let step = snap_step(scale) as f32;
+    let bounds = node.paint_bounds();
+    let x0 = ((bounds.left() / step).floor() * step).max(0.0);
+    let y0 = ((bounds.top() / step).floor() * step).max(0.0);
+    let x1 = ((bounds.right() / step).ceil() * step).min(w as f32).max(x0 + 1.0);
+    let y1 = ((bounds.bottom() / step).ceil() * step).min(h as f32).max(y0 + 1.0);
+    (x0, y0, (x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32)
+}
+
+/// The buffer size for a `content_box` and what maps the layout onto it.
+fn content_transform((x, y, w, h): (f32, f32, u32, u32), scale: u32) -> Option<(u32, u32, Transform)> {
+    let (pw, ph) = (to_px(w, scale)?, to_px(h, scale)?);
+    Some((pw, ph, Transform::from_scale(pw as f32 / w as f32, ph as f32 / h as f32).pre_translate(-x, -y)))
+}
+
+/// Lays `node` out as a window's content filling `output` and notes the backdrops it would paint; with
+/// `paint`, paints it too (into nothing), which leaves its glyphs and shadows cached.
+pub fn rehearse(node: &mut Node, output: &super::Output, paint: bool) {
+    let (size, scale) = (output.logical_size(), output.scale120());
+    node.allocate(0.0, 0.0, size.0 as f32, size.1 as f32);
+    let Some((pw, ph, ts)) = content_transform(content_box(node, size, scale), scale) else { return };
+    if !paint {
+        node.note_backdrops(ts);
+    } else if let Some(mut pm) = tiny_skia::Pixmap::new(pw, ph) {
+        node.paint(&mut pm.as_mut(), ts);
+    }
+}
+
 /// A subsurface with an empty input region (input goes to the parent), stacked above earlier ones.
 pub(super) fn subsurface(c: &Ctx, parent: &wl_surface::WlSurface) -> (wl_surface::WlSurface, wl_subsurface::WlSubsurface) {
     let wl = c.compositor.create_surface(&c.qh, ());
@@ -981,7 +1012,6 @@ impl Inner {
         }
         let (w, h) = self.size.get();
         let scale = self.scale.get().max(1);
-        let step = snap_step(scale) as f32;
         node.allocate(0.0, 0.0, w as f32, h as f32);
 
         // main-surface state (backdrop, subsurface position) that needs a commit even with no new frame
@@ -992,20 +1022,15 @@ impl Inner {
             if let Some(g) = &self.gradient {
                 g.update(w, h, scale);
             }
-            // on whole buffer pixels (the step): the subsurface lands on output pixels, unresampled
-            let bounds = node.paint_bounds();
-            let x0 = ((bounds.left() / step).floor() * step).max(0.0);
-            let y0 = ((bounds.top() / step).floor() * step).max(0.0);
-            let x1 = ((bounds.right() / step).ceil() * step).min(w as f32).max(x0 + 1.0);
-            let y1 = ((bounds.bottom() / step).ceil() * step).min(h as f32).max(y0 + 1.0);
-            (c.wl.clone(), x0, y0, (x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32)
+            let (x, y, bw, bh) = content_box(&node, (w, h), scale);
+            (c.wl.clone(), x, y, bw, bh)
         } else {
             (self.wl.clone(), 0.0, 0.0, w, h)
         };
 
         // the buffer at the exact (possibly fractional) scale, mapped back onto the logical size by
         // the viewport: never rendered at the next integer scale and downsampled by the compositor
-        let (Some(pw), Some(ph)) = (to_px(bw, scale), to_px(bh, scale)) else { return };
+        let Some((pw, ph, ts)) = content_transform((ox, oy, bw, bh), scale) else { return };
         // content placement (subsurface position, viewport crop): its own state goes up with the
         // content's commit below, or alone if no frame does
         let mut content_changed = false;
@@ -1017,7 +1042,6 @@ impl Inner {
                 content_changed = true;
             }
         }
-        let ts = Transform::from_scale(pw as f32 / bw as f32, ph as f32 / bh as f32).pre_translate(-ox, -oy);
         let mut items = Items::default();
         node.paint_items(ts, &mut items);
         let plan = self.damage.borrow().plan(&items, (pw, ph), ts.sx);

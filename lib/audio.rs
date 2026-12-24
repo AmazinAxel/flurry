@@ -688,6 +688,8 @@ pub const VOLUME_STEP: f64 = 0.05;
 
 pub fn step_volume(delta: Option<f64>) -> bool {
     let Some(s) = default_speaker().filter(Sink::known) else { return false };
+    // the user's change: first, so the OSD shows it
+    settled().set(true);
     let Some(d) = delta else {
         set_mute(&s, !s.mute);
         set_volume(&s, if s.mute { 1.0 } else { 0.0 });
@@ -704,6 +706,8 @@ pub fn step_volume(delta: Option<f64>) -> bool {
 }
 
 pub fn set_mute(sink: &Sink, mute: bool) {
+    // shown now, like the volume: the echo only confirms it
+    update_sink(sink.id, |s| s.mute = mute);
     apply(sink, None, Some(mute));
 }
 
@@ -805,14 +809,19 @@ mod tests {
         assert!((after.volume - d.volume).abs() < 1e-3, "{} -> {}", d.volume, after.volume);
         assert_eq!(after.mute, d.mute);
         let wpctl = |id: u32| String::from_utf8(std::process::Command::new("wpctl").args(["get-volume", &id.to_string()]).output().unwrap().stdout).unwrap();
-        let wait_for = |what: &str, id: u32, want: &dyn Fn(&Sink) -> bool| until(what, &|| speakers().peek().iter().any(|s| s.id == id && want(s)));
+        // changes show at once: a sync tells when the server has handled them
+        let synced = |what: &str| {
+            let seq = with(|p| p.conn.sync()).unwrap();
+            ROUTE_READS.with(|r| r.borrow_mut().push((seq, u32::MAX)));
+            until(what, &|| ROUTE_READS.with(|r| r.borrow().iter().all(|(s, _)| *s != seq)));
+        };
         // a routed sink: mute through its device Route, then back
         let routed = speakers().peek().into_iter().find(|s| s.routed).expect("a routed sink");
         set_mute(&routed, !routed.mute);
-        wait_for("the routed mute", routed.id, &|s| s.mute != routed.mute);
+        synced("the routed mute");
         println!("wpctl after mute: {}", wpctl(routed.id).trim());
         set_mute(&routed, routed.mute);
-        wait_for("the routed unmute", routed.id, &|s| s.mute == routed.mute);
+        synced("the routed unmute");
         println!("wpctl restored: {}", wpctl(routed.id).trim());
         // a deviceless sink: node Props
         if let Some(null) = speakers().peek().into_iter().find(|s| !s.routed && s.device.is_none()) {

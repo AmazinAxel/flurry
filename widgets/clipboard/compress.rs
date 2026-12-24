@@ -276,12 +276,12 @@ fn compress() {
         return;
     };
     let out = format!("{dir}/{base}_{id}.mp4");
-    if let Some(old) = LAST_OUT.with(|l| l.borrow_mut().replace(out.clone()))
-        && old != source
-    {
-        let _ = std::fs::remove_file(old);
-    }
+    let old = LAST_OUT.with(|l| l.borrow_mut().replace(out.clone())).filter(|old| *old != source);
     runtime::spawn(async move {
+        // unlinking a big file takes a while: never on the loop
+        if let Some(old) = old {
+            remove(old).await;
+        }
         // the history was wiped (the lock does): nothing may be left, nor started
         let wiped = || LAST_OUT.with(|l| l.borrow().as_deref() != Some(out.as_str()));
         let result: Result<(), String> = async {
@@ -324,7 +324,7 @@ fn compress() {
             .collect();
             ffmpeg(&src, &dst, demux, args, duration * 1e6).await?;
             if wiped() {
-                let _ = std::fs::remove_file(&out);
+                remove(out.clone()).await;
             } else {
                 copy_uri(&out);
                 expire_outputs(); // arms the timer
@@ -333,13 +333,17 @@ fn compress() {
         }
         .await;
         if result.is_err() {
-            let _ = std::fs::remove_file(&out); // a partial output
+            remove(out.clone()).await; // a partial output
             if !wiped() {
                 crate::lib::notifySend::notify_send("Compress", "warning", "Compression failed", vec![]);
             }
         }
         progress().set(-1.0);
     });
+}
+
+async fn remove(path: String) {
+    runtime::blocking(move || std::fs::remove_file(path)).await;
 }
 
 /// A history wipe takes every output (the history pointed at them) too; one still being

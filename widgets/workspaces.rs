@@ -29,17 +29,29 @@ thread_local! {
     static QUEUED: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
     /// windows came, went or moved since the last tree read: the next flash reads it first
     static STALE: Cell<bool> = const { Cell::new(false) };
+    /// bumped by every focus event: a reply asked for before one is older than it
+    static FOCUS_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Focused from GET_WORKSPACES; occupied (workspaces holding windows, so an empty one visible on
-/// another monitor isn't) and the scratchpad count from GET_TREE.
+/// another monitor isn't) and the scratchpad count from GET_TREE. Both land later: a flash that is
+/// up by then redraws.
 fn update() {
-    if let Some(list) = sway::workspaces() {
-        let f = list.arr().iter().find(|w| w.get("focused").bool() == Some(true)).and_then(|w| w.get("num").int()).unwrap_or(0);
-        focused().set(f);
-    }
-    let Some(tree) = sway::tree() else { return };
+    let seq = FOCUS_SEQ.get();
+    sway::workspaces(move |list| {
+        if let Some(list) = list.filter(|_| FOCUS_SEQ.get() == seq) {
+            focused().set(list.arr().iter().find(|w| w.get("focused").bool() == Some(true)).and_then(|w| w.get("num").int()).unwrap_or(0));
+        }
+    });
     STALE.set(false);
+    sway::tree(|tree| {
+        if let Some(tree) = tree {
+            count_windows(&tree);
+        }
+    });
+}
+
+fn count_windows(tree: &crate::lib::json::Json) {
     let workspaces = || tree.get("nodes").arr().iter().flat_map(|o| o.get("nodes").arr());
     occupied().set(
         workspaces()
@@ -60,6 +72,7 @@ fn apply_event(ev: &crate::lib::json::Json) -> bool {
     let change = ev.get("change").str();
     match change {
         Some("focus") => {
+            FOCUS_SEQ.set(FOCUS_SEQ.get() + 1);
             focused().set(num("current").unwrap_or(0));
             false
         }
@@ -125,6 +138,9 @@ pub fn workspaces() {
         f.set_slide(-(w + SPACE_L), 0.0);
         Node::hbox(base.inherit(), 0.0, vec![n]).size(w, h).align(Align::Start, Align::Start)
     });
+    w.watch(&focused());
+    w.watch(&occupied());
+    w.watch(&scratchpad());
     // a burst of events (a workspace switch sends several) is one read on the next idle pass
     sway::subscribe(&["workspace", "window"], move |ev| {
         // window events carry the container, workspace events don't; windows opening, closing or

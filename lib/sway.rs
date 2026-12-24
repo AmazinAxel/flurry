@@ -1,6 +1,9 @@
 // i3-ipc over $SWAYSOCK: requests on one kept socket, every subscription on one shared event socket.
+// Requests go out at once and never wait: replies come back through the poll loop (sway may be busy
+// for a while, say with a mode set). Only the `_now` reads block, at launch, before the loop runs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -42,8 +45,92 @@ fn connect() -> Option<UnixStream> {
     UnixStream::connect(std::env::var_os("SWAYSOCK")?).ok()
 }
 
+type ReplyCb = Box<dyn FnOnce(Option<Json>)>;
+
+struct Requests {
+    sock: UnixStream,
+    /// unsent (a full socket): goes on POLLOUT
+    out: Vec<u8>,
+    buf: Vec<u8>,
+    /// one per request unanswered, in order; None: nobody reads that reply
+    waiting: VecDeque<Option<ReplyCb>>,
+}
+
 thread_local! {
-    static SOCK: RefCell<Option<UnixStream>> = const { RefCell::new(None) };
+    static REQUESTS: RefCell<Option<Requests>> = const { RefCell::new(None) };
+}
+
+impl Requests {
+    fn flush(&mut self) {
+        while !self.out.is_empty() {
+            match self.sock.write(&self.out) {
+                Ok(n) => drop(self.out.drain(..n)),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return runtime::poll_out(self.sock.as_raw_fd()),
+                // the read side reports the lost connection
+                Err(_) => return self.out.clear(),
+            }
+        }
+    }
+}
+
+/// Sends a request now; `cb` gets the reply once it comes (None: no sway, or the connection broke).
+fn send(kind: u32, payload: &str, cb: Option<ReplyCb>) {
+    if REQUESTS.with(|r| r.borrow().is_none()) {
+        let Some(sock) = connect().filter(|s| s.set_nonblocking(true).is_ok()) else {
+            if let Some(cb) = cb {
+                cb(None);
+            }
+            return;
+        };
+        adopt(sock);
+    }
+    REQUESTS.with(|r| {
+        if let Some(r) = r.borrow_mut().as_mut() {
+            r.out.extend(encode(kind, payload));
+            r.waiting.push_back(cb);
+            r.flush();
+        }
+    });
+}
+
+fn adopt(sock: UnixStream) {
+    runtime::watch(sock.as_raw_fd(), read_replies);
+    REQUESTS.with(|r| *r.borrow_mut() = Some(Requests { sock, out: vec![], buf: vec![], waiting: VecDeque::new() }));
+}
+
+fn read_replies() {
+    let mut chunk = [0u8; 65536];
+    let mut open = true;
+    let got: Vec<(Option<ReplyCb>, Option<String>)> = REQUESTS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(r) = slot.as_mut() else { return vec![] };
+        r.flush();
+        loop {
+            match r.sock.read(&mut chunk) {
+                Ok(n) if n > 0 => r.buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                _ => {
+                    open = false;
+                    break;
+                }
+            }
+        }
+        let mut got: Vec<_> = decode(&mut r.buf).into_iter().map(|(_, body)| (r.waiting.pop_front().flatten(), Some(body))).collect();
+        if !open {
+            runtime::unwatch(r.sock.as_raw_fd());
+            got.extend(r.waiting.drain(..).map(|cb| (cb, None)));
+            *slot = None;
+        }
+        got
+    });
+    // run outside the borrow: a handler may send
+    for (cb, body) in got {
+        if let Some(cb) = cb {
+            cb(body.and_then(|b| json::parse(&b)));
+        }
+    }
 }
 
 fn request(sock: &mut UnixStream, kind: u32, payload: &str) -> std::io::Result<String> {
@@ -59,47 +146,34 @@ fn request(sock: &mut UnixStream, kind: u32, payload: &str) -> std::io::Result<S
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Blocking round trip on the kept local socket; sway replies within microseconds.
-/// A stuck sway costs at most the 1s timeout, not the whole loop.
-fn roundtrip(kind: u32, payload: &str) -> Option<Json> {
-    SOCK.with(|s| {
-        let mut s = s.borrow_mut();
-        for attempt in 0..2 {
-            if s.is_none() {
-                *s = connect().filter(|c| {
-                    let t = Some(std::time::Duration::from_secs(1));
-                    c.set_read_timeout(t).is_ok() && c.set_write_timeout(t).is_ok()
-                });
-            }
-            match request(s.as_mut()?, kind, payload) {
-                Ok(body) => return json::parse(&body),
-                Err(e) => {
-                    // a late reply would answer the next request: start over on a fresh socket
-                    *s = None;
-                    if attempt == 1 || matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
-                        return None;
-                    }
-                }
-            }
-        }
-        None
-    })
+/// Blocking round trip on a socket of its own, 1s at most. Launch only: nothing is on screen and no
+/// binding is served yet.
+fn read_now(kind: u32) -> Option<Json> {
+    let mut sock = connect()?;
+    let t = Some(std::time::Duration::from_secs(1));
+    sock.set_read_timeout(t).ok()?;
+    sock.set_write_timeout(t).ok()?;
+    json::parse(&request(&mut sock, kind, "").ok()?)
+}
+
+pub fn tree_now() -> Option<Json> {
+    read_now(4)
 }
 
 pub fn command(cmd: &str) {
-    let _ = roundtrip(0, cmd);
+    send(0, cmd, None);
 }
 
-pub fn outputs() -> Option<Json> {
-    roundtrip(3, "")
+pub fn outputs(cb: impl FnOnce(Option<Json>) + 'static) {
+    send(3, "", Some(Box::new(cb)));
 }
 
-pub fn tree() -> Option<Json> {
-    roundtrip(4, "")
+pub fn tree(cb: impl FnOnce(Option<Json>) + 'static) {
+    send(4, "", Some(Box::new(cb)));
 }
 
-pub fn workspaces() -> Option<Json> {
-    roundtrip(1, "")
+pub fn workspaces(cb: impl FnOnce(Option<Json>) + 'static) {
+    send(1, "", Some(Box::new(cb)));
 }
 
 /// The event type sway numbers `name` with (the low bits of its message type).
@@ -229,15 +303,15 @@ pub fn step_workspace(cur: i64, forward: bool, take: bool) {
 thread_local! {
     /// the focused workspace holds windows other than TERMINAL_TILED_WITH: kept current from
     /// events so a keypress needs no tree read
-    static TERMINAL_FLOATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static TERMINAL_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TERMINAL_FLOATS: Cell<bool> = const { Cell::new(false) };
+    static TERMINAL_QUEUED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Opens the terminal setting, floating when the focused workspace holds other apps; `args`
 /// (whitespace-split, no quoting) are appended: the command it runs.
 pub fn open_terminal(args: &str) {
     use crate::settings::{TERMINAL, TERMINAL_FLOATING};
-    let float = TERMINAL_FLOATS.with(std::cell::Cell::get);
+    let float = TERMINAL_FLOATS.get();
     let base = if float { TERMINAL_FLOATING } else { TERMINAL };
     let argv: Vec<String> = base.iter().copied().chain(args.split_whitespace()).map(String::from).collect();
     crate::lib::apps::launch(&argv);
@@ -282,40 +356,48 @@ fn refresh_terminal() {
         }
         tiled.iter().chain(floating).any(other)
     }
-    if let Some(t) = tree() {
-        TERMINAL_FLOATS.with(|f| f.set(focused_ws(&t).is_some_and(other)));
-    }
+    tree(|t| {
+        if let Some(t) = t {
+            TERMINAL_FLOATS.set(focused_ws(&t).is_some_and(other));
+        }
+    });
 }
 
-pub fn focused_output() -> Option<String> {
-    outputs()?.arr().iter().find(|o| o.get("focused").bool() == Some(true)).and_then(|o| o.get("name").str().map(String::from))
+/// The focused one's name in a GET_OUTPUTS reply.
+pub fn focused_output(outputs: &Json) -> Option<&str> {
+    outputs.arr().iter().find(|o| o.get("focused").bool() == Some(true))?.get("name").str()
 }
 
 thread_local! {
-    static OUTPUT_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OUTPUT_QUEUED: Cell<bool> = const { Cell::new(false) };
+    /// bumped by every focus event: a reply asked for before one is older than it
+    static FOCUS_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Keeps the toolkit's active output on sway's focused one, where windows that aren't per monitor
 /// open: from workspace focus events (each names its output), so a keypress reads nothing. Output
 /// changes (one unplugged, focus moving with it) re-read it once per burst.
 pub fn track_focused_output() {
-    let refresh = || {
-        if let Some(name) = focused_output() {
-            crate::ui::wayland::set_active_output(&name);
-        }
-    };
-    refresh();
-    subscribe(&["workspace", "output"], move |ev| {
+    if let Some(name) = read_now(3).as_ref().and_then(focused_output) {
+        crate::ui::wayland::set_active_output(name);
+    }
+    subscribe(&["workspace", "output"], |ev| {
         let change = ev.get("change").str();
         let current = ev.get("current").get("output").str();
         // workspace events carry "current", output events don't
         let stale = current.is_none() || change == Some("move");
         if let (Some("focus"), Some(out)) = (change, current) {
+            FOCUS_SEQ.set(FOCUS_SEQ.get() + 1);
             crate::ui::wayland::set_active_output(out);
         } else if stale && !OUTPUT_QUEUED.with(|q| q.replace(true)) {
-            runtime::idle(move || {
-                OUTPUT_QUEUED.with(|q| q.set(false));
-                refresh();
+            runtime::idle(|| {
+                OUTPUT_QUEUED.set(false);
+                let seq = FOCUS_SEQ.get();
+                outputs(move |o| {
+                    if let Some(name) = o.as_ref().and_then(focused_output).filter(|_| FOCUS_SEQ.get() == seq) {
+                        crate::ui::wayland::set_active_output(name);
+                    }
+                });
             });
         }
     });
@@ -359,6 +441,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A sway that answers late (or never) holds nothing up; replies find their request in order.
+    #[test]
+    fn requests_never_wait() {
+        let (ours, mut sway) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        adopt(ours);
+        let got = Rc::new(RefCell::new(vec![]));
+        let (a, b) = (got.clone(), got.clone());
+        command("workspace number 2");
+        workspaces(move |r| a.borrow_mut().push(r.map(|j| j.arr().len())));
+        tree(move |r| b.borrow_mut().push(r.map(|j| j.arr().len())));
+        let mut sent = vec![0u8; 256];
+        let n = sway.read(&mut sent).unwrap();
+        sent.truncate(n);
+        assert_eq!(decode(&mut sent), vec![(0, "workspace number 2".into()), (1, String::new()), (4, String::new())]);
+        runtime::iterate(false);
+        assert!(got.borrow().is_empty());
+        sway.write_all(&[encode(0, "[{}]"), encode(1, "[1,2]")].concat()).unwrap();
+        runtime::iterate(false);
+        assert_eq!(*got.borrow(), [Some(2)]);
+        // gone: what it still owed fails (shut down, not dropped: a child another test forks holds a copy)
+        sway.shutdown(std::net::Shutdown::Both).unwrap();
+        runtime::iterate(false);
+        assert_eq!(*got.borrow(), [Some(2), None]);
+        assert!(REQUESTS.with(|r| r.borrow().is_none()));
     }
 
     #[test]

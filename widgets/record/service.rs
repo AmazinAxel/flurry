@@ -10,6 +10,7 @@ use crate::lib::process::{self, Proc};
 use crate::lib::sway;
 use crate::lib::time::{format, now_secs};
 use crate::ui::state::global_state;
+use crate::ui::wayland;
 
 /// A clipper that dies sooner than this after starting is reported instead of restarted.
 const MIN_RUN: Duration = Duration::from_secs(60);
@@ -58,7 +59,7 @@ fn sync_clipper(restart: bool) {
     if !want || CLIPPER.with(|c| c.borrow().is_some()) {
         return;
     }
-    let Some(monitor) = sway::focused_output() else { return };
+    let Some(monitor) = wayland::active_output_name() else { return };
     let clips = format!("{}/Clips", videos());
     let started = Instant::now();
     let exit = {
@@ -92,11 +93,18 @@ pub fn start() {
     is_rec().subscribe(|| crate::lib::audio::blink_mute_led(is_rec().peek()));
     // an output change can take the clipper's output away (or bring the first one)
     sway::subscribe(&["output"], |_| {
-        let Some(mon) = CLIPPER.with(|c| c.borrow().as_ref().map(|(_, m)| m.clone())) else { return sync_clipper(false) };
-        let active = sway::outputs().is_some_and(|o| o.arr().iter().any(|x| x.get("name").str() == Some(mon.as_str()) && x.get("active").bool() == Some(true)));
-        if !active {
-            sync_clipper(true);
-        }
+        sway::outputs(|outs| {
+            let Some(outs) = outs else { return };
+            // the tracked one may be the output that just went
+            if let Some(name) = sway::focused_output(&outs) {
+                wayland::set_active_output(name);
+            }
+            let Some(mon) = CLIPPER.with(|c| c.borrow().as_ref().map(|(_, m)| m.clone())) else { return sync_clipper(false) };
+            let active = outs.arr().iter().any(|x| x.get("name").str() == Some(mon.as_str()) && x.get("active").bool() == Some(true));
+            if !active {
+                sync_clipper(true);
+            }
+        });
     });
 }
 
@@ -104,7 +112,7 @@ pub fn start_rec() {
     if REC.with(|r| r.borrow().is_some()) {
         return;
     }
-    let Some(monitor) = sway::focused_output() else { return };
+    let Some(monitor) = wayland::active_output_name() else { return };
     stop_clipper();
     let file = format!("{}/Captures/{}.mp4", videos(), format(now_secs() as i64, "%Y-%m-%d_%H-%M-%S"));
     let exit = {

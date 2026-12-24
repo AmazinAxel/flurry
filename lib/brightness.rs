@@ -1,6 +1,8 @@
 // Backlight via sysfs (no udev): written directly when the file is writable (a udev rule), else
-// through logind.
+// through logind. The level asked for shows at once; the write (a panel can take milliseconds over
+// it) runs on a worker thread.
 
+use std::cell::Cell;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
@@ -57,53 +59,92 @@ pub fn icon(level: f64) -> &'static str {
     }
 }
 
-/// Direct sysfs write: synchronous, no bus round trip.
-fn write(v: u32) -> bool {
-    std::fs::write(path(), v.to_string()).is_ok()
+fn next(req: u32, max: u32, up: bool) -> u32 {
+    let delta = (max as f64 * 0.15).round().max(1.0) as u32;
+    if up { req.saturating_add(delta).min(max) } else { req.saturating_sub(delta) }
 }
 
-fn actual() -> u32 {
-    read(&format!("{DIR}/{}/actual_brightness", screen()))
+/// Writes `v`, stepping on `up` until the panel's actual level moves (amdgpu maps a range of low
+/// requests to one floor level) or the end is reached; None: not writable. Blocks: workers only.
+fn write(dir: &str, max: u32, mut v: u32, up: bool) -> Option<u32> {
+    let actual = || read(&format!("{dir}/actual_brightness"));
+    let start = actual();
+    loop {
+        std::fs::write(format!("{dir}/brightness"), v.to_string()).ok()?;
+        let on = next(v, max, up);
+        if on == v || actual() != start {
+            return Some(v);
+        }
+        v = on;
+    }
 }
 
-/// Brightness keys: steps the requested level 15% until the panel's actual level moves (amdgpu maps
-/// a range of low requests to one floor level) or the end is reached; the OSD shows either way.
+thread_local! {
+    /// a write is running, and where the presses since add up to: (level, direction)
+    static WRITING: Cell<bool> = const { Cell::new(false) };
+    static WANTED: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
+}
+
+fn show(v: u32) {
+    let v = v as f64 / max().max(1) as f64;
+    // the OSD shows even at an end, where nothing changes
+    if brightness().peek() == v { brightness().notify() } else { brightness().set(v) }
+}
+
+/// Brightness keys: 15% up or down from the level shown. Presses during a write add up and go out
+/// as one when it ends.
 pub fn step(up: bool) {
-    thread_local! {
-        /// level last sent while a step is in flight, so fast repeats build on it instead of the stale sysfs value
-        static PENDING: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-    }
-    fn show() {
-        PENDING.set(None);
-        // the requested level: amdgpu's floor (actual) sits a few % above a request of 0
-        let v = read(&path()) as f64 / max().max(1) as f64;
-        if brightness().peek() == v {
-            brightness().notify();
-        } else {
-            brightness().set(v);
-        }
-    }
-    fn go(req: u32, start: u32, up: bool) {
-        let max = max();
-        let delta = (max as f64 * 0.15).round().max(1.0) as u32;
-        let next = if up { req.saturating_add(delta).min(max) } else { req.saturating_sub(delta) };
-        if next == req {
-            return show();
-        }
-        if write(next) {
-            return if actual() == start { go(next, start, up) } else { show() };
-        }
-        PENDING.set(Some(next));
-        // a failed write (or no bus) stops here rather than stepping on
-        let sent = crate::lib::logind::set_brightness_then(&screen(), next, move |ok| if ok && actual() == start { go(next, start, up) } else { show() });
-        if !sent {
-            show();
-        }
-    }
-    if max() == 0 {
+    let max = max();
+    if max == 0 {
         return;
     }
-    go(PENDING.get().unwrap_or_else(|| read(&path())), actual(), up);
+    // the level shown is the one requested: amdgpu's actual floor sits a few % above a request of 0
+    let req = (brightness().peek() * max as f64).round() as u32;
+    let v = next(req, max, up);
+    show(v);
+    if v != req {
+        WANTED.set(Some((v, up)));
+        send();
+    }
+}
+
+fn send() {
+    if WRITING.get() {
+        return;
+    }
+    let Some((v, up)) = WANTED.take() else { return };
+    WRITING.set(true);
+    runtime::spawn(async move {
+        let (dir, max) = (format!("{DIR}/{}", screen()), max());
+        let mut got = runtime::blocking(move || write(&dir, max, v, up)).await.flatten();
+        if got.is_none() {
+            got = through_logind(v, up).await;
+        }
+        WRITING.set(false);
+        if WANTED.get().is_some() {
+            return send();
+        }
+        // where it ended: further along (a floor stepped over), or not moved at all (refused)
+        let at = got.unwrap_or_else(|| read(&path())) as f64 / max as f64;
+        brightness().set(at);
+    });
+}
+
+/// `write` over logind; None when it refuses (or there is no bus).
+async fn through_logind(mut v: u32, up: bool) -> Option<u32> {
+    let actual = || read(&format!("{DIR}/{}/actual_brightness", screen()));
+    let start = actual();
+    loop {
+        let (tx, rx) = runtime::oneshot();
+        if !crate::lib::logind::set_brightness_then(&screen(), v, move |ok| tx.send(ok)) || rx.await != Some(true) {
+            return None;
+        }
+        let on = next(v, max(), up);
+        if on == v || actual() != start || WANTED.get().is_some() {
+            return Some(v);
+        }
+        v = on;
+    }
 }
 
 /// The backlight core sysfs_notify()s actual_brightness on every change (keys, logind, other tools),
@@ -126,6 +167,29 @@ pub fn monitor() {
             runtime::unwatch(fd);
             return;
         }
-        brightness().set(read(&path()) as f64 / max().max(1) as f64);
+        // our own write: what it asks for shows already
+        if !WRITING.get() {
+            brightness().set(read(&path()) as f64 / max().max(1) as f64);
+        }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_past_a_floor() {
+        let dir = std::env::temp_dir().join(format!("flurry-backlight-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        // a panel whose actual level never moves: on to the end
+        std::fs::write(dir.join("actual_brightness"), "7").unwrap();
+        assert_eq!(write(d, 100, 85, true), Some(100));
+        assert_eq!(read(&format!("{d}/brightness")), 100);
+        assert_eq!(write(d, 100, 20, false), Some(0));
+        assert_eq!(write("/nonexistent", 100, 20, false), None);
+        assert_eq!((next(90, 100, true), next(10, 100, false), next(3, 5, true)), (100, 0, 4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

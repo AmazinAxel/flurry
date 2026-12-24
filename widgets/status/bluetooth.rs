@@ -7,7 +7,7 @@ use xkbcommon::xkb::Keysym;
 use crate::lib::bluetooth::{self as bt, Device, bt as bt_state};
 use crate::lib::deviceMenu::{DeviceMenu, FocusMemory, Trailing, aside_row, device_menu, device_row};
 use crate::lib::json;
-use crate::lib::menuState::{current, focus_menu};
+use crate::lib::menuState::{building, current, focus_menu};
 use crate::ui::node::{Node, Style};
 use crate::ui::runtime::{self, Timer};
 use crate::ui::state::global_state;
@@ -20,6 +20,7 @@ const SCAN_MS: u64 = 60_000;
 thread_local! {
     static SCAN_TIMER: Cell<Option<Timer>> = const { Cell::new(None) };
     static FOCUSED: FocusMemory = const { FocusMemory::new("bt:") };
+    static SAVES: std::rc::Rc<runtime::Queue> = std::rc::Rc::default();
 }
 
 fn order_path() -> String {
@@ -37,13 +38,21 @@ fn load_order() -> Vec<String> {
 fn save_order(addresses: &[String]) {
     let prev = order().peek();
     let next: Vec<String> = addresses.iter().cloned().chain(prev.into_iter().filter(|a| !addresses.contains(a))).collect();
-    let text = format!("[{}]", next.iter().map(|a| json::quote(a)).collect::<Vec<_>>().join(","));
-    let path = order_path();
-    if let Some(dir) = std::path::Path::new(&path).parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = crate::lib::xdg::write_atomic(&path, text.as_bytes(), 0o600);
     order().set(next);
+    // written (and synced) off the loop, one at a time: each the order by then
+    runtime::spawn(async {
+        let saves = SAVES.with(Clone::clone);
+        let _turn = saves.lock().await;
+        let text = format!("[{}]", order().peek().iter().map(|a| json::quote(a)).collect::<Vec<_>>().join(","));
+        runtime::blocking(move || {
+            let path = order_path();
+            if let Some(dir) = std::path::Path::new(&path).parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = crate::lib::xdg::write_atomic(&path, text.as_bytes(), 0o600);
+        })
+        .await;
+    });
 }
 
 global_state! {
@@ -72,7 +81,7 @@ fn listed(d: &Device) -> bool {
 
 /// Known devices in the saved order first, then the rest in discovery order.
 fn visible_devices() -> Vec<Device> {
-    if current().peek() != Some("bluetooth") {
+    if building() != Some("bluetooth") {
         return vec![];
     }
     let ord = order().peek();
@@ -80,6 +89,11 @@ fn visible_devices() -> Vec<Device> {
     let mut list = bt_state().with(|b| b.devices.clone());
     list.sort_by_key(rank);
     list
+}
+
+/// Rows the menu opens with.
+pub fn row_count() -> usize {
+    bt_state().with(|b| if b.powered() { b.devices.iter().filter(|d| listed(d)).count() } else { 0 })
 }
 
 fn first_listed() -> Option<Device> {

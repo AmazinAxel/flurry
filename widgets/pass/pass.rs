@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use crate::lib::clipboard::copy_login;
 use crate::lib::process::exec;
-use crate::lib::searchDialog::{SearchSpec, search_dialog};
+use crate::lib::searchDialog::{SearchSpec, rerun, search_dialog};
 use crate::lib::style::*;
 use crate::ui::node::{Align, Node};
 use crate::ui::{runtime, window};
@@ -58,6 +58,8 @@ fn load_entries() {
             && SHOWS.with(|s| s.get()) == show
         {
             ENTRIES.with(|e| *e.borrow_mut() = out.into_iter().map(with_lower).collect());
+            // typed ahead of the walk: searched now
+            rerun("pass");
         }
     });
 }

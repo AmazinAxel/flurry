@@ -66,6 +66,7 @@ pub fn wipe(s: &mut String) {
 
 /// `wipe` for bytes.
 pub fn wipe_bytes(v: &mut Vec<u8>) {
+    // a memset the compiler may not drop: a copied image is megabytes
     unsafe { libc::explicit_bzero(v.as_mut_ptr().cast(), v.capacity()) };
     v.clear();
 }

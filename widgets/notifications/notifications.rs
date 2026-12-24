@@ -27,7 +27,7 @@ thread_local! {
     /// usable height per output name: the cards scroll past it instead of outgrowing their output
     static MAX_HEIGHT: RefCell<HashMap<String, f32>> = RefCell::default();
     /// workspaces or outputs changed since MAX_HEIGHT was read
-    static HEIGHT_STALE: Cell<bool> = const { Cell::new(true) };
+    static HEIGHT_STALE: Cell<bool> = const { Cell::new(false) };
     /// a foot notification was activated; foot marks its window urgent in response
     static AWAIT_URGENT: Cell<bool> = const { Cell::new(false) };
 }
@@ -45,24 +45,31 @@ fn hidden(n: &Notification) -> bool {
 /// One arriving while hidden (streaming, focusing) is kept by notifd and shows once that ends.
 fn refresh() {
     let list = notifd::newest(|n| !hidden(n), MAX_SHOWN);
-    if !list.is_empty() && HEIGHT_STALE.with(|s| s.replace(false)) {
-        let _ = read_heights();
-    }
+    let any = !list.is_empty();
     shown().set(list);
+    if any && HEIGHT_STALE.replace(false) {
+        read_heights();
+    }
 }
 
-/// True when they changed.
-fn read_heights() -> bool {
+/// Asks sway for them; cards already up (at the last known heights) redraw if they changed.
+fn read_heights() {
     // usable area (bars and gaps excluded) of each output's visible workspace, plus the gap sway takes off
     // either side: the cards reach the bottom of the screen
-    let heights = sway::workspaces().map_or_else(HashMap::new, |ws| {
-        ws.arr()
+    sway::workspaces(|ws| {
+        let Some(ws) = ws else { return };
+        let heights: HashMap<String, f32> = ws
+            .arr()
             .iter()
             .filter(|w| w.get("visible").bool() == Some(true))
             .filter_map(|w| Some((w.get("output").str()?.to_string(), w.get("rect").get("height").int()? as f32 + 2.0 * SWAY_GAP)))
-            .collect()
+            .collect();
+        if MAX_HEIGHT.with(|m| m.replace(heights.clone()) != heights)
+            && let Some(w) = window::get("notifications").filter(|w| w.visible())
+        {
+            w.redraw();
+        }
     });
-    MAX_HEIGHT.with(|m| m.replace(heights.clone()) != heights)
 }
 
 /// `text` with runs of line breaks (and blank lines) collapsed into one.
@@ -174,13 +181,12 @@ pub fn notifications() {
     // read again now when cards are up (a monitor plugged in under them), else when the next one shows
     sway::subscribe(&["workspace", "output"], |_| {
         if shown().with(Vec::is_empty) {
-            HEIGHT_STALE.with(|s| s.set(true));
-        } else if read_heights()
-            && let Some(w) = window::get("notifications")
-        {
-            w.redraw();
+            HEIGHT_STALE.set(true);
+        } else {
+            read_heights();
         }
     });
+    read_heights();
     notifd::on_notified(|id| {
         let Some(n) = notifd::get(id) else { return };
         // dropped unseen: expired, not dismissed by the user

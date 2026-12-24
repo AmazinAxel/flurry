@@ -40,6 +40,7 @@ pub mod time;
 pub mod tmux;
 pub mod vpn;
 pub mod wallpaper;
+pub mod warm;
 pub mod wired;
 pub mod wrapFocus;
 pub mod xdg;
