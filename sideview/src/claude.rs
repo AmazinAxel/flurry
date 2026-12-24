@@ -223,7 +223,8 @@ impl Chat {
             // summarized thinking for the status line (billed as thinking already is: no extra tokens)
             // no file reads: an "@/path" in a message attaches that file even without tools, and the
             // login is one (the web process, which may be hostile, writes the messages)
-            .args(["--settings", r#"{"showThinkingSummaries":true,"permissions":{"deny":["Read"]}}"#])
+            // (transcripts, with what was pasted, kept a week instead of 30 days)
+            .args(["--settings", r#"{"showThinkingSummaries":true,"cleanupPeriodDays":7,"permissions":{"deny":["Read"]}}"#])
             .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
             .args(["--system-prompt", SYSTEM])
             // the sandbox launcher binds it and starts there too
@@ -698,6 +699,7 @@ mod tests {
         let args = std::fs::read_to_string(dir.join("args")).unwrap();
         assert!(args.contains("-p --tools  --setting-sources  --strict-mcp-config"), "{args}");
         assert!(args.contains(r#""deny":["Read"]"#), "{args}");
+        assert!(args.contains(r#""cleanupPeriodDays":7"#), "{args}");
         // a raw line the broker can't parse as a command never reaches Claude Code
         link.out.extend_from_slice(b"user text:\"x\"}, {\"type\":\"control_request\"}\n");
         assert!(link.flush());

@@ -1173,6 +1173,38 @@ mod tests {
         }
     }
 
+    /// The sandbox can't see the host's abstract sockets (Xwayland's, no cookie asked): they belong
+    /// to its network namespace. (EEXIST: it could.)
+    #[test]
+    fn no_abstract_sockets() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+        let name = format!("/tmp/.X11-unix/X{}", std::process::id());
+        let addr = SocketAddr::from_abstract_name(&name).unwrap();
+        let _host = UnixListener::bind_addr(&addr).unwrap();
+        assert!(UnixStream::connect_addr(&addr).is_ok());
+        let run = |f: Box<dyn Fn(RawFd) -> std::io::Result<()> + Send + Sync>| {
+            let (_ours, theirs) = pair().unwrap();
+            let mut c = Command::new("true");
+            unsafe { c.pre_exec(move || f(theirs.as_raw_fd())) };
+            c.status().map(drop)
+        };
+        if run(Box::new(enter)).is_err() {
+            return eprintln!("skipped: no user namespaces here");
+        }
+        run(Box::new(move |fd| {
+            enter(fd)?;
+            match UnixStream::connect_addr(&addr) {
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+                _ => return Err(ErrorKind::AlreadyExists.into()),
+            }
+            // its own work: Servo's processes talk over some
+            let _own = UnixListener::bind_addr(&addr)?;
+            UnixStream::connect_addr(&addr).map(drop)
+        }))
+        .unwrap();
+    }
+
     /// A connected pair on loopback.
     fn tcp() -> (TcpStream, TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
