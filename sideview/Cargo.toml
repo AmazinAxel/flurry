@@ -13,7 +13,7 @@ name = "flurry-sideview-broker"
 path = "src/broker.rs"
 
 [dependencies]
-servo = { version = "0.7.0", default-features = false, features = ["bundled", "js_jit"] }
+servo = { version = "0.9.0", default-features = false, features = ["bundled", "js_jit", "harfrust"] }
 # (no "clipboard": its arboard default uses data-control, hidden from this process; main.rs
 # copies through wl_data_device)
 wayland-client = "0.31"
