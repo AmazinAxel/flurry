@@ -36,7 +36,7 @@ pub use clipboard::{OWN_MIME, Payload, SECRET_HINT, clear_after_paste, clear_sel
 pub use lock::{is_locking, lock, lock_surface, unlock};
 pub use screencopy::{Capture, capture};
 pub use shm::{ShmImage, ShmPixels};
-pub use surface::{BuildFn, SlideStep, Surface};
+pub use surface::{BuildFn, SlideStep, Surface, rehearse};
 pub use zwlr_layer_shell_v1::Layer;
 pub use zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity as Keymode};
 
@@ -62,6 +62,15 @@ pub struct Output {
 impl Output {
     fn new(wl: wl_output::WlOutput) -> Output {
         Output { wl, name: String::new(), scale: 1, done: false, mode: (0, 0), logical: (0, 0), xdg: None }
+    }
+
+    /// Its size in logical px.
+    fn logical_size(&self) -> (u32, u32) {
+        if self.logical.0 > 0 && self.logical.1 > 0 {
+            return (self.logical.0 as u32, self.logical.1 as u32);
+        }
+        let k = self.scale.max(1);
+        ((self.mode.0 / k).max(1) as u32, (self.mode.1 / k).max(1) as u32)
     }
 
     /// The scale in 120ths: mode over logical size (either orientation), else the integer scale.
@@ -474,9 +483,13 @@ pub fn set_active_output(name: &str) {
     });
 }
 
+pub fn active_output_name() -> Option<String> {
+    ACTIVE_OUTPUT.with(|a| a.borrow().clone())
+}
+
 /// The active output, if it is known and announced.
 pub fn active_output() -> Option<Output> {
-    let name = ACTIVE_OUTPUT.with(|a| a.borrow().clone())?;
+    let name = active_output_name()?;
     ctx(|c| c.outputs.iter().find(|o| o.done && o.name == name).cloned())
 }
 

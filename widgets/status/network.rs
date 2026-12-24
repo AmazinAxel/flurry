@@ -68,6 +68,11 @@ fn shown() -> Vec<(String, WifiNet)> {
     nets().peek().into_iter().filter(|(p, n)| n.known || all || *p == conn || *p == joining).collect()
 }
 
+/// Rows the menu opens with.
+pub fn row_count() -> usize {
+    shown().len()
+}
+
 /// Signal is in 100*dBm units from iwd
 fn sig_level(mbm: i64) -> usize {
     [-6000, -7500, -8500].iter().position(|t| mbm >= *t).map_or(0, |i| 3 - i)
@@ -119,7 +124,10 @@ fn refresh() {
     let (current_net, joining, mut next) = iwd::with_objects(|objects| {
         let st = objects.get(&Path::from(station.as_str())).and_then(|i| i.get(STATION));
         let current_net = st.and_then(|p| p.get("ConnectedNetwork")).and_then(|v| v.0.as_str()).unwrap_or("").to_string();
-        let joining = st.and_then(|p| prop_str(p, "State")).as_deref() == Some("connecting");
+        let state = st.and_then(|p| prop_str(p, "State")).unwrap_or_default();
+        let joining = state == "connecting";
+        // on its way out: shown as gone already
+        let current_net = if state == "disconnecting" { String::new() } else { current_net };
         let mut next = vec![];
         for (path, mbm) in ordered {
             let Some(p) = objects.get(&Path::from(path.as_str())).and_then(|i| i.get(NETWORK)) else { continue };
@@ -151,24 +159,23 @@ fn refresh() {
     }
 }
 
-/// Powers Wi-Fi on or off (`None` toggles); true if this changed it.
-async fn set_power(on: Option<bool>) -> bool {
-    let Some(device) = iwd::device().await else { return false };
+/// Powers Wi-Fi on or off (`None` toggles). Shown at once: iwd answers once the radio is there.
+async fn set_power(on: Option<bool>) {
+    let Some(device) = iwd::device().await else { return };
     let next = on.unwrap_or(!iwd::powered().peek());
     if next == iwd::powered().peek() {
-        return false;
+        return;
     }
-    let Some(bus) = crate::lib::dbus::system() else { return false };
-    if bus.call(crate::lib::dbus::set_prop(iwd::IWD, &device, DEVICE, "Powered", next)).await.is_err() {
-        return false;
-    }
+    let Some(bus) = crate::lib::dbus::system() else { return };
     iwd::powered().set(next);
     if !next {
         clear();
-    } else {
+    }
+    let refused = bus.call(crate::lib::dbus::set_prop(iwd::IWD, &device, DEVICE, "Powered", next)).await.is_err();
+    // on: its networks; refused: what it still is
+    if next || refused {
         iwd::refresh().await;
     }
-    true
 }
 
 /// The menu has nothing to act on: a wired link carries the traffic, or streaming mode hides it.
@@ -359,6 +366,7 @@ pub fn activate(id: &str) -> Option<Option<String>> {
                 if station.is_empty() {
                     return Some(None);
                 }
+                connected().set(String::new());
                 runtime::spawn(async move {
                     let _ = iwd::call(&station, STATION, "Disconnect", |m| m).await;
                     iwd::refresh().await;

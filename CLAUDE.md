@@ -13,6 +13,7 @@ Rust Wayland shell for sway (no GTK, no async runtime), consumed by borealis. **
 - **Settings are Nix-only.** Defaults live only in `package.nix`, which validates them and writes `settings.rs` at build; the checked-in `settings.rs` is the dev copy. A new setting touches `package.nix`, `hm-module.nix` and `settings.rs`. No runtime config files.
 - **Never add systemd sandbox options to the user unit.** Nearly all imply NoNewPrivileges there, which breaks the setuid `unix_chkpwd` (password unlock) and gpu-screen-recorder's wrapper.
 - Never block the poll loop, no polling: fds, inotify and deadline timers; slow work goes to `blocking`. Hidden windows don't paint or tick.
+- A keypress never waits: sway requests take a callback (`_now` reads at launch only), mpd is one pipelined connection parked in `idle`, and a press shows before the reply corrects it. First shows are paid ahead after login (`lib/warm.rs`: fonts, wallpaper blurs, list dialogs laid out once).
 - Data from other processes (D-Bus, MPD, PipeWire, file names, clipboard, tmux hosts) is untrusted: bound it, never panic on it. Panics must unwind, since the runtime contains them.
 - Secrets use `entry::Secret`/`wipe`, never argv or logs. Core dumps are off, so `/proc/self` is closed to other processes too (portals refuse us: hence `busctl` for the color scheme).
 - Locked means nothing may open over or behind the lock screen. If the shell dies, sway stays locked and the restarted shell relocks from its marker.

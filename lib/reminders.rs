@@ -116,13 +116,16 @@ fn send_sync() {
             if process::status(settings::SYNC_COMMAND).await != Some(0) {
                 return;
             }
-            let path = last_sync_path();
-            if let Some(dir) = Path::new(&path).parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Err(e) = xdg::write_atomic(&path, (time::now_secs() * 1000).to_string().as_bytes(), 0o644) {
-                eprintln!("flurry: {path}: {e}");
-            }
+            runtime::blocking(|| {
+                let path = last_sync_path();
+                if let Some(dir) = Path::new(&path).parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(e) = xdg::write_atomic(&path, (time::now_secs() * 1000).to_string().as_bytes(), 0o644) {
+                    eprintln!("flurry: {path}: {e}");
+                }
+            })
+            .await;
             // the next one is a week out now
             runtime::idle_once(check);
         });

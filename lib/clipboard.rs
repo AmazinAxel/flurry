@@ -483,7 +483,7 @@ fn track_focused_app() {
         }
         n.get("nodes").arr().iter().chain(n.get("floating_nodes").arr()).find_map(focused)
     }
-    if let Some(app) = crate::lib::sway::tree().as_ref().and_then(focused) {
+    if let Some(app) = crate::lib::sway::tree_now().as_ref().and_then(focused) {
         FOCUSED_APP.with(|a| *a.borrow_mut() = app);
     }
     crate::lib::sway::subscribe(&["window", "workspace"], |ev| {

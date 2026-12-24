@@ -197,6 +197,7 @@ fn main() {
         lib::apps::reload();
         lib::reminders::start();
         service::start_clipping_service();
+        lib::warm::start();
         unsafe { libc::malloc_trim(0) };
     };
     match window::get("wallpaper") {

@@ -349,7 +349,7 @@ fn item_node(base: &Style, item: &Item, row: &Style) -> Node {
             Some(Thumb::Ready(p, k)) => {
                 let (w, h) = (p.pix.width() as f32 / k, p.pix.height() as f32 / k);
                 let s = base.inherit();
-                let pic = Node::new(Kind::Picture { pixmap: crate::ui::node::Img::Pix(p), cover: false, blur: 0.0, density: k }, base.inherit());
+                let pic = Node::new(Kind::Picture { pixmap: crate::ui::node::Img::Pix(p), density: k }, base.inherit());
                 let mut kids = vec![pic];
                 if item.video {
                     let ps = Style { background: Some(rgba(0, 0, 0, 0.5)), padding: Sides::all(SPACE_M), color: tiny_skia::Color::WHITE, ..base.inherit() };
@@ -504,14 +504,21 @@ fn show_in_file_manager(file: &str) {
     }
 }
 
-fn with_file(want: Option<fn(&str) -> bool>, action: impl FnOnce(String, u64)) {
+fn with_file(want: Option<fn(&str) -> bool>, action: impl FnOnce(String, u64) + 'static) {
     let Some(item) = selected_item() else { return };
     let Some(path) = item.path else { return };
-    if want.is_some_and(|w| !w(&path)) || !std::path::Path::new(&path).exists() {
+    if want.is_some_and(|w| !w(&path)) {
         return;
     }
-    hide();
-    action(path, item.id);
+    runtime::spawn(async move {
+        // off the loop: any copied path gets here, one on a dead network mount included
+        let p = path.clone();
+        let exists = runtime::blocking(move || std::path::Path::new(&p).exists()).await == Some(true);
+        if exists && window::get("clipboard").is_some_and(|w| w.visible()) {
+            hide();
+            action(path, item.id);
+        }
+    });
 }
 
 fn with_prefix(prefix: &[&str], file: String) -> Vec<String> {

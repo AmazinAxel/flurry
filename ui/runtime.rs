@@ -326,6 +326,13 @@ pub fn sleep(ms: u64) -> impl Future<Output = ()> {
     async move { rx.await.unwrap_or(()) }
 }
 
+/// Future resolving on the next pass of the loop, after whatever came in meanwhile: splits long work.
+pub fn next_pass() -> impl Future<Output = ()> {
+    let (tx, rx) = oneshot();
+    timeout(0, move || tx.send(()));
+    async move { rx.await.unwrap_or(()) }
+}
+
 /// Single-value channel; the receiver resolves to None if the sender is dropped unsent.
 pub fn oneshot<T: 'static>() -> (Sender<T>, Receiver<T>) {
     let shared = Rc::new(Shared { value: RefCell::new(None), waker: RefCell::new(None), closed: Cell::new(false) });

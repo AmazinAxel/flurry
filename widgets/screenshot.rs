@@ -233,10 +233,10 @@ fn take(i: usize, region: Option<(i32, i32, i32, i32)>) {
     let Some((Capture { image, bgr, y_invert }, size)) = shot else { return };
     let dims = (image.width, image.height);
     // the overlay is gone, so the frame is ours alone: its pixels go to the worker
-    let Ok(image) = Rc::try_unwrap(image) else { return };
-    let px = image.into_mapped();
+    let px = image.mapped();
+    drop(image);
     runtime::spawn(async move {
-        let png = runtime::blocking(move || encode(px.as_ref(), dims, bgr, y_invert, size, region));
+        let png = runtime::blocking(move || encode((*px).as_ref(), dims, bgr, y_invert, size, region));
         if let Some(png) = png.await.flatten() {
             crate::lib::clipboard::copy_png(png);
         }

@@ -336,6 +336,7 @@ fn on_lock_event(ev: LockEvent) {
                 f();
             }
             prepare_unlock();
+            pam::warm("flurry-auth"); // the first check doesn't load PAM
             // move cursor up a pixel so that it updates and disappears
             sway::command("seat - cursor move 1 1, seat - cursor move -1 -1");
             if let Some(f) = FPRINT.with(|f| f.borrow().clone()) {

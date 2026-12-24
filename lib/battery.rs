@@ -112,9 +112,34 @@ fn sample() -> Option<Battery> {
     any.then_some(b)
 }
 
-/// Reads the battery, warns or clears the warning, and sets the next re-read.
+thread_local! {
+    /// a read is running, and another was asked for since
+    static READING: Cell<bool> = const { Cell::new(false) };
+    static AGAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Reads the battery on a worker thread: the embedded controller behind it can take milliseconds to
+/// answer, seconds on some firmware.
 fn refresh() {
-    let found = sample();
+    if READING.replace(true) {
+        return AGAIN.set(true);
+    }
+    runtime::spawn(async {
+        let b = runtime::blocking(sample).await;
+        READING.set(false);
+        if AGAIN.take() {
+            return refresh();
+        }
+        match b {
+            Some(found) => apply(found),
+            // the read panicked: tried again later
+            None => schedule(Some(MAX_WAIT_S)),
+        }
+    });
+}
+
+/// Publishes the level, warns or clears the warning, and sets the next re-read.
+fn apply(found: Option<Battery>) {
     let none = found.is_none();
     let b = found.unwrap_or_default();
     battery().update(|old| {
@@ -293,7 +318,8 @@ pub fn start() {
             refresh();
         }
     });
-    refresh();
+    // at launch the services started next go by it (the clipper: only on a charger)
+    apply(sample());
 }
 
 #[cfg(test)]

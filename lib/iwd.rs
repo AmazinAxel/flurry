@@ -139,20 +139,17 @@ fn apply_objects(objects: &ManagedObjects) {
     }
 }
 
-/// Device path for power toggling: the station's, else the first device.
+/// Device path for power toggling: the station's, else the first device. Read only when none is
+/// cached (iwd hasn't answered yet).
 pub async fn device() -> Option<String> {
-    let s = station();
-    if !s.is_empty() {
-        return Some(s);
+    let cached = || {
+        let s = station();
+        if s.is_empty() { with_objects(|o| o.iter().filter(|(_, i)| i.contains_key(DEVICE)).map(|(p, _)| p.to_string()).min()) } else { Some(s) }
+    };
+    if let Some(d) = cached() {
+        return Some(d);
     }
-    if !refresh().await {
-        return None;
-    }
-    let s = station();
-    if !s.is_empty() {
-        return Some(s);
-    }
-    with_objects(|o| o.iter().filter(|(_, i)| i.contains_key(DEVICE)).map(|(p, _)| p.to_string()).min())
+    if refresh().await { cached() } else { None }
 }
 
 fn queue_refresh() {

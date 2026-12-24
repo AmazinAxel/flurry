@@ -269,6 +269,16 @@ fn set_flag(path: &str, f: impl FnOnce(&mut Device)) {
     });
 }
 
+fn set_adapter(path: &str, f: impl FnOnce(&mut Adapter)) {
+    bt().update(|b| {
+        b.adapters.get_mut(path).is_some_and(|a| {
+            let old = a.clone();
+            f(a);
+            *a != old
+        })
+    });
+}
+
 pub fn connect(path: &str, done: impl FnOnce(bool) + 'static) {
     let attempt = next_connect(path);
     set_flag(path, |d| d.connecting = true);
@@ -282,11 +292,19 @@ pub fn connect(path: &str, done: impl FnOnce(bool) + 'static) {
     });
 }
 
-/// Also aborts a connect in flight (bluez fails it), so the device can retry at once.
+/// Also aborts a connect in flight (bluez fails it), so the device can retry at once. Shown at once:
+/// bluez takes up to seconds over it, and puts it back if it refuses.
 pub fn disconnect(path: &str) {
     next_connect(path);
-    set_flag(path, |d| d.connecting = false);
-    call(path, "org.bluez.Device1", "Disconnect", |_| {});
+    let was = bt().with(|b| b.devices.iter().any(|d| d.path == path && d.connected));
+    set_flag(path, |d| (d.connecting, d.connected) = (false, false));
+    let Some(bus) = dbus::system() else { return };
+    let p = path.to_string();
+    bus.call_cb(method(BLUEZ, path, "org.bluez.Device1", "Disconnect"), move |r| {
+        if r.is_err_and(|e| !e.contains("NotConnected")) {
+            set_flag(&p, |d| d.connected = was);
+        }
+    });
 }
 
 const PAIR_TIMEOUT_MS: u64 = 120_000;
@@ -326,12 +344,25 @@ pub fn remove(adapter: &str, device: &str) {
 
 pub fn set_discovery(on: bool) {
     let Some(a) = bt().with(|b| b.adapter().map(|a| a.path.clone())) else { return };
-    call(&a, "org.bluez.Adapter1", if on { "StartDiscovery" } else { "StopDiscovery" }, |_| {});
+    set_adapter(&a, |x| x.discovering = on);
+    let path = a.clone();
+    call(&a, "org.bluez.Adapter1", if on { "StartDiscovery" } else { "StopDiscovery" }, move |ok| {
+        if !ok {
+            set_adapter(&path, |x| x.discovering = !on);
+        }
+    });
 }
 
 pub fn toggle_power() {
     let Some((path, on)) = bt().with(|b| b.adapter().map(|a| (a.path.clone(), a.powered))) else { return };
-    call_msg(set_prop(BLUEZ, &path, "org.bluez.Adapter1", "Powered", !on));
+    let Some(bus) = dbus::system() else { return };
+    // the radio takes a while: its target shows now, the old state again if bluez refuses (rfkill)
+    set_adapter(&path, |a| a.powered = !on);
+    bus.call_cb(set_prop(BLUEZ, &path, "org.bluez.Adapter1", "Powered", !on), move |r| {
+        if r.is_err() {
+            set_adapter(&path, |a| a.powered = on);
+        }
+    });
 }
 
 // Pairing agent (KeyboardDisplay): codes show in the device's row, so both sides can be compared
