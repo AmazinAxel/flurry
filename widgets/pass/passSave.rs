@@ -121,8 +121,9 @@ pub fn pass_save() {
                 SAVING.with(|b| b.set(false));
                 match out {
                     Some(o) if o.code == 0 => {
-                        window::set_visible("passSave", false);
+                        // copied first: the app gets the focus back with the new clipboard
                         copy_login(&u, p.as_str());
+                        window::set_visible("passSave", false);
                         drop(p);
                         sync().await;
                     }

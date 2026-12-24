@@ -82,7 +82,8 @@ pub fn search(q: &str) -> Vec<String> {
 
 fn copy_pair(name: &str) {
     // pass stays up while gpg runs: a pinentry replaces it after its own first frame (no gap);
-    // with the agent unlocked it goes once the pair is copied. Only once per show.
+    // whichever is up goes once the pair is copied, so the app never has the focus with the old
+    // clipboard. Only once per show.
     if BUSY.with(|b| b.replace(true)) {
         return;
     }
@@ -91,14 +92,17 @@ fn copy_pair(name: &str) {
     runtime::spawn(async move {
         let res = exec(&["pass", "show", "--", &name]).await;
         BUSY.with(|b| b.set(false));
-        if SHOWS.with(|s| s.get()) == show {
-            window::set_visible("pass", false);
-        }
+        let done = || {
+            if SHOWS.with(|s| s.get()) == show {
+                window::set_visible("pass", false);
+            }
+            crate::widgets::pinentry::release();
+        };
         let mut out = match res {
             Ok(o) => o,
             Err(mut e) => {
                 crate::ui::entry::wipe(&mut e);
-                return;
+                return done();
             }
         };
         let mut lines = out.split('\n');
@@ -109,7 +113,13 @@ fn copy_pair(name: &str) {
             copy_login(&user, password);
         }
         crate::ui::entry::wipe(&mut out);
+        done();
     });
+}
+
+/// A `pass show` is running: its pinentry stays up until the password is copied.
+pub(crate) fn copying() -> bool {
+    BUSY.with(|b| b.get())
 }
 
 /// The value of a `login:`/`username:`/`user:`/`email:` line (any case), trimmed; None for any other line.
