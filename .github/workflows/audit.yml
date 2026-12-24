@@ -1,0 +1,35 @@
+name: Audit
+
+# advisories for both lockfiles: the weekly lock update only bumps Nix inputs
+on:
+  schedule:
+    - cron: '0 10 * * 5' # after the lock update
+  push:
+    paths: [ '**/Cargo.lock', .github/workflows/audit.yml ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+
+      - name: Shell
+        run: nix shell --inputs-from . nixpkgs#cargo-audit -c cargo audit
+
+      # Servo's own pins, to drop at its next release: SQLite (libsqlite3-sys, rusqlite 0.38) and
+      # webdriver's cookie 0.16 (its PrivateJar is never used)
+      - name: Sideview
+        if: ${{ !cancelled() }}
+        run: >-
+          nix shell --inputs-from . nixpkgs#cargo-audit -c cargo audit -f sideview/Cargo.lock
+          --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0594
