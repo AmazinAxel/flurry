@@ -2,8 +2,7 @@
 // flurry's ffmpeg thumbnails), handed to `bwrap --seccomp <fd>` as a raw `struct sock_filter`
 // array. A deny list on top of the namespaces: the syscalls a sandboxed program never needs and
 // kernel exploits like (new namespaces and mounts, ptrace, keyrings, bpf, userfaultfd, perf,
-// module and kexec loading); everything else stays allowed. Untrusted code also gets a socket
-// family allowlist (see untrusted_args). Syscalls of another ABI (i386 on
+// module and kexec loading); everything else stays allowed. Syscalls of another ABI (i386 on
 // x86_64, x32) are refused whole: a deny list keyed on the native numbers can't cover them.
 // std + libc only: flurry includes it too, and tests it (CI can't build Servo).
 
@@ -13,9 +12,9 @@ use std::os::fd::{FromRawFd, OwnedFd};
 /// What else a sandbox refuses, beyond the common list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Profile {
-    /// Claude Code (Node/Bun: libuv may use io_uring, falls back on its own)
+    /// Claude Code
     Tool,
-    /// web content and media decoders: no io_uring either
+    /// web content and media decoders
     Untrusted,
 }
 
@@ -32,7 +31,18 @@ const RET_K: u16 = 0x06; // BPF_RET | BPF_K
 const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 const OFF_ARG0: u32 = 16;
-const OFF_ARG2: u32 = 32;
+const OFF_ARG1: u32 = 24;
+
+/// Newer than libc's list; the same number on every architecture.
+const SYS_OPEN_TREE_ATTR: libc::c_long = 467;
+
+/// personality() flags refused: READ_IMPLIES_EXEC, ADDR_NO_RANDOMIZE (the 0xffffffff query, which
+/// has every bit, is let through first)
+const PERSONALITY_BAD: u32 = 0x0040_0000 | 0x0004_0000;
+const TIOCLINUX: u32 = 0x541c;
+/// line discipline changes (a kernel attack surface) and console redirection
+const TIOCSETD: u32 = 0x5423;
+const TIOCCONS: u32 = 0x541d;
 
 #[cfg(target_arch = "x86_64")]
 const NATIVE_ARCH: Option<u32> = Some(0xc000_003e); // AUDIT_ARCH_X86_64
@@ -74,6 +84,7 @@ fn common() -> Vec<libc::c_long> {
         libc::SYS_fsmount,
         libc::SYS_fspick,
         libc::SYS_mount_setattr,
+        SYS_OPEN_TREE_ATTR,
         libc::SYS_kexec_load,
         libc::SYS_kexec_file_load,
         libc::SYS_init_module,
@@ -96,55 +107,18 @@ fn common() -> Vec<libc::c_long> {
         libc::SYS_adjtimex,
         libc::SYS_sethostname,
         libc::SYS_setdomainname,
-        // another process's descriptors, memory advice and kernel-object comparisons (the pid
-        // namespace already limits them to the sandbox: needless all the same)
-        libc::SYS_kcmp,
+        libc::SYS_fanotify_init,
         libc::SYS_pidfd_getfd,
-        libc::SYS_process_madvise,
-        // secret memory, NUMA policy, I/O priority: nothing here needs them (mbind's EPERM is a
-        // hint refused, which allocators ignore)
+        libc::SYS_kcmp,
         libc::SYS_memfd_secret,
-        libc::SYS_mbind,
-        libc::SYS_ioprio_set,
+        // a favorite of kernel exploits; libuv (Claude Code) falls back to epoll without it
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
     ];
     #[cfg(target_arch = "x86_64")]
     v.extend([libc::SYS_iopl, libc::SYS_ioperm, libc::SYS_uselib, libc::SYS_modify_ldt]);
     v
-}
-
-/// Untrusted code's sockets: the families web content, its resolver (getaddrinfo's
-/// AI_ADDRCONFIG asks NETLINK_ROUTE) and media decoders use. Everything else (AF_VSOCK, AF_ALG,
-/// AF_PACKET, netfilter and other netlink protocols: recurring kernel exploit entry points) gets
-/// EAFNOSUPPORT, which programs take as "not built in". `personality` may only be queried
-/// (ADDR_NO_RANDOMIZE and the like stay off). No jump goes past its own block (at most ten).
-fn untrusted_args() -> Vec<libc::sock_filter> {
-    let no_family = errno(libc::EAFNOSUPPORT);
-    vec![
-        // socket(family, type, protocol)
-        ins(JEQ_K, 0, 10, libc::SYS_socket as u32),
-        ins(LD_W_ABS, 0, 0, OFF_ARG0),
-        ins(JEQ_K, 3, 0, libc::AF_UNIX as u32),
-        ins(JEQ_K, 2, 0, libc::AF_INET as u32),
-        ins(JEQ_K, 1, 0, libc::AF_INET6 as u32),
-        ins(JEQ_K, 1, 4, libc::AF_NETLINK as u32),
-        ins(RET_K, 0, 0, RET_ALLOW),
-        ins(LD_W_ABS, 0, 0, OFF_ARG2),
-        ins(JEQ_K, 0, 1, libc::NETLINK_ROUTE as u32),
-        ins(RET_K, 0, 0, RET_ALLOW),
-        ins(RET_K, 0, 0, no_family),
-        // socketpair: Unix only
-        ins(JEQ_K, 0, 4, libc::SYS_socketpair as u32),
-        ins(LD_W_ABS, 0, 0, OFF_ARG0),
-        ins(JEQ_K, 0, 1, libc::AF_UNIX as u32),
-        ins(RET_K, 0, 0, RET_ALLOW),
-        ins(RET_K, 0, 0, no_family),
-        // personality(0xffffffff) reads it; anything else would set it
-        ins(JEQ_K, 0, 4, libc::SYS_personality as u32),
-        ins(LD_W_ABS, 0, 0, OFF_ARG0),
-        ins(JEQ_K, 0, 1, 0xffff_ffff),
-        ins(RET_K, 0, 0, RET_ALLOW),
-        ins(RET_K, 0, 0, errno(libc::EPERM)),
-    ]
 }
 
 fn ins(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
@@ -152,15 +126,13 @@ fn ins(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
 }
 
 /// The filter program for `profile`. Every refusal is a jeq/ret pair, so no jump goes further
-/// than one instruction whatever the list's length (the argument checks: within their block).
+/// than one instruction whatever the list's length.
 pub fn program(profile: Profile) -> Vec<libc::sock_filter> {
     let Some(arch) = NATIVE_ARCH else {
         return vec![ins(RET_K, 0, 0, RET_ALLOW)];
     };
     let mut rules: Vec<(libc::c_long, u32)> = common().into_iter().map(|nr| (nr, errno(libc::EPERM))).collect();
-    if profile == Profile::Untrusted {
-        rules.extend([libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register].map(|nr| (nr, errno(libc::EPERM))));
-    }
+    let _ = profile; // both refuse the same since io_uring went into the common list
     // glibc's pthread_create and posix_spawn fall back to clone() on ENOSYS (not on EPERM), whose
     // flags a filter can read (clone3's sit behind a pointer)
     rules.push((libc::SYS_clone3, errno(libc::ENOSYS)));
@@ -168,19 +140,45 @@ pub fn program(profile: Profile) -> Vec<libc::sock_filter> {
     let mut p = vec![ins(LD_W_ABS, 0, 0, OFF_ARCH), ins(JEQ_K, 1, 0, arch), ins(RET_K, 0, 0, errno(libc::EPERM)), ins(LD_W_ABS, 0, 0, OFF_NR)];
     #[cfg(target_arch = "x86_64")]
     p.extend([ins(JGE_K, 0, 1, 0x4000_0000), ins(RET_K, 0, 0, errno(libc::EPERM))]); // x32
-    for (nr, ret) in rules {
-        p.extend([ins(JEQ_K, 0, 1, nr as u32), ins(RET_K, 0, 0, ret)]);
-    }
-    if profile == Profile::Untrusted {
-        p.extend(untrusted_args());
-    }
+    // syscalls refused by argument: each block decides its syscall alone. First, ioctl ahead of all:
+    // the kernel skips the filter for syscalls it always allows, but runs it for these (the GPU's ioctls)
     p.extend([
-        ins(JEQ_K, 0, 3, libc::SYS_clone as u32),
+        // ioctl: no typing into, poking, re-disciplining or redirecting the console to a terminal it was handed
+        ins(JEQ_K, 0, 7, libc::SYS_ioctl as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG1),
+        ins(JEQ_K, 4, 0, libc::TIOCSTI as u32),
+        ins(JEQ_K, 3, 0, TIOCLINUX),
+        ins(JEQ_K, 2, 0, TIOCSETD),
+        ins(JEQ_K, 1, 0, TIOCCONS),
+        ins(RET_K, 0, 0, RET_ALLOW),
+        ins(RET_K, 0, 0, errno(libc::EPERM)),
+        // socket: local, IP and netlink (address lookups) only; with the host's network, the rest is
+        // Bluetooth to paired devices and rarely used kernel code (AF_ALG, vsock...)
+        ins(JEQ_K, 0, 7, libc::SYS_socket as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG0),
+        ins(JEQ_K, 4, 0, libc::AF_UNIX as u32),
+        ins(JEQ_K, 3, 0, libc::AF_INET as u32),
+        ins(JEQ_K, 2, 0, libc::AF_INET6 as u32),
+        ins(JEQ_K, 1, 0, libc::AF_NETLINK as u32),
+        ins(RET_K, 0, 0, errno(libc::EAFNOSUPPORT)),
+        ins(RET_K, 0, 0, RET_ALLOW),
+        ins(JEQ_K, 0, 4, libc::SYS_clone as u32),
         ins(LD_W_ABS, 0, 0, OFF_ARG0),
         ins(JSET_K, 0, 1, CLONE_NS),
         ins(RET_K, 0, 0, errno(libc::EPERM)),
         ins(RET_K, 0, 0, RET_ALLOW),
+        // personality: no executable heap/stack, no ASLR off (queries and PER_LINUX stay fine)
+        ins(JEQ_K, 0, 5, libc::SYS_personality as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG0),
+        ins(JEQ_K, 2, 0, 0xffff_ffff),
+        ins(JSET_K, 0, 1, PERSONALITY_BAD),
+        ins(RET_K, 0, 0, errno(libc::EPERM)),
+        ins(RET_K, 0, 0, RET_ALLOW),
     ]);
+    for (nr, ret) in rules {
+        p.extend([ins(JEQ_K, 0, 1, nr as u32), ins(RET_K, 0, 0, ret)]);
+    }
+    p.push(ins(RET_K, 0, 0, RET_ALLOW));
     p
 }
 
@@ -234,7 +232,7 @@ mod tests {
         for profile in [Profile::Tool, Profile::Untrusted] {
             let p = program(profile);
             assert!(p.len() < u16::MAX as usize);
-            assert!(p.iter().all(|i| i.jt <= 10 && i.jf <= 10));
+            assert!(p.iter().all(|i| i.jt <= 7 && i.jf <= 7));
             assert_eq!(p.last().unwrap().k, RET_ALLOW);
         }
     }
@@ -276,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn io_uring_only_for_untrusted() {
+    fn refuses_io_uring() {
         fn try_uring() -> i32 {
             let mut params = [0u8; 120];
             let r = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, params.as_mut_ptr()) };
@@ -286,77 +284,46 @@ mod tests {
             if errno_now() == libc::EPERM { 1 } else { 2 }
         }
         assert_eq!(under_filter(Profile::Untrusted, try_uring), 1);
-        // allowed by the filter (the kernel itself may still refuse it: not EPERM from us, or EPERM
-        // from a sysctl, so only the untrusted case is checked strictly)
-        let _ = under_filter(Profile::Tool, try_uring);
+        assert_eq!(under_filter(Profile::Tool, try_uring), 1);
     }
 
     #[test]
-    fn untrusted_socket_families_and_kernel_helpers() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        const ALLOWED: [(i32, i32, i32); 4] = [
-            (libc::AF_UNIX, libc::SOCK_STREAM, 0),
-            (libc::AF_INET, libc::SOCK_STREAM, 0),
-            (libc::AF_INET6, libc::SOCK_STREAM, 0),
-            (libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE),
-        ];
-        /// the allowed families this machine has without the filter (a host may lack IPv6)
-        static NATIVE: AtomicU32 = AtomicU32::new(0);
-        let open = |(fam, ty, proto): (i32, i32, i32)| unsafe {
-            let fd = libc::socket(fam, ty | libc::SOCK_CLOEXEC, proto);
-            libc::close(fd);
-            fd >= 0
-        };
-        NATIVE.store(ALLOWED.iter().enumerate().filter(|(_, a)| open(**a)).map(|(i, _)| 1 << i).sum(), Ordering::Relaxed);
-        fn probe() -> i32 {
-            unsafe {
-                // the families web content, its resolver and ffmpeg use
-                for (i, (fam, ty, proto)) in ALLOWED.into_iter().enumerate() {
-                    let fd = libc::socket(fam, ty | libc::SOCK_CLOEXEC, proto);
-                    if fd < 0 && NATIVE.load(Ordering::Relaxed) & (1 << i) != 0 {
-                        return 10 + fam;
-                    }
-                    libc::close(fd);
-                }
-                // what kernel exploits reach for
-                for (fam, ty, proto) in [
-                    (libc::AF_VSOCK, libc::SOCK_STREAM, 0),
-                    (libc::AF_ALG, libc::SOCK_SEQPACKET, 0),
-                    (libc::AF_PACKET, libc::SOCK_RAW, 0),
-                    (libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_NETFILTER),
-                    (libc::AF_NETLINK, libc::SOCK_RAW, 16 /* NETLINK_GENERIC */),
-                ] {
-                    if libc::socket(fam, ty, proto) != -1 || errno_now() != libc::EAFNOSUPPORT {
-                        return 2;
-                    }
-                }
-                let mut pair = [0; 2];
-                if libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) != 0 {
-                    return 3;
-                }
-                if libc::socketpair(libc::AF_VSOCK, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) != -1 || errno_now() != libc::EAFNOSUPPORT {
-                    return 4;
-                }
-                for nr in [libc::SYS_kcmp, libc::SYS_pidfd_getfd, libc::SYS_process_madvise, libc::SYS_memfd_secret, libc::SYS_mbind, libc::SYS_ioprio_set] {
-                    if libc::syscall(nr, 0, 0, 0, 0, 0, 0) != -1 || errno_now() != libc::EPERM {
-                        return 5;
-                    }
-                }
-                #[cfg(target_arch = "x86_64")]
-                if libc::syscall(libc::SYS_modify_ldt, 0, 0, 0) != -1 || errno_now() != libc::EPERM {
+    fn refuses_by_argument() {
+        let code = under_filter(Profile::Untrusted, || unsafe {
+            if libc::syscall(libc::SYS_personality, 0xffff_ffffu64) == -1 {
+                return 1;
+            }
+            if libc::syscall(libc::SYS_personality, 0x0040_0000u64) != -1 || errno_now() != libc::EPERM {
+                return 2;
+            }
+            if libc::syscall(libc::SYS_ioctl, 0, libc::TIOCSTI, c"x".as_ptr()) != -1 || errno_now() != libc::EPERM {
+                return 3;
+            }
+            if libc::syscall(libc::SYS_kcmp, 0, 0, 0, 0, 0) != -1 || errno_now() != libc::EPERM {
+                return 4;
+            }
+            for req in [TIOCSETD, TIOCCONS] {
+                if libc::syscall(libc::SYS_ioctl, 0, req as u64, 0) != -1 || errno_now() != libc::EPERM {
                     return 6;
                 }
-                // personality: a query only
-                if libc::personality(0xffff_ffff) < 0 {
+            }
+            // other ioctls pass the filter (ENOTTY/EBADF from the kernel, not EPERM)
+            if libc::syscall(libc::SYS_ioctl, -1, libc::FIONREAD, 0) != -1 || errno_now() == libc::EPERM {
+                return 5;
+            }
+            for family in [libc::AF_BLUETOOTH, libc::AF_ALG, libc::AF_VSOCK] {
+                if libc::socket(family, libc::SOCK_SEQPACKET, 0) != -1 || errno_now() != libc::EAFNOSUPPORT {
                     return 7;
                 }
-                if libc::personality(libc::ADDR_NO_RANDOMIZE as libc::c_ulong) != -1 || errno_now() != libc::EPERM {
+            }
+            for family in [libc::AF_UNIX, libc::AF_INET] {
+                if libc::socket(family, libc::SOCK_STREAM, 0) < 0 {
                     return 8;
                 }
             }
             0
-        }
-        assert_eq!(under_filter(Profile::Untrusted, probe), 0);
+        });
+        assert_eq!(code, 0);
     }
 
     #[test]

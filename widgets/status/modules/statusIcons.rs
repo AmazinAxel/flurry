@@ -40,6 +40,14 @@ pub fn battery_percent(base: &Style) -> Node {
     Node::hbox(base.inherit(), 0.0, vec![label]).size(ICON, ICON).show(has)
 }
 
+/// The privacy indicator's icon (`lib/privacy.rs`), red; hidden while nothing captures.
+fn privacy(base: &Style) -> Node {
+    let Some((kind, _)) = crate::lib::privacy::summary() else { return Node::hbox(base.inherit(), 0.0, vec![]).show(false) };
+    let mut s = base.inherit();
+    s.color = red();
+    Node::icon(s, crate::widgets::status::privacy::icon(kind), ICON)
+}
+
 pub fn status(base: &Style) -> Node {
     // recording: a plain red square in an icon-sized slot
     let mut rec = base.inherit();
@@ -57,6 +65,8 @@ pub fn status(base: &Style) -> Node {
             img(base, if wired::online().peek() { wired::WIRED_ICON } else { iwd::state().with(|s| icon_for(s)) }),
             img(base, "bluetooth-on").show(bt().with(|b| b.powered())),
             img(base, "bell-off").show(streaming_mode().peek()),
+            // another program records: red, like the recording square
+            privacy(base),
         ],
     )
     .align(Align::Center, Align::Center)

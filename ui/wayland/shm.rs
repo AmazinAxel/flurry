@@ -79,8 +79,8 @@ pub struct ShmImage {
     pub height: u32,
     /// unique per image: a cache key that can't collide with a freed image's
     pub id: u64,
-    ptr: *mut u8,
-    len: usize,
+    /// shared with worker threads reading it (`mapped`)
+    map: Arc<Mapped>,
 }
 
 static IMAGE_IDS: AtomicU64 = AtomicU64::new(1);
@@ -116,7 +116,7 @@ impl Drop for ShmPixels {
     }
 }
 
-/// A mapping detached from its destroyed buffer (`ShmImage::into_mapped`): unmapped on drop.
+/// An image's pixels, readable on any thread and never written again: unmapped once the last holder drops.
 pub struct Mapped {
     ptr: usize,
     len: usize,
@@ -140,36 +140,29 @@ impl ShmImage {
         let (w, h) = (p.width, p.height);
         // Release ignored: the contents never change, so it's attachable again any time
         let buffer = pool_buffer(&fd, w, h, wl_shm::Format::Abgr8888, ());
-        Rc::new(ShmImage { buffer, width: w, height: h, id: IMAGE_IDS.fetch_add(1, Relaxed), ptr: p.ptr as *mut u8, len: p.len })
+        Rc::new(ShmImage { buffer, width: w, height: h, id: IMAGE_IDS.fetch_add(1, Relaxed), map: Arc::new(Mapped { ptr: p.ptr, len: p.len }) })
     }
 
     /// An unfilled image in `format` (a 32-bit one), for the compositor to copy into (screencopy).
     pub(super) fn blank(w: u32, h: u32, format: wl_shm::Format) -> Option<ShmImage> {
         let (fd, ptr, len) = map(w, h)?;
         let buffer = pool_buffer(&fd, w, h, format, ());
-        Some(ShmImage { buffer, width: w, height: h, id: IMAGE_IDS.fetch_add(1, Relaxed), ptr, len })
+        Some(ShmImage { buffer, width: w, height: h, id: IMAGE_IDS.fetch_add(1, Relaxed), map: Arc::new(Mapped { ptr: ptr as usize, len }) })
     }
 
-    /// Destroys the buffer and keeps its pixels, now readable on a worker thread. Only once no
-    /// surface shows it (the compositor holds no reference worth keeping).
-    pub fn into_mapped(self) -> Mapped {
-        let me = std::mem::ManuallyDrop::new(self);
-        // moved out once: ManuallyDrop never drops it again
-        let buffer = unsafe { std::ptr::read(&me.buffer) };
-        buffer.destroy();
-        Mapped { ptr: me.ptr as usize, len: me.len }
+    /// Its pixels, for a worker thread; they outlive the image if need be.
+    pub fn mapped(&self) -> Arc<Mapped> {
+        self.map.clone()
     }
 
     pub fn pixmap(&self) -> tiny_skia::PixmapRef<'_> {
-        let data = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
-        tiny_skia::PixmapRef::from_bytes(data, self.width, self.height).expect("sized at creation")
+        tiny_skia::PixmapRef::from_bytes((*self.map).as_ref(), self.width, self.height).expect("sized at creation")
     }
 }
 
 impl Drop for ShmImage {
     fn drop(&mut self) {
         self.buffer.destroy();
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
     }
 }
 

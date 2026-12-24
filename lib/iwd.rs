@@ -139,20 +139,17 @@ fn apply_objects(objects: &ManagedObjects) {
     }
 }
 
-/// Device path for power toggling: the station's, else the first device.
+/// Device path for power toggling: the station's, else the first device. Read only when none is
+/// cached (iwd hasn't answered yet).
 pub async fn device() -> Option<String> {
-    let s = station();
-    if !s.is_empty() {
-        return Some(s);
+    let cached = || {
+        let s = station();
+        if s.is_empty() { with_objects(|o| o.iter().filter(|(_, i)| i.contains_key(DEVICE)).map(|(p, _)| p.to_string()).min()) } else { Some(s) }
+    };
+    if let Some(d) = cached() {
+        return Some(d);
     }
-    if !refresh().await {
-        return None;
-    }
-    let s = station();
-    if !s.is_empty() {
-        return Some(s);
-    }
-    with_objects(|o| o.iter().filter(|(_, i)| i.contains_key(DEVICE)).map(|(p, _)| p.to_string()).min())
+    if refresh().await { cached() } else { None }
 }
 
 fn queue_refresh() {
@@ -163,7 +160,8 @@ fn queue_refresh() {
     });
 }
 
-fn on_properties(path: &str, iface: &str, p: PropMap) {
+/// `gone`: properties without a value now (ConnectedNetwork after a disconnect).
+fn on_properties(path: &str, iface: &str, p: PropMap, gone: &[&str]) {
     if ![STATION, DEVICE, NETWORK].contains(&iface) {
         // e.g. per-BSS objects, updated all through a scan
         return;
@@ -192,6 +190,7 @@ fn on_properties(path: &str, iface: &str, p: PropMap) {
     OBJECTS.with(|o| {
         if let Some(props) = o.borrow_mut().get_mut(&dbus::Path::from(path.to_string())).and_then(|i| i.get_mut(iface)) {
             props.extend(p);
+            props.retain(|k, _| !gone.contains(&k.as_str()));
         }
     });
     changed();
@@ -265,8 +264,8 @@ pub async fn connect(network: &str, passphrase: Option<Secret>) -> Result<(), Op
 pub fn start() {
     let Some(bus) = dbus::system() else { return };
     bus.subscribe(SignalFilter::properties_changed(Some(IWD)), |m| {
-        if let (Some(path), Ok((iface, changed))) = (m.path(), m.read2::<&str, PropMap>()) {
-            on_properties(&path, iface, changed);
+        if let (Some(path), Ok((iface, changed, gone))) = (m.path(), m.read3::<&str, PropMap, Vec<&str>>()) {
+            on_properties(&path, iface, changed, &gone);
         }
     });
     bus.subscribe(SignalFilter { sender: Some(IWD.into()), interface: Some("org.freedesktop.DBus.ObjectManager".into()), ..Default::default() }, |m| {

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::settings::WALLPAPER_DIR;
 use crate::ui::image;
-use crate::ui::node::{Img, Kind, Node, Style};
+use crate::ui::node::{self, Img, Kind, Look, Node, Sides, Style};
 use crate::ui::runtime;
 use crate::ui::state::global_state;
 use crate::ui::wayland::{Anchor, Layer, ShmImage, ShmPixels};
@@ -87,6 +87,7 @@ pub fn random_wallpaper() {
         LOADING.with(|l| l.set(false));
         if let Some((path, pixels)) = loaded {
             current().set(Some(Wallpaper { path, shm: ShmImage::from_pixels(pixels) }));
+            warm_blurs();
         }
         // queued against what's showing now
         if QUEUED.with(|q| q.replace(false)) {
@@ -95,11 +96,36 @@ pub fn random_wallpaper() {
     });
 }
 
-/// The wallpaper as a cover-fit picture node (BackgroundSection header, lockscreen).
-pub fn picture(style: Style, blur: f32) -> Node {
-    match current().peek() {
-        Some(w) => Node::new(Kind::Picture { pixmap: Img::Shm(w.shm), cover: true, blur, density: 1.0 }, style),
-        None => Node::new(Kind::Custom { width: 0.0, height: 0.0, key: Some(0), paint: Rc::new(|_, _, _| {}) }, style),
+/// Makes the headers' blurs of the wallpaper up now, on a worker thread: the next window to open
+/// finds its own done.
+pub fn warm_blurs() {
+    runtime::spawn(make_blurs());
+}
+
+/// `warm_blurs`, resolving once they are there.
+pub async fn make_blurs() {
+    let Some(cur) = current().peek() else { return };
+    let img = Img::Shm(cur.shm.clone());
+    let specs = node::missing_blurs(&img);
+    if specs.is_empty() {
+        return;
+    }
+    let (map, w, h) = (cur.shm.mapped(), cur.shm.width, cur.shm.height);
+    let blurs = runtime::blocking(move || tiny_skia::PixmapRef::from_bytes((*map).as_ref(), w, h).map(|p| node::render_blurs(&specs, p)));
+    // another wallpaper meanwhile: its own are on their way
+    if let Some(blurs) = blurs.await.flatten()
+        && current().with(|c| c.as_ref() == Some(&cur))
+    {
+        node::adopt_blurs(&img, blurs);
+    }
+}
+
+/// The wallpaper behind a BackgroundSection header; until there is one, the tint alone.
+pub fn backdrop(style: Style, look: Look) -> Node {
+    // only the image Rc: no copy of the path per build
+    match current().with(|c| c.as_ref().map(|w| w.shm.clone())) {
+        Some(shm) => Node::new(Kind::Backdrop { pixmap: Img::Shm(shm), look }, style),
+        None => Node::hbox(Style { background: Some(look.tint), margin: Sides::all(-look.bleed), ..style }, 0.0, vec![]),
     }
 }
 

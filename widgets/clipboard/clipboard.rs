@@ -18,7 +18,7 @@ use crate::lib::style::*;
 use crate::ui::entry;
 use crate::ui::node::{Align, Kind, Node, Sides, Style, rgba};
 use crate::ui::{image, runtime, window};
-use crate::widgets::clipboard::compress::{open_compress, wipe_last_output};
+use crate::widgets::clipboard::compress::{open_compress, wipe_outputs};
 
 const MAX_W: f32 = 380.0;
 const MAX_H: f32 = 150.0;
@@ -111,7 +111,7 @@ fn device_scale() -> f32 {
 }
 
 /// A child's whole stdout, binary-safe; killed past `ms` (blocking: worker threads only).
-fn read_output(mut cmd: Command, ms: u64) -> Option<Vec<u8>> {
+pub(super) fn read_output(mut cmd: Command, ms: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
@@ -143,7 +143,7 @@ fn read_output(mut cmd: Command, ms: u64) -> Option<Vec<u8>> {
 }
 
 /// The demuxer for a video's extension: ffmpeg never probes the content for another format.
-fn demuxer(p: &str) -> Option<&'static str> {
+pub(super) fn demuxer(p: &str) -> Option<&'static str> {
     let ext = p.rsplit_once('.')?.1.to_ascii_lowercase();
     Some(match ext.as_str() {
         "mp4" | "m4v" | "mov" => "mov",
@@ -154,24 +154,27 @@ fn demuxer(p: &str) -> Option<&'static str> {
 }
 
 /// The video decoders a thumbnail may use: no audio, subtitle or rarely used (less audited) ones.
-const VIDEO_DECODERS: &str = "h264,hevc,vp8,vp9,av1,libdav1d,mpeg4,mpeg2video,mjpeg,prores";
+pub(super) const VIDEO_DECODERS: &str = "h264,hevc,vp8,vp9,av1,libdav1d,mpeg4,mpeg2video,mjpeg,prores";
+
+/// The largest frame ffmpeg decodes (8K DCI): a few KB of crafted video can ask for gigabytes.
+pub(super) const MAX_PIXELS: &str = "35389440";
 
 /// A program on PATH, resolved: the sandbox has no PATH, only the store.
-fn on_path(exe: &str) -> Option<std::path::PathBuf> {
+pub(super) fn on_path(exe: &str) -> Option<std::path::PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(exe)).find(|p| p.is_file()).and_then(|p| p.canonicalize().ok())
 }
 
 /// `fd` again at 10 or above (close-on-exec), so the child's dup2 onto 3 and 4 can't clobber it.
-fn high_fd(fd: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
+pub(super) fn high_fd(fd: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
     (n >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(n) })
 }
 
-/// The bubblewrap command around ffmpeg reading the file open at fd 3: no network, no files (only
-/// the store, read-only), no new namespaces, the seccomp filter at fd 4, and only the demuxer
-/// and video decoders above. Pure, so the tests check the arguments.
-fn ffmpeg_sandbox(ffmpeg: &std::path::Path, demux: &str, scale: &str) -> Command {
+/// bubblewrap around `exe` (fds 3 and up are passed in by the caller): no network, no files (only
+/// the store, read-only), no new namespaces, the seccomp filter at fd 4. Pure, so the tests check
+/// the arguments.
+pub(super) fn sandbox(exe: &std::path::Path) -> Command {
     let mut cmd = Command::new("bwrap");
     cmd.args(["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv"])
         .args(["--ro-bind", "/nix/store", "/nix/store"])
@@ -179,10 +182,17 @@ fn ffmpeg_sandbox(ffmpeg: &std::path::Path, demux: &str, scale: &str) -> Command
         .args(["--ro-bind-try", "/usr", "/usr", "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64"])
         .args(["--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"])
         .args(["--seccomp", "4", "--"])
-        .arg(ffmpeg)
-        .args(["-nostdin", "-hide_banner", "-v", "error"])
+        .arg(exe);
+    cmd
+}
+
+/// The sandboxed ffmpeg reading the file open at fd 3, with only the demuxer and video decoders
+/// above.
+fn ffmpeg_sandbox(ffmpeg: &std::path::Path, demux: &str, scale: &str) -> Command {
+    let mut cmd = sandbox(ffmpeg);
+    cmd.args(["-nostdin", "-hide_banner", "-v", "error"])
         // the open file only: a crafted video can't make ffmpeg open paths or URLs
-        .args(["-protocol_whitelist", "fd", "-format_whitelist", demux, "-codec_whitelist", VIDEO_DECODERS, "-f", demux])
+        .args(["-protocol_whitelist", "fd", "-format_whitelist", demux, "-codec_whitelist", VIDEO_DECODERS, "-max_pixels", MAX_PIXELS, "-f", demux])
         // One decoder thread: frame threads hold the first frame back until several are queued
         // (~50ms on one keyframe)
         .args(["-threads", "1", "-skip_frame", "nokey", "-fd", "3", "-i", "fd:", "-map", "0:v:0", "-vf", scale])
@@ -339,7 +349,7 @@ fn item_node(base: &Style, item: &Item, row: &Style) -> Node {
             Some(Thumb::Ready(p, k)) => {
                 let (w, h) = (p.pix.width() as f32 / k, p.pix.height() as f32 / k);
                 let s = base.inherit();
-                let pic = Node::new(Kind::Picture { pixmap: crate::ui::node::Img::Pix(p), cover: false, blur: 0.0, density: k }, base.inherit());
+                let pic = Node::new(Kind::Picture { pixmap: crate::ui::node::Img::Pix(p), density: k }, base.inherit());
                 let mut kids = vec![pic];
                 if item.video {
                     let ps = Style { background: Some(rgba(0, 0, 0, 0.5)), padding: Sides::all(SPACE_M), color: tiny_skia::Color::WHITE, ..base.inherit() };
@@ -494,14 +504,21 @@ fn show_in_file_manager(file: &str) {
     }
 }
 
-fn with_file(want: Option<fn(&str) -> bool>, action: impl FnOnce(String, u64)) {
+fn with_file(want: Option<fn(&str) -> bool>, action: impl FnOnce(String, u64) + 'static) {
     let Some(item) = selected_item() else { return };
     let Some(path) = item.path else { return };
-    if want.is_some_and(|w| !w(&path)) || !std::path::Path::new(&path).exists() {
+    if want.is_some_and(|w| !w(&path)) {
         return;
     }
-    hide();
-    action(path, item.id);
+    runtime::spawn(async move {
+        // off the loop: any copied path gets here, one on a dead network mount included
+        let p = path.clone();
+        let exists = runtime::blocking(move || std::path::Path::new(&p).exists()).await == Some(true);
+        if exists && window::get("clipboard").is_some_and(|w| w.visible()) {
+            hide();
+            action(path, item.id);
+        }
+    });
 }
 
 fn with_prefix(prefix: &[&str], file: String) -> Vec<String> {
@@ -510,8 +527,15 @@ fn with_prefix(prefix: &[&str], file: String) -> Vec<String> {
 
 fn wipe() {
     hide();
+    wipe_history();
+}
+
+/// Clears the whole history (index, entry files, decoded thumbnails) and the last compressed
+/// video; for callers outside the dialog (the lockscreen).
+pub fn wipe_history() {
     crate::lib::clipboard::wipe();
-    wipe_last_output();
+    THUMBS.with(|t| t.borrow_mut().clear());
+    wipe_outputs();
 }
 
 pub fn clipboard() {
@@ -677,6 +701,7 @@ mod tests {
         assert_eq!(args[at("-protocol_whitelist").unwrap() + 1], "fd");
         assert_eq!(args[at("-format_whitelist").unwrap() + 1], "mov");
         assert_eq!(args[at("-codec_whitelist").unwrap() + 1], VIDEO_DECODERS);
+        assert!(at("-max_pixels").unwrap() < at("-i").unwrap());
         assert_eq!(args[at("-i").unwrap() + 1], "fd:");
         assert_eq!(args[at("-map").unwrap() + 1], "0:v:0");
     }

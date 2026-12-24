@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use crate::lib::backgroundSection::{HEADER_ICON, background_section, header_style};
 use crate::lib::inputControl::{EntryBinding, Opts, input_control};
+use crate::lib::sanitize::sanitize_display;
 use crate::lib::style::*;
 use crate::ui::entry::{self, wipe_bytes};
 use crate::ui::node::{Align, Node, Style};
@@ -55,11 +56,6 @@ fn summary(desc: &str) -> String {
         return who.trim().to_string();
     }
     d.lines().next().unwrap_or("").trim().trim_end_matches(':').to_string()
-}
-
-/// Control and bidi-override chars dropped, so a crafted desc can't disguise what it shows.
-fn displayable(s: &str) -> String {
-    s.chars().filter(|&c| !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')).collect()
 }
 
 // ---- shell side ----
@@ -107,7 +103,8 @@ global_state! {
     fn confirm() -> bool = false;
 }
 
-/// Ends the pending request with `reply` (None: cancelled) and hides the dialog.
+/// Ends the pending request with `reply` (None: cancelled) and hides the dialog (answered for a
+/// password copy, it stays until `release`).
 fn finish(reply: Option<&[u8]>) {
     let Some(mut p) = PENDING.with(|p| p.borrow_mut().take()) else { return };
     if let Some(t) = p.timer.take() {
@@ -120,7 +117,23 @@ fn finish(reply: Option<&[u8]>) {
         None => p.stream.write_all(b"C"),
     };
     wipe_bytes(&mut p.buf);
-    window::set_visible(NAME, false);
+    if reply.is_none() || !crate::widgets::pass::pass::copying() {
+        window::set_visible(NAME, false);
+    }
+}
+
+/// The password copy is over: hides the dialog kept up for it, unless it is asking again.
+pub fn release() {
+    if current_id().is_none() {
+        window::set_visible(NAME, false);
+    }
+}
+
+/// The lock engaged: an open (or still arriving) request is cancelled to the agent and the dialog
+/// hidden, its field cleared with it.
+pub fn cancel_open() {
+    finish(None);
+    release(); // answered but kept up for a password copy
 }
 
 fn on_readable() {
@@ -178,7 +191,8 @@ fn on_readable() {
     if crate::widgets::lockscreen::lockscreen::locked().peek() || crate::ui::wayland::is_locking() {
         return finish(None);
     }
-    who().set(displayable(&summary(desc)));
+    // a crafted description can't disguise what it shows
+    who().set(sanitize_display(&summary(desc)));
     error().set(!err.is_empty());
     confirm().set(kind == "CONFIRM");
     window::set_visible(NAME, true);
@@ -327,7 +341,12 @@ fn ask(kind: &str, err: &str, desc: &str, prompt: &str) -> Option<Vec<u8>> {
     s.write_all(format!("{kind}\t{}\t{}\t{}\n", clean(err), clean(desc), clean(prompt)).as_bytes()).ok()?;
     // 4096 up front: a PIN never makes it reallocate (and leave an unwiped copy behind)
     let mut reply = Vec::with_capacity(4096);
-    s.read_to_end(&mut reply).ok()?;
+    crate::ui::entry::mlock(reply.as_ptr(), reply.capacity());
+    // capped at the capacity: a longer reply is cut, never reallocated; a failed read wipes what came
+    if std::io::Read::take(&mut s, 4096).read_to_end(&mut reply).is_err() {
+        wipe_bytes(&mut reply);
+        return None;
+    }
     if reply.first() != Some(&b'D') {
         wipe_bytes(&mut reply);
         return None;
@@ -379,6 +398,7 @@ pub fn client() -> ! {
                 match r {
                     Some(mut pin) => {
                         let mut buf = Vec::with_capacity(pin.len() * 3 + 8);
+                        crate::ui::entry::mlock(buf.as_ptr(), buf.capacity());
                         if !pin.is_empty() {
                             buf.extend_from_slice(b"D ");
                             escape_into(&mut buf, &pin);

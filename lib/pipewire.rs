@@ -94,7 +94,8 @@ fn split(b: &[u8]) -> Option<(Pod<'_>, &[u8])> {
         INT => Pod::Int(u32_at(body, 0)? as i32),
         LONG => Pod::Long(i64::from_ne_bytes(body.get(..8)?.try_into().ok()?)),
         FLOAT => Pod::Float(f32::from_bits(u32_at(body, 0)?)),
-        STRING => Pod::String(std::str::from_utf8(body.split(|&c| c == 0).next()?).ok()?),
+        // cut at invalid UTF-8, not refused: one bad property would hide the ones after it
+        STRING => Pod::String(body.split(|&c| c == 0).next()?.utf8_chunks().next().map_or("", |c| c.valid())),
         ARRAY => Pod::Array { size: u32_at(body, 0)?, child: u32_at(body, 4)?, items: &body[8..] },
         STRUCT => Pod::Struct(body),
         OBJECT => Pod::Object { kind: u32_at(body, 0)?, id: u32_at(body, 4)?, props: body.get(8..)? },
@@ -444,6 +445,62 @@ mod tests {
         let inner: Vec<_> = p[2].1.props().collect();
         assert_eq!(inner[0].1.floats(), Some(vec![0.125]));
         assert_eq!(p[3], (ROUTE_SAVE, Pod::Bool(true)));
+    }
+
+    /// A client can't hide its media.class (the privacy indicator) behind a broken string.
+    #[test]
+    fn bad_utf8_keeps_later_properties() {
+        let mut w = W::default();
+        w.strukt(|w| {
+            w.strukt(|w| {
+                w.int(2).str("node.name").nest(STRING, b"a\xffb\0", |_| {}).str("media.class").str("Stream/Input/Audio");
+            });
+        });
+        let d = Fields::new(&w.0).unwrap().dict().unwrap();
+        assert_eq!(d.get("node.name"), Some("a"));
+        assert_eq!(d.get("media.class"), Some("Stream/Input/Audio"));
+    }
+
+    /// Truncated and corrupted messages never panic or loop.
+    #[test]
+    fn survives_malformed_input() {
+        fn walk(b: &[u8]) {
+            for (_, _, body) in messages(b) {
+                if let Some(mut f) = Fields::new(body) {
+                    while let Some(p) = f.next() {
+                        let _ = p.floats();
+                        let _ = p.props().map(|(_, v)| v.props().count()).sum::<usize>();
+                    }
+                }
+                let _ = Fields::new(body).and_then(|mut f| f.skip(1)?.dict().map(|d| d.get("a").is_some()));
+            }
+        }
+        let mut w = W::default();
+        w.strukt(|w| {
+            w.int(7).dict(&[("a", "b"), ("c", "d")]).ids(&[2, 13]);
+            props(w, &[0.5, 0.25], Some(true));
+        });
+        let mut msg = vec![];
+        for v in [3, 1 << 24 | w.0.len() as u32, 0, 0] {
+            msg.extend_from_slice(&v.to_ne_bytes());
+        }
+        msg.extend_from_slice(&w.0);
+        (0..msg.len()).for_each(|n| walk(&msg[..n]));
+        let mut seed = 1u32;
+        let mut rand = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for _ in 0..20_000 {
+            let mut m = msg.clone();
+            for _ in 0..1 + rand() % 4 {
+                let i = rand() % m.len();
+                m[i] = [0, 1, 0x7f, 0xff, rand() as u8][rand() % 5];
+            }
+            walk(&m);
+        }
     }
 
     #[test]

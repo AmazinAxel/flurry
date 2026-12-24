@@ -3,13 +3,14 @@ use std::rc::Rc;
 
 use crate::lib::clipboard::copy_login;
 use crate::lib::process::exec;
-use crate::lib::searchDialog::{SearchSpec, search_dialog};
+use crate::lib::searchDialog::{SearchSpec, rerun, search_dialog};
 use crate::lib::style::*;
 use crate::ui::node::{Align, Node};
 use crate::ui::{runtime, window};
 
 thread_local! {
-    static ENTRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// (name, its lowercase): lowered once per load, not per entry on every keystroke
+    static ENTRIES: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     /// bumped per show and hide: a walk finishing after either is dropped
     static SHOWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// a `pass show` running: further Enters wait for it
@@ -56,9 +57,17 @@ fn load_entries() {
         if let Some(out) = out
             && SHOWS.with(|s| s.get()) == show
         {
-            ENTRIES.with(|e| *e.borrow_mut() = out);
+            ENTRIES.with(|e| *e.borrow_mut() = out.into_iter().map(with_lower).collect());
+            // typed ahead of the walk: searched now
+            rerun("pass");
         }
     });
+}
+
+/// An entry name with its lowercase, for the search.
+fn with_lower(n: String) -> (String, String) {
+    let l = n.to_lowercase();
+    (n, l)
 }
 
 pub fn search(q: &str) -> Vec<String> {
@@ -66,14 +75,15 @@ pub fn search(q: &str) -> Vec<String> {
         return vec![];
     }
     let ql = q.to_lowercase();
-    let mut hits: Vec<(String, usize)> = ENTRIES.with(|e| e.borrow().iter().filter_map(|n| n.to_lowercase().find(&ql).map(|i| (n.clone(), i))).collect());
+    let mut hits: Vec<(String, usize)> = ENTRIES.with(|e| e.borrow().iter().filter_map(|(n, l)| l.find(&ql).map(|i| (n.clone(), i))).collect());
     hits.sort_by_key(|h| h.1);
     hits.into_iter().take(5).map(|h| h.0).collect()
 }
 
 fn copy_pair(name: &str) {
     // pass stays up while gpg runs: a pinentry replaces it after its own first frame (no gap);
-    // with the agent unlocked it goes once the pair is copied. Only once per show.
+    // whichever is up goes once the pair is copied, so the app never has the focus with the old
+    // clipboard. Only once per show.
     if BUSY.with(|b| b.replace(true)) {
         return;
     }
@@ -82,14 +92,17 @@ fn copy_pair(name: &str) {
     runtime::spawn(async move {
         let res = exec(&["pass", "show", "--", &name]).await;
         BUSY.with(|b| b.set(false));
-        if SHOWS.with(|s| s.get()) == show {
-            window::set_visible("pass", false);
-        }
+        let done = || {
+            if SHOWS.with(|s| s.get()) == show {
+                window::set_visible("pass", false);
+            }
+            crate::widgets::pinentry::release();
+        };
         let mut out = match res {
             Ok(o) => o,
             Err(mut e) => {
                 crate::ui::entry::wipe(&mut e);
-                return;
+                return done();
             }
         };
         let mut lines = out.split('\n');
@@ -100,7 +113,13 @@ fn copy_pair(name: &str) {
             copy_login(&user, password);
         }
         crate::ui::entry::wipe(&mut out);
+        done();
     });
+}
+
+/// A `pass show` is running: its pinentry stays up until the password is copied.
+pub(crate) fn copying() -> bool {
+    BUSY.with(|b| b.get())
 }
 
 /// The value of a `login:`/`username:`/`user:`/`email:` line (any case), trimmed; None for any other line.
@@ -151,7 +170,7 @@ mod tests {
 
     #[test]
     fn search_orders_by_match_position() {
-        ENTRIES.with(|e| *e.borrow_mut() = vec!["web/example.net".into(), "example.org".into(), "zzz".into()]);
+        ENTRIES.with(|e| *e.borrow_mut() = ["web/example.net", "example.org", "zzz"].map(|n| (n.into(), n.into())).to_vec());
         assert_eq!(search("ex"), vec!["example.org".to_string(), "web/example.net".to_string()]);
         assert!(search("e").is_empty());
     }

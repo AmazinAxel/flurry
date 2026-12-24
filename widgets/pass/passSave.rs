@@ -95,17 +95,22 @@ pub fn pass_save() {
             if s.is_empty() || u.is_empty() || pass.borrow().text.is_empty() {
                 return;
             }
-            // overwriting an entry takes a second Enter
-            let exists = std::path::Path::new(&format!("{}/{s}.gpg", super::pass::store())).exists();
-            if exists && confirm().peek().as_deref() != Some(s.as_str()) {
-                confirm().set(Some(s));
-                return;
-            }
-            confirm().set(None);
             SAVING.with(|b| b.set(true));
-            // wiped on drop
-            let p = pass.borrow_mut().take_secret();
+            let pass = pass.clone();
             runtime::spawn(async move {
+                // overwriting an entry takes a second Enter
+                let file = format!("{}/{s}.gpg", super::pass::store());
+                let exists = runtime::blocking(move || std::path::Path::new(&file).exists()).await != Some(false);
+                let refused = exists && confirm().peek().as_deref() != Some(s.as_str());
+                // closed meanwhile (which clears the entries): nothing to save
+                if refused || pass.borrow().text.is_empty() {
+                    SAVING.with(|b| b.set(false));
+                    confirm().set(refused.then_some(s));
+                    return;
+                }
+                confirm().set(None);
+                // wiped on drop
+                let p = pass.borrow_mut().take_secret();
                 // sized up front: no reallocation leaves a copy behind
                 let mut entry = String::with_capacity(p.len() + u.len() + 9);
                 for part in [p.as_str(), "\nlogin: ", u.as_str(), "\n"] {
@@ -116,8 +121,9 @@ pub fn pass_save() {
                 SAVING.with(|b| b.set(false));
                 match out {
                     Some(o) if o.code == 0 => {
-                        window::set_visible("passSave", false);
+                        // copied first: the app gets the focus back with the new clipboard
                         copy_login(&u, p.as_str());
+                        window::set_visible("passSave", false);
                         drop(p);
                         sync().await;
                     }

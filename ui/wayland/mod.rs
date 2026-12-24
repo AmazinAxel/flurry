@@ -19,7 +19,7 @@ use wayland_client::protocol::{
     wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, backend::ObjectId, delegate_noop};
-use wayland_protocols::ext::session_lock::v1::client::{ext_session_lock_manager_v1, ext_session_lock_v1};
+use wayland_protocols::ext::session_lock::v1::client::{ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1;
@@ -32,11 +32,11 @@ use xkbcommon::xkb::compose;
 use super::runtime;
 use surface::Inner;
 
-pub use clipboard::{OWN_MIME, clear_after_paste, clear_selection, on_selection, paste, read_selection, set_selection};
+pub use clipboard::{OWN_MIME, Payload, SECRET_HINT, clear_after_paste, clear_selection, on_selection, paste, read_selection, set_selection};
 pub use lock::{is_locking, lock, lock_surface, unlock};
 pub use screencopy::{Capture, capture};
 pub use shm::{ShmImage, ShmPixels};
-pub use surface::{BuildFn, SlideStep, Surface};
+pub use surface::{BuildFn, SlideStep, Surface, rehearse};
 pub use zwlr_layer_shell_v1::Layer;
 pub use zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity as Keymode};
 
@@ -62,6 +62,15 @@ pub struct Output {
 impl Output {
     fn new(wl: wl_output::WlOutput) -> Output {
         Output { wl, name: String::new(), scale: 1, done: false, mode: (0, 0), logical: (0, 0), xdg: None }
+    }
+
+    /// Its size in logical px.
+    fn logical_size(&self) -> (u32, u32) {
+        if self.logical.0 > 0 && self.logical.1 > 0 {
+            return (self.logical.0 as u32, self.logical.1 as u32);
+        }
+        let k = self.scale.max(1);
+        ((self.mode.0 / k).max(1) as u32, (self.mode.1 / k).max(1) as u32)
     }
 
     /// The scale in 120ths: mode over logical size (either orientation), else the integer scale.
@@ -158,6 +167,9 @@ pub enum LockEvent {
 
 enum Ev {
     Configure(ObjectId, u32, u32),
+    /// a lock surface's configure serial, acked right before its Configure is handled: committing the
+    /// old size after the ack (a scale change queued ahead of it) is a protocol error
+    AckLock(ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, u32),
     Closed(ObjectId),
     Key(xkb::Keycode, bool),
     KeyboardEnter(ObjectId),
@@ -288,6 +300,12 @@ fn handle(ev: Ev) {
         Ev::Configure(id, w, h) => {
             if let Some(s) = surface(&id) {
                 s.configure(w, h);
+            }
+        }
+        Ev::AckLock(l, serial) => {
+            // gone with its output meanwhile
+            if l.is_alive() {
+                l.ack_configure(serial);
             }
         }
         Ev::Closed(id) => {
@@ -465,9 +483,13 @@ pub fn set_active_output(name: &str) {
     });
 }
 
+pub fn active_output_name() -> Option<String> {
+    ACTIVE_OUTPUT.with(|a| a.borrow().clone())
+}
+
 /// The active output, if it is known and announced.
 pub fn active_output() -> Option<Output> {
-    let name = ACTIVE_OUTPUT.with(|a| a.borrow().clone())?;
+    let name = active_output_name()?;
     ctx(|c| c.outputs.iter().find(|o| o.done && o.name == name).cloned())
 }
 

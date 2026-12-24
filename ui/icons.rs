@@ -350,11 +350,6 @@ thread_local! {
     static CACHE: RefCell<Cache> = RefCell::default();
 }
 
-/// Drops every rendered icon.
-pub fn trim_caches() {
-    CACHE.with(|c| c.borrow_mut().clear());
-}
-
 /// Draws icon `name` scaled to `size` px at (x, y). Unknown names draw nothing.
 pub fn draw(pm: &mut PixmapMut, name: &str, size: f32, x: f32, y: f32, color: Color, ts: Transform) {
     let Some(i) = index(name) else { return };

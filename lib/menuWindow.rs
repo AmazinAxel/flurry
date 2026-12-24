@@ -6,7 +6,7 @@ use xkbcommon::xkb::Keysym;
 
 use crate::lib::backgroundSection::background_section;
 use crate::lib::inputControl::modal;
-use crate::lib::menuState::{close_menu, current};
+use crate::lib::menuState::{building, close_menu, current};
 use crate::lib::scrollStep::scroll_step;
 use crate::lib::style::*;
 use crate::lib::wrapFocus::wrap_focus;
@@ -57,7 +57,7 @@ pub fn menu_window() -> Rc<Win> {
     let spec = Spec { name: "menu", anchor: Anchor::all(), keymode: Keymode::Exclusive, ..Default::default() };
     let w = Win::new(spec, |focus| {
         let base = window();
-        let Some(name) = current().peek() else { return Node::hbox(base, 0.0, vec![]) };
+        let Some(name) = building() else { return Node::hbox(base, 0.0, vec![]) };
         let (top, rest) = content(&base, name, focus);
         let top = Node::hbox(Style { padding: Sides::all(GAP), ..base.inherit() }, 0.0, vec![top]).expand(true, false).id("card");
         // same box as the launcher/clipboard/pass cards, so the same top edge
@@ -93,6 +93,7 @@ pub fn menu_window() -> Rc<Win> {
     watch_in(&w, &crate::lib::audio::speakers(), STATUS);
     watch_in(&w, &crate::lib::audio::default_name(), STATUS);
     watch_in(&w, &crate::lib::brightness::brightness(), STATUS);
+    watch_in(&w, &crate::lib::privacy::captures(), STATUS);
     watch_in(&w, &crate::widgets::status::quicksettings::sound::selected(), STATUS);
     watch_in(&w, &crate::lib::bluetooth::bt(), &["status", "bluetooth"]);
     watch_in(&w, &bluetooth::order(), &["bluetooth"]);

@@ -36,6 +36,7 @@ pub fn write_atomic(path: &str, data: &[u8], mode: u32) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)
+
         .mode(mode)
         .open(&tmp)
         .and_then(|mut f| f.write_all(data).and_then(|_| f.sync_all()))

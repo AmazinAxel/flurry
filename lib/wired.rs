@@ -19,6 +19,9 @@ global_state! {
 
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_DUMP: u16 = 0x300;
+/// on a notification: this route took the place of one with its metric
+const NLM_F_REPLACE: u16 = 0x100;
+const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
@@ -60,6 +63,10 @@ thread_local! {
     /// Ethernet-type links by index
     static LINKS: RefCell<HashMap<u32, Link>> = RefCell::default();
     static ROUTES: RefCell<HashSet<Route>> = RefCell::default();
+    /// a dump is running: the kernel refuses (EBUSY) another until it is done
+    static DUMPING: Cell<bool> = const { Cell::new(false) };
+    /// messages were lost during a dump: start over after it
+    static AGAIN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether `name` is a physical wired link, from sysfs (both are there once the link is announced).
@@ -77,11 +84,14 @@ fn request(ty: u16, seq: u32, body: &[u8]) {
     b.extend(seq.to_ne_bytes());
     b.extend(0u32.to_ne_bytes());
     b.extend(body);
-    unsafe { libc::send(FD.with(Cell::get), b.as_ptr().cast(), b.len(), 0) };
+    DUMPING.set(unsafe { libc::send(FD.with(Cell::get), b.as_ptr().cast(), b.len(), 0) } > 0);
 }
 
 /// Starts over from a link dump; the route dump follows once it is done (one dump at a time).
 fn resync() {
+    if DUMPING.get() {
+        return AGAIN.set(true);
+    }
     LINKS.with(|l| l.borrow_mut().clear());
     ROUTES.with(|r| r.borrow_mut().clear());
     // an ifinfomsg for any family
@@ -153,7 +163,7 @@ fn on_link(ty: u16, body: &[u8]) {
     });
 }
 
-fn on_route(ty: u16, body: &[u8]) {
+fn on_route(ty: u16, replace: bool, body: &[u8]) {
     if body.len() < 12 {
         return;
     }
@@ -172,13 +182,44 @@ fn on_route(ty: u16, body: &[u8]) {
         return;
     }
     ROUTES.with(|r| {
+        let mut r = r.borrow_mut();
         let route = (family, oif, metric, gateway);
         if ty == RTM_NEWROUTE {
-            r.borrow_mut().insert(route);
+            if replace {
+                // the replaced one gets no DELROUTE
+                r.retain(|(f, _, m, _)| (*f, *m) != (family, metric));
+            }
+            r.insert(route);
         } else {
-            r.borrow_mut().remove(&route);
+            r.remove(&route);
         }
     });
+}
+
+fn on_messages(b: &[u8]) {
+    let mut off = 0;
+    while off + 16 <= b.len() {
+        let len = u32_at(b, off) as usize;
+        if len < 16 || off + len > b.len() {
+            break;
+        }
+        let (ty, seq, body) = (u16_at(b, off + 4), u32_at(b, off + 8), &b[off + 16..off + len]);
+        match ty {
+            RTM_NEWLINK | RTM_DELLINK => on_link(ty, body),
+            RTM_NEWROUTE | RTM_DELROUTE => on_route(ty, u16_at(b, off + 6) & NLM_F_REPLACE != 0, body),
+            NLMSG_DONE | NLMSG_ERROR => {
+                DUMPING.set(false);
+                if AGAIN.replace(false) {
+                    resync();
+                } else if seq == SEQ_LINKS {
+                    // an rtmsg for any family
+                    request(RTM_GETROUTE, SEQ_ROUTES, &[0; 12]);
+                }
+            }
+            _ => {}
+        }
+        off += (len + 3) & !3;
+    }
 }
 
 fn read() {
@@ -195,23 +236,7 @@ fn read() {
             }
             break;
         }
-        let b = &buf[..n as usize];
-        let mut off = 0;
-        while off + 16 <= b.len() {
-            let len = u32_at(b, off) as usize;
-            if len < 16 || off + len > b.len() {
-                break;
-            }
-            let (ty, seq, body) = (u16_at(b, off + 4), u32_at(b, off + 8), &b[off + 16..off + len]);
-            match ty {
-                RTM_NEWLINK | RTM_DELLINK => on_link(ty, body),
-                RTM_NEWROUTE | RTM_DELROUTE => on_route(ty, body),
-                // an rtmsg for any family
-                NLMSG_DONE if seq == SEQ_LINKS => request(RTM_GETROUTE, SEQ_ROUTES, &[0; 12]),
-                _ => {}
-            }
-            off += (len + 3) & !3;
-        }
+        on_messages(&buf[..n as usize]);
     }
     let now = LINKS.with(|l| ROUTES.with(|r| r.borrow().iter().any(|(_, oif, _, _)| l.borrow().get(oif).is_some_and(|k| k.up && k.wired))));
     online().set(now);
@@ -233,4 +258,96 @@ pub fn start() {
     FD.with(|f| f.set(fd));
     runtime::watch(fd, read);
     resync();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_route(oif: u32, metric: u32, gateway: [u8; 4]) -> Vec<u8> {
+        let mut b = vec![libc::AF_INET as u8, 0, 0, 0, RT_TABLE_MAIN as u8, 0, 0, RTN_UNICAST, 0, 0, 0, 0];
+        for (t, d) in [(RTA_OIF, oif.to_ne_bytes()), (RTA_PRIORITY, metric.to_ne_bytes()), (RTA_GATEWAY, gateway)] {
+            b.extend(8u16.to_ne_bytes());
+            b.extend(t.to_ne_bytes());
+            b.extend(d);
+        }
+        b
+    }
+
+    #[test]
+    fn replaced_route_is_gone() {
+        let n = || ROUTES.with(|r| r.borrow().len());
+        on_route(RTM_NEWROUTE, false, &default_route(2, 5, [10, 0, 0, 1]));
+        on_route(RTM_NEWROUTE, false, &default_route(2, 6, [10, 0, 0, 1]));
+        on_route(RTM_NEWROUTE, true, &default_route(3, 5, [10, 0, 0, 3]));
+        assert_eq!(n(), 2);
+        on_route(RTM_DELROUTE, false, &default_route(3, 5, [10, 0, 0, 3]));
+        on_route(RTM_DELROUTE, false, &default_route(2, 6, [10, 0, 0, 1]));
+        assert_eq!(n(), 0);
+    }
+
+    /// Messages lost while a dump runs: started over once it is done, not refused by the kernel.
+    #[test]
+    fn resync_during_a_dump_starts_over() {
+        start();
+        let fd = FD.with(Cell::get);
+        if fd < 0 {
+            return eprintln!("skipped: no rtnetlink here");
+        }
+        runtime::unwatch(fd);
+        assert!(DUMPING.get());
+        resync();
+        assert!(AGAIN.get());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while DUMPING.get() {
+            assert!(std::time::Instant::now() < end);
+            read();
+        }
+        assert!(!AGAIN.get());
+        // lo is no Ethernet link: a type 772 link is not kept, so compare with sysfs
+        let ether = std::fs::read_dir("/sys/class/net").unwrap().flatten().filter(|e| std::fs::read_to_string(e.path().join("type")).is_ok_and(|t| t.trim() == "1"));
+        assert_eq!(LINKS.with(|l| l.borrow().len()), ether.count());
+    }
+
+    #[test]
+    fn survives_malformed_messages() {
+        let msg = |ty: u16, body: &[u8]| {
+            let mut b = ((16 + body.len()) as u32).to_ne_bytes().to_vec();
+            b.extend(ty.to_ne_bytes());
+            b.extend([0; 10]);
+            b.extend(body);
+            b
+        };
+        let mut link = vec![0u8; 16];
+        link[2] = ARPHRD_ETHER as u8;
+        link[4] = 7;
+        link.extend([8, 0, IFLA_IFNAME as u8, 0, b'e', b't', b'h', 0, 5, 0, IFLA_OPERSTATE as u8, 0, IF_OPER_UP, 0, 0, 0]);
+        let whole = [msg(RTM_NEWLINK, &link), msg(RTM_NEWROUTE, &default_route(7, 5, [10, 0, 0, 1])), msg(RTM_DELLINK, &link)].concat();
+        (0..whole.len()).for_each(|n| on_messages(&whole[..n]));
+        let mut seed = 1u32;
+        let mut rand = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for _ in 0..50_000 {
+            let mut m = whole.clone();
+            for _ in 0..1 + rand() % 4 {
+                let i = rand() % m.len();
+                m[i] = [0, 1, 3, 0x7f, 0xff, rand() as u8][rand() % 6];
+            }
+            on_messages(&m);
+        }
+    }
+
+    #[test]
+    fn attrs_stop_at_bad_lengths() {
+        for b in [&[0u8, 0, 1, 0][..], &[3, 0, 1, 0], &[255, 255, 1, 0, 9], &[5, 0]] {
+            assert_eq!(attrs(b).count(), 0);
+        }
+        assert_eq!(attrs(&[5, 0, 1, 0, 7]).collect::<Vec<_>>(), [(1, &[7u8][..])]);
+        on_link(RTM_NEWLINK, &[0; 15]);
+        on_route(RTM_NEWROUTE, false, &[0; 11]);
+    }
 }

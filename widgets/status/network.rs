@@ -36,6 +36,8 @@ thread_local! {
     static FOCUSED: FocusMemory = const { FocusMemory::new("wifi:") };
     /// network path with the open password entry
     static PASSWORD: RefCell<Option<(String, EntryRef)>> = const { RefCell::new(None) };
+    /// an unknown open network activated once: the next activation joins it
+    static OPEN_ARMED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Redraws the menu window on Wi-Fi changes while the Wi-Fi menu is open.
@@ -64,6 +66,11 @@ global_state! {
 fn shown() -> Vec<(String, WifiNet)> {
     let (all, conn, joining) = (show_all().peek(), connected().peek(), connecting().peek());
     nets().peek().into_iter().filter(|(p, n)| n.known || all || *p == conn || *p == joining).collect()
+}
+
+/// Rows the menu opens with.
+pub fn row_count() -> usize {
+    shown().len()
 }
 
 /// Signal is in 100*dBm units from iwd
@@ -117,14 +124,20 @@ fn refresh() {
     let (current_net, joining, mut next) = iwd::with_objects(|objects| {
         let st = objects.get(&Path::from(station.as_str())).and_then(|i| i.get(STATION));
         let current_net = st.and_then(|p| p.get("ConnectedNetwork")).and_then(|v| v.0.as_str()).unwrap_or("").to_string();
-        let joining = st.and_then(|p| prop_str(p, "State")).as_deref() == Some("connecting");
+        let state = st.and_then(|p| prop_str(p, "State")).unwrap_or_default();
+        let joining = state == "connecting";
+        // on its way out: shown as gone already
+        let current_net = if state == "disconnecting" { String::new() } else { current_net };
         let mut next = vec![];
         for (path, mbm) in ordered {
             let Some(p) = objects.get(&Path::from(path.as_str())).and_then(|i| i.get(NETWORK)) else { continue };
             let Some(name) = prop_str(p, "Name") else { continue };
             let kn = p.get("KnownNetwork").and_then(|v| v.0.as_str()).unwrap_or("");
             let known = !kn.is_empty() && kn != "/";
-            next.push((path.clone(), WifiNet { ssid: name, security: prop_str(p, "Type").unwrap_or_default(), level: sig_level(mbm as i64), known }));
+            next.push((
+                path.clone(),
+                WifiNet { ssid: crate::lib::sanitize::sanitize_display(&name), security: prop_str(p, "Type").unwrap_or_default(), level: sig_level(mbm as i64), known },
+            ));
         }
         (current_net, joining, next)
     });
@@ -146,24 +159,23 @@ fn refresh() {
     }
 }
 
-/// Powers Wi-Fi on or off (`None` toggles); true if this changed it.
-async fn set_power(on: Option<bool>) -> bool {
-    let Some(device) = iwd::device().await else { return false };
+/// Powers Wi-Fi on or off (`None` toggles). Shown at once: iwd answers once the radio is there.
+async fn set_power(on: Option<bool>) {
+    let Some(device) = iwd::device().await else { return };
     let next = on.unwrap_or(!iwd::powered().peek());
     if next == iwd::powered().peek() {
-        return false;
+        return;
     }
-    let Some(bus) = crate::lib::dbus::system() else { return false };
-    if bus.call(crate::lib::dbus::set_prop(iwd::IWD, &device, DEVICE, "Powered", next)).await.is_err() {
-        return false;
-    }
+    let Some(bus) = crate::lib::dbus::system() else { return };
     iwd::powered().set(next);
     if !next {
         clear();
-    } else {
+    }
+    let refused = bus.call(crate::lib::dbus::set_prop(iwd::IWD, &device, DEVICE, "Powered", next)).await.is_err();
+    // on: its networks; refused: what it still is
+    if next || refused {
         iwd::refresh().await;
     }
-    true
 }
 
 /// The menu has nothing to act on: a wired link carries the traffic, or streaming mode hides it.
@@ -255,6 +267,7 @@ pub fn start() {
         iwd::show_networks(current().peek() == Some("wifi"));
         if current().peek() != Some("wifi") {
             show_all().set(false);
+            OPEN_ARMED.with(|a| a.borrow_mut().take());
             if PASSWORD.with(|p| p.borrow_mut().take()).is_some() {
                 // refreshes skipped while it was open
                 queue_refresh();
@@ -288,7 +301,14 @@ pub fn menu(base: &Style, focus: Option<&str>) -> Node {
     for (i, (path, net)) in shown().into_iter().enumerate() {
         let id = row_id(&path);
         let s = aside_row(base, path == conn && path != joining, path == joining, focus == Some(id.as_str()));
-        let lock = if net.security != "open" { Trailing::Icon("lock") } else { Trailing::None };
+        // unencrypted: anyone nearby reads the traffic, and anyone can name a network the same
+        let lock = if net.security != "open" {
+            Trailing::Icon("lock")
+        } else if OPEN_ARMED.with(|a| a.borrow().as_deref() == Some(path.as_str())) {
+            Trailing::Label("open: again to join".into())
+        } else {
+            Trailing::Label("open".into())
+        };
         rows.push(crate::lib::digitHint::digit_hint(device_row(s, id, Some(LEVEL_ICONS[net.level]), net.ssid, lock), i));
         if let Some((p, e)) = &pw
             && *p == path
@@ -336,6 +356,7 @@ pub fn activate(id: &str) -> Option<Option<String>> {
         }
         _ => {
             let path = id.strip_prefix("wifi:")?.to_string();
+            let armed = OPEN_ARMED.with(|a| a.borrow_mut().take()).is_some_and(|a| a == path);
             if connecting().peek() == path {
                 return Some(None);
             }
@@ -345,6 +366,7 @@ pub fn activate(id: &str) -> Option<Option<String>> {
                 if station.is_empty() {
                     return Some(None);
                 }
+                connected().set(String::new());
                 runtime::spawn(async move {
                     let _ = iwd::call(&station, STATION, "Disconnect", |m| m).await;
                     iwd::refresh().await;
@@ -359,6 +381,10 @@ pub fn activate(id: &str) -> Option<Option<String>> {
                 e.borrow_mut().password = true;
                 PASSWORD.with(|p| *p.borrow_mut() = Some((path, e)));
                 return Some(Some("wifi-password".into()));
+            } else if net.security == "open" && !net.known && !armed {
+                // a first activation only warns (the row says "open")
+                OPEN_ARMED.with(|a| *a.borrow_mut() = Some(path));
+                nets().notify();
             } else {
                 join(&path, None);
             }

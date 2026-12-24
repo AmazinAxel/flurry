@@ -156,7 +156,8 @@ pub fn focus_task() -> Rc<Win> {
         }
     });
     grayscale(false);
-    focus_text().subscribe(|| grayscale(focus()));
+    // sway stalls on the profile: the task's label goes up (or away) first
+    focus_text().subscribe(|| runtime::after_flush(|| grayscale(focus())));
     w.watch(&break_start());
     // the break bar steps at ~15Hz while it runs, not on every frame
     let fw = Rc::downgrade(&w);

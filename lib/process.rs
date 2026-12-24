@@ -12,13 +12,13 @@ use crate::ui::runtime;
 
 /// Reads per wakeup: a chatty child can't hog the loop.
 const READS_PER_WAKE: usize = 16;
+/// More collected output than any caller needs: the child is killed (a remote tmux host decides what ssh prints).
+const MAX_OUTPUT: usize = 16 << 20;
 /// A longer line is passed on in pieces.
 const MAX_LINE: usize = 64 << 10;
 
 fn zero(b: &mut [u8]) {
-    for x in b {
-        unsafe { std::ptr::write_volatile(x, 0) };
-    }
+    unsafe { libc::explicit_bzero(b.as_mut_ptr().cast(), b.len()) };
 }
 
 /// Spawns with a pidfd (Linux 5.3+) to wait on; without one the child is killed and reaped.
@@ -31,6 +31,10 @@ fn spawn(c: &mut Command) -> Option<(Child, OwnedFd)> {
         return None;
     }
     Some((child, unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+fn kill(pidfd: &OwnedFd, sig: i32) {
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, pidfd.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0) };
 }
 
 /// A child's output pipe; the sink gets each chunk, then one empty chunk at the end.
@@ -56,7 +60,8 @@ fn drain(p: &PipeRef, max: usize) {
     let mut buf = [0u8; 8192];
     let mut eof = max == usize::MAX;
     if let Some(pipe) = &mut *p.borrow_mut() {
-        for _ in 0..max {
+        // bounded even after exit: a grandchild holding the pipe and writing nonstop can't hold the loop
+        for _ in 0..max.min(4096) {
             let n = unsafe { libc::read(pipe.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
                 (pipe.sink)(&buf[..n as usize]);
@@ -139,11 +144,22 @@ pub async fn output(argv: &[&str], stdin: Option<&[u8]>) -> Option<Output> {
         write_stdin(si.into(), data);
     }
     let out = Rc::new(RefCell::new((Vec::new(), Vec::new())));
-    let (o, e) = (out.clone(), out.clone());
-    let pipes =
-        vec![pipe(child.stdout.take()?.into(), move |b| append(&mut o.borrow_mut().0, b)), pipe(child.stderr.take()?.into(), move |b| append(&mut e.borrow_mut().1, b))];
+    let pidfd = Rc::new(pidfd);
+    let sink = |stderr: bool| {
+        let (out, pidfd) = (out.clone(), pidfd.clone());
+        move |b: &[u8]| {
+            let mut out = out.borrow_mut();
+            let v: &mut Vec<u8> = if stderr { &mut out.1 } else { &mut out.0 };
+            if v.len() + b.len() <= MAX_OUTPUT {
+                append(v, b);
+            } else {
+                kill(&pidfd, libc::SIGKILL);
+            }
+        }
+    };
+    let pipes = vec![pipe(child.stdout.take()?.into(), sink(false)), pipe(child.stderr.take()?.into(), sink(true))];
     let (tx, rx) = runtime::oneshot();
-    supervise(child, Rc::new(pidfd), pipes, move |code| tx.send(code));
+    supervise(child, pidfd, pipes, move |code| tx.send(code));
     let code = rx.await.unwrap_or(-1);
     let (so, se) = std::mem::take(&mut *out.borrow_mut());
     Some(Output { code, stdout: into_string(so), stderr: into_string(se) })
@@ -220,7 +236,7 @@ impl Proc {
     /// No-op once the child exited (the pidfd can't hit a reused pid).
     pub fn signal(&self, sig: i32) {
         if !self.exited.get() {
-            unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.pidfd.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0) };
+            kill(&self.pidfd, sig);
         }
     }
 
@@ -338,5 +354,18 @@ mod tests {
         });
         drive(|| got.borrow().is_some());
         assert_eq!(got.borrow_mut().take().flatten().map(|s| s.trim().to_string()), Some("300000".into()));
+    }
+
+    #[test]
+    fn endless_output_is_killed() {
+        let got = Rc::new(RefCell::new(None));
+        let g = got.clone();
+        runtime::spawn(async move {
+            *g.borrow_mut() = Some(output(&["cat", "/dev/zero"], None).await);
+        });
+        drive(|| got.borrow().is_some());
+        let o = got.borrow_mut().take().flatten().expect("spawned");
+        assert_eq!(o.code, -1);
+        assert!(o.stdout.len() <= MAX_OUTPUT);
     }
 }
