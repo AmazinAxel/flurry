@@ -103,7 +103,8 @@ global_state! {
     fn confirm() -> bool = false;
 }
 
-/// Ends the pending request with `reply` (None: cancelled) and hides the dialog.
+/// Ends the pending request with `reply` (None: cancelled) and hides the dialog (answered for a
+/// password copy, it stays until `release`).
 fn finish(reply: Option<&[u8]>) {
     let Some(mut p) = PENDING.with(|p| p.borrow_mut().take()) else { return };
     if let Some(t) = p.timer.take() {
@@ -116,13 +117,23 @@ fn finish(reply: Option<&[u8]>) {
         None => p.stream.write_all(b"C"),
     };
     wipe_bytes(&mut p.buf);
-    window::set_visible(NAME, false);
+    if reply.is_none() || !crate::widgets::pass::pass::copying() {
+        window::set_visible(NAME, false);
+    }
+}
+
+/// The password copy is over: hides the dialog kept up for it, unless it is asking again.
+pub fn release() {
+    if current_id().is_none() {
+        window::set_visible(NAME, false);
+    }
 }
 
 /// The lock engaged: an open (or still arriving) request is cancelled to the agent and the dialog
 /// hidden, its field cleared with it.
 pub fn cancel_open() {
     finish(None);
+    release(); // answered but kept up for a password copy
 }
 
 fn on_readable() {
