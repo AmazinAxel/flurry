@@ -32,6 +32,7 @@ const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 const OFF_ARG0: u32 = 16;
 const OFF_ARG1: u32 = 24;
+const OFF_ARG2: u32 = 32;
 
 /// Newer than libc's list; the same number on every architecture.
 const SYS_OPEN_TREE_ATTR: libc::c_long = 467;
@@ -111,6 +112,10 @@ fn common() -> Vec<libc::c_long> {
         libc::SYS_pidfd_getfd,
         libc::SYS_kcmp,
         libc::SYS_memfd_secret,
+        libc::SYS_process_madvise,
+        // hints: allocators and media code go on without them
+        libc::SYS_mbind,
+        libc::SYS_ioprio_set,
         // a favorite of kernel exploits; libuv (Claude Code) falls back to epoll without it
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
@@ -152,14 +157,22 @@ pub fn program(profile: Profile) -> Vec<libc::sock_filter> {
         ins(JEQ_K, 1, 0, TIOCCONS),
         ins(RET_K, 0, 0, RET_ALLOW),
         ins(RET_K, 0, 0, errno(libc::EPERM)),
-        // socket: local, IP and netlink (address lookups) only; with the host's network, the rest is
-        // Bluetooth to paired devices and rarely used kernel code (AF_ALG, vsock...)
-        ins(JEQ_K, 0, 7, libc::SYS_socket as u32),
+        // socket: local, IP and route netlink (address lookups) only; the rest is rarely used kernel
+        // code (AF_ALG, vsock, Bluetooth, netfilter's netlink...)
+        ins(JEQ_K, 0, 9, libc::SYS_socket as u32),
         ins(LD_W_ABS, 0, 0, OFF_ARG0),
-        ins(JEQ_K, 4, 0, libc::AF_UNIX as u32),
-        ins(JEQ_K, 3, 0, libc::AF_INET as u32),
-        ins(JEQ_K, 2, 0, libc::AF_INET6 as u32),
-        ins(JEQ_K, 1, 0, libc::AF_NETLINK as u32),
+        ins(JEQ_K, 6, 0, libc::AF_UNIX as u32),
+        ins(JEQ_K, 5, 0, libc::AF_INET as u32),
+        ins(JEQ_K, 4, 0, libc::AF_INET6 as u32),
+        ins(JEQ_K, 0, 2, libc::AF_NETLINK as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG2),
+        ins(JEQ_K, 1, 0, libc::NETLINK_ROUTE as u32),
+        ins(RET_K, 0, 0, errno(libc::EAFNOSUPPORT)),
+        ins(RET_K, 0, 0, RET_ALLOW),
+        // socketpair makes sockets of any family too
+        ins(JEQ_K, 0, 4, libc::SYS_socketpair as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG0),
+        ins(JEQ_K, 1, 0, libc::AF_UNIX as u32),
         ins(RET_K, 0, 0, errno(libc::EAFNOSUPPORT)),
         ins(RET_K, 0, 0, RET_ALLOW),
         ins(JEQ_K, 0, 4, libc::SYS_clone as u32),
@@ -232,7 +245,7 @@ mod tests {
         for profile in [Profile::Tool, Profile::Untrusted] {
             let p = program(profile);
             assert!(p.len() < u16::MAX as usize);
-            assert!(p.iter().all(|i| i.jt <= 7 && i.jf <= 7));
+            assert!(p.iter().all(|i| i.jt <= 9 && i.jf <= 9));
             assert_eq!(p.last().unwrap().k, RET_ALLOW);
         }
     }
@@ -319,6 +332,28 @@ mod tests {
             for family in [libc::AF_UNIX, libc::AF_INET] {
                 if libc::socket(family, libc::SOCK_STREAM, 0) < 0 {
                     return 8;
+                }
+            }
+            if libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE) < 0 {
+                return 9;
+            }
+            for proto in [libc::NETLINK_NETFILTER, libc::NETLINK_XFRM, libc::NETLINK_GENERIC, libc::NETLINK_SOCK_DIAG] {
+                if libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, proto) != -1 || errno_now() != libc::EAFNOSUPPORT {
+                    return 10;
+                }
+            }
+            let mut pair = [0; 2];
+            if libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) != 0 {
+                return 11;
+            }
+            for family in [libc::AF_VSOCK, libc::AF_TIPC] {
+                if libc::socketpair(family, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()) != -1 || errno_now() != libc::EAFNOSUPPORT {
+                    return 12;
+                }
+            }
+            for nr in [libc::SYS_process_madvise, libc::SYS_mbind, libc::SYS_ioprio_set] {
+                if libc::syscall(nr, 0, 0, 0, 0, 0, 0) != -1 || errno_now() != libc::EPERM {
+                    return 13;
                 }
             }
             0
