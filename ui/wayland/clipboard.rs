@@ -110,19 +110,21 @@ fn read_pipe(rd: OwnedFd, max: usize, line: bool, ms: u64, cb: impl FnOnce(Optio
     runtime::watch(raw, move || {
         let mut data = data.borrow_mut();
         let data = &mut data.0;
-        let mut buf = [0u8; CHUNK];
         let mut reads = 0;
         let ok = loop {
             if reads == BURST {
-                // still watched: the rest comes on the next pass
-                buf.iter_mut().for_each(|b| unsafe { std::ptr::write_volatile(b, 0) });
-                return;
+                return; // still watched: the rest comes on the next pass
             }
             reads += 1;
-            let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
+            // straight into the buffer: no other copy to wipe
+            data.reserve(CHUNK);
+            let n = unsafe { libc::read(raw, data.spare_capacity_mut().as_mut_ptr().cast(), CHUNK) };
             if n > 0 {
-                data.extend_from_slice(&buf[..n as usize]);
-                if line && let Some(nl) = data.iter().position(|&b| b == b'\n') {
+                let old = data.len();
+                // read() just filled these, inside the reserved room
+                unsafe { data.set_len(old + n as usize) };
+                // only the new bytes: the earlier ones held no newline
+                if line && let Some(nl) = data[old..].iter().position(|&b| b == b'\n').map(|i| old + i) {
                     data.truncate(nl);
                     break true;
                 }
@@ -133,12 +135,10 @@ fn read_pipe(rd: OwnedFd, max: usize, line: bool, ms: u64, cb: impl FnOnce(Optio
                 continue;
             }
             if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
-                buf.iter_mut().for_each(|b| unsafe { std::ptr::write_volatile(b, 0) });
                 return;
             }
             break n == 0;
         };
-        buf.iter_mut().for_each(|b| unsafe { std::ptr::write_volatile(b, 0) });
         give_up.cancel();
         runtime::unwatch(raw);
         let Some((_rd, cb)) = p.borrow_mut().take() else { return };
@@ -152,7 +152,40 @@ fn read_pipe(rd: OwnedFd, max: usize, line: bool, ms: u64, cb: impl FnOnce(Optio
 // the clipboard history and copying. Without it (another compositor) they quietly do nothing.
 
 /// What a copy offers: each mime type with its bytes (wiped once the last copy is gone).
-pub type Offers = Arc<Vec<(String, Arc<Secret>)>>;
+pub type Offers = Arc<Vec<(String, Arc<Payload>)>>;
+
+/// One offered copy: wiped (zeroed, then gone) on demand, not only once the last reference goes,
+/// since a lingering proxy or a stalled reader may still hold it.
+pub struct Payload(std::sync::Mutex<Option<Secret>>);
+
+impl Payload {
+    pub fn new(data: Secret) -> Payload {
+        Payload(std::sync::Mutex::new(Some(data)))
+    }
+
+    /// Zeroes the bytes now; later reads get nothing.
+    pub fn wipe(&self) {
+        if let Ok(mut d) = self.0.lock() {
+            d.take();
+        }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        self.0.lock().ok()?.as_deref().map(f)
+    }
+}
+
+/// Marks a selection as a password manager's secret: it is wiped as soon as it stops being offered.
+pub const SECRET_HINT: &str = "x-kde-passwordManagerHint";
+
+/// Wipes what `source` offered: always, or only if it was a secret.
+fn wipe_source(source: &dc_source::ZwlrDataControlSourceV1, always: bool) {
+    if let Some(offers) = source.data::<Offers>()
+        && (always || offers.iter().any(|(m, _)| m == SECRET_HINT))
+    {
+        offers.iter().for_each(|(_, p)| p.wipe());
+    }
+}
 
 /// Offered (with no data) alongside everything `set_selection` offers: a selection listing it is
 /// flurry's own.
@@ -232,6 +265,7 @@ pub fn set_selection(offers: Offers) -> Option<u64> {
         source.offer(OWN_MIME.into());
         device.set_selection(Some(&source));
         if let Some((old, _)) = d.source.take() {
+            wipe_source(&old, false);
             old.destroy();
         }
         d.tokens += 1;
@@ -248,6 +282,7 @@ pub fn clear_selection(token: u64) {
             && let (Some(device), Some((source, _))) = (d.device.clone(), d.source.take())
         {
             device.set_selection(None);
+            wipe_source(&source, true);
             source.destroy();
         }
     });
@@ -260,18 +295,21 @@ pub fn clear_after_paste(token: u64, ignore: &'static str) {
 
 /// Writes `data` to a reader without blocking the loop; a reader that takes nothing for 10 s is
 /// dropped, as is any beyond the first 8 waiting at once.
-fn serve(fd: OwnedFd, data: Arc<Secret>) {
+fn serve(fd: OwnedFd, data: Arc<Payload>) {
     const MAX_WAITING: usize = 8;
     const STALL_MS: u64 = 10_000;
     let raw = fd.as_raw_fd();
     runtime::set_nonblocking(raw, true);
     // true while the pipe is full
     let step = move |pos: &Cell<usize>| loop {
-        let rest = &data[pos.get()..];
-        if rest.is_empty() {
+        // wiped meanwhile: the reader gets what it had
+        let Some(n) = data.with(|d| {
+            let rest = &d[pos.get().min(d.len())..];
+            (!rest.is_empty()).then(|| unsafe { libc::write(raw, rest.as_ptr().cast(), rest.len()) })
+        }) else {
             return false;
-        }
-        let n = unsafe { libc::write(raw, rest.as_ptr().cast(), rest.len()) };
+        };
+        let Some(n) = n else { return false };
         if n > 0 {
             pos.set(pos.get() + n as usize);
             continue;
@@ -368,7 +406,12 @@ impl Dispatch<dc_offer::ZwlrDataControlOfferV1, ()> for Wl {
     fn event(_: &mut Self, o: &dc_offer::ZwlrDataControlOfferV1, ev: dc_offer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let dc_offer::Event::Offer { mime_type } = ev {
             DC.with(|d| {
-                if let Some((_, m)) = d.borrow_mut().offers.get_mut(&o.id()) {
+                // any client may offer: a bounded list of sane-sized types, the rest ignored (but never
+                // the markers that keep a selection out of the history)
+                if let Some((_, m)) = d.borrow_mut().offers.get_mut(&o.id())
+                    && (m.len() < 64 || ([SECRET_HINT, OWN_MIME].contains(&mime_type.as_str()) && !m.contains(&mime_type)))
+                    && mime_type.len() <= 256
+                {
                     m.push(mime_type);
                 }
             });
@@ -398,6 +441,7 @@ impl Dispatch<dc_source::ZwlrDataControlSourceV1, Offers> for Wl {
                         d.source = None;
                     }
                 });
+                wipe_source(s, false);
                 s.destroy();
             }
             _ => {}
@@ -410,6 +454,13 @@ delegate_noop!(Wl: ignore dc_manager::ZwlrDataControlManagerV1);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn payload_wipes() {
+        let p = Payload::new(Secret::new(b"hunter2".to_vec()));
+        assert_eq!(p.with(|d| d.to_vec()).as_deref(), Some(&b"hunter2"[..]));
+        p.wipe();
+        assert!(p.with(|d| d.len()).is_none());
+    }
 
     type Got = Rc<RefCell<Option<Option<Vec<u8>>>>>;
 
@@ -471,7 +522,7 @@ mod tests {
         // more than a pipe holds: serve has to wait for the reader on the loop
         let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
         let (rd, wr) = pipe();
-        serve(wr, Arc::new(Secret::new(data.clone())));
+        serve(wr, Arc::new(Payload::new(Secret::new(data.clone()))));
         assert_eq!(SERVING.get(), 1);
         assert_eq!(read(rd, data.len(), false), Some(data));
         assert_eq!(SERVING.get(), 0);

@@ -161,13 +161,16 @@ pub enum Kind {
         name: &'static str,
         size: f32,
     },
-    /// Pre-rendered pixmap (wallpaper crop, thumbnails), drawn scaled into the content box
+    /// Pre-rendered pixmap (thumbnails), drawn scaled into the content box
     /// `density`: pixmap pixels per logical pixel of its natural size (pre-scaled thumbnails)
     Picture {
         pixmap: Img,
-        cover: bool,
-        blur: f32,
         density: f32,
+    },
+    /// Image covering the content box, blurred and tinted; no size of its own
+    Backdrop {
+        pixmap: Img,
+        look: Look,
     },
     /// Arbitrary paint into the content box, with a fixed natural size
     /// `key` identifies what `paint` draws (None: repainted every frame)
@@ -376,9 +379,9 @@ impl Node {
         self.style.padding.v() + self.style.border.v()
     }
 
-    /// Children an overlay is sized by: the main one, and overlaid ones except pictures.
+    /// Children an overlay is sized by: the main one, and overlaid ones except backdrops.
     fn overlay_sized(&self) -> impl Iterator<Item = &Node> {
-        self.children.iter().enumerate().filter(|(i, c)| c.visible && (*i == 0 || !matches!(c.kind, Kind::Picture { .. }))).map(|(_, c)| c)
+        self.children.iter().enumerate().filter(|(i, c)| c.visible && (*i == 0 || !matches!(c.kind, Kind::Backdrop { .. }))).map(|(_, c)| c)
     }
 
     /// (minimum, natural) border-box width.
@@ -410,7 +413,7 @@ impl Node {
                     (a + gaps, b + gaps)
                 }
             }
-            // sized by the first child, grown to fit the overlaid ones (pictures only cover)
+            // sized by the first child, grown to fit the overlaid ones (backdrops only cover)
             Kind::Overlay => self.overlay_sized().map(|c| c.outer_w()).fold((0.0f32, 0.0f32), |a, b| (a.0.max(b.0), a.1.max(b.1))),
             Kind::Label(l) => {
                 let font = &self.style.font;
@@ -442,13 +445,8 @@ impl Node {
                 }
             }
             Kind::Icon { size, .. } => (*size, *size),
-            Kind::Picture { pixmap, cover, density, .. } => {
-                if *cover {
-                    (0.0, pixmap.width() as f32 / density)
-                } else {
-                    (pixmap.width() as f32 / density, pixmap.width() as f32 / density)
-                }
-            }
+            Kind::Picture { pixmap, density } => (pixmap.width() as f32 / density, pixmap.width() as f32 / density),
+            Kind::Backdrop { .. } => (0.0, 0.0),
             Kind::Custom { width, .. } => (*width, *width),
             Kind::Scroll { .. } => self.children.first().map(|c| c.outer_w()).unwrap_or_default(),
         };
@@ -476,12 +474,16 @@ impl Node {
         let inner_w = (width - self.frame_h()).max(0.0);
         let (min, nat) = match &self.kind {
             Kind::Box { vertical, spacing } => {
-                let visible: Vec<&Node> = self.children.iter().filter(|c| c.visible).collect();
                 if *vertical {
-                    let gaps = spacing * visible.len().saturating_sub(1) as f32;
-                    let (a, b) = visible.iter().map(|c| c.outer_h(inner_w)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+                    // one pass, no list of the visible children
+                    let (n, a, b) = self.children.iter().filter(|c| c.visible).fold((0usize, 0.0, 0.0), |(n, a, b), c| {
+                        let h = c.outer_h(inner_w);
+                        (n + 1, a + h.0, b + h.1)
+                    });
+                    let gaps = spacing * n.saturating_sub(1) as f32;
                     (a + gaps, b + gaps)
                 } else {
+                    let visible: Vec<&Node> = self.children.iter().filter(|c| c.visible).collect();
                     let widths = self.distribute(&visible, inner_w, *spacing, None);
                     visible.iter().zip(widths).map(|(c, w)| c.outer_h(w)).fold((0.0f32, 0.0f32), |a, b| (a.0.max(b.0), a.1.max(b.1)))
                 }
@@ -492,14 +494,8 @@ impl Node {
                 (l.height(), l.height())
             }
             Kind::Icon { size, .. } => (*size, *size),
-            Kind::Picture { pixmap, cover, density, .. } => {
-                if *cover {
-                    (0.0, pixmap.height() as f32 / density)
-                } else {
-                    let h = pixmap.height() as f32 / density;
-                    (h, h)
-                }
-            }
+            Kind::Picture { pixmap, density } => (pixmap.height() as f32 / density, pixmap.height() as f32 / density),
+            Kind::Backdrop { .. } => (0.0, 0.0),
             Kind::Custom { height, .. } => (*height, *height),
             Kind::Scroll { max_height, .. } => {
                 let (_, nat) = self.children.first().map(|c| c.outer_h(inner_w)).unwrap_or_default();
@@ -736,8 +732,8 @@ impl Node {
         for sh in s.text_shadow.iter().chain(&s.icon_shadow) {
             out = union(out, grow(r, sh.blur * 1.5, sh.x, sh.y));
         }
-        if let Kind::Picture { blur, .. } = self.kind {
-            out = union(out, grow(r, blur * 1.5, 0.0, 0.0));
+        if let Kind::Backdrop { look, .. } = &self.kind {
+            out = union(out, grow(r, look.blurs[0] * 1.5, 0.0, 0.0));
         }
         Some(out)
     }
@@ -840,9 +836,12 @@ impl Node {
                 name.hash(&mut h);
                 f(&mut h, &[*size]);
             }
-            Kind::Picture { pixmap, cover, blur, .. } => {
-                (pixmap.key(), cover).hash(&mut h);
-                f(&mut h, &[*blur]);
+            Kind::Picture { pixmap, .. } => pixmap.key().hash(&mut h),
+            Kind::Backdrop { pixmap, look } => {
+                pixmap.key().hash(&mut h);
+                f(&mut h, &look.blurs);
+                f(&mut h, &[look.bleed]);
+                col(&mut h, look.tint);
             }
             // arbitrary drawing: always repainted
             Kind::Custom { key: Some(k), .. } => k.hash(&mut h),
@@ -854,6 +853,19 @@ impl Node {
 
     pub fn paint_bounds(&self) -> Rect {
         self.painted_bounds().unwrap_or_else(|| Rect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap())
+    }
+
+    /// Notes the backdrops a paint under `ts` would ask for, painting nothing.
+    pub fn note_backdrops(&self, ts: Transform) {
+        if !self.visible {
+            return;
+        }
+        let ts = ts.pre_translate(0.0, self.style.translate_y);
+        if let Kind::Backdrop { look, .. } = self.kind {
+            let spec = BackdropSpec { c: self.content_rect(), ts, look };
+            note_backdrop(spec.key(), spec);
+        }
+        self.children.iter().for_each(|c| c.note_backdrops(ts));
     }
 
     pub fn paint(&self, pm: &mut PixmapMut, ts: Transform) {
@@ -910,7 +922,8 @@ impl Node {
                 }
                 icons::draw(pm, name, *size, x, y, self.style.color, ts);
             }
-            Kind::Picture { pixmap, cover, blur: radius, .. } => paint_picture(pm, pixmap, c, *cover, *radius, ts),
+            Kind::Picture { pixmap, .. } => paint_picture(pm, pixmap, c, ts),
+            Kind::Backdrop { pixmap, look } => paint_backdrop(pm, pixmap, &BackdropSpec { c, ts, look: *look }),
             Kind::Custom { paint, .. } => paint(pm, c, ts),
             _ => {}
         }
@@ -1312,42 +1325,27 @@ fn paint_icon_shadow(pm: &mut PixmapMut, name: &str, size: f32, x: f32, y: f32, 
     blurred(pm, bounds, s.blur, s.color, ts, hash(&(name, size.to_bits())), |p, t| icons::draw(p, name, size, x + s.x, y + s.y, Color::BLACK, t));
 }
 
-fn paint_picture(pm: &mut PixmapMut, img: &Img, c: Rect, cover: bool, radius: f32, ts: Transform) {
+/// `img` whole in box `c`, centered, never upscaled.
+fn paint_picture(pm: &mut PixmapMut, img: &Img, c: Rect, ts: Transform) {
     let pix = img.as_ref();
     let (iw, ih) = (pix.width() as f32, pix.height() as f32);
-    let (sx, sy, sw, sh) = if cover { super::image::cover(iw, ih, c.width(), c.height()) } else { (0.0, 0.0, iw, ih) };
-    let (dw, dh) = if cover {
-        (c.width(), c.height())
-    } else {
-        let s = (c.width() / iw).min(c.height() / ih).min(1.0);
-        (iw * s, ih * s)
-    };
-    let (dx, dy) = (c.x() + (c.width() - dw) / 2.0, c.y() + (c.height() - dh) / 2.0);
-    let t = ts.pre_translate(dx, dy).pre_scale(dw / sw, dh / sh).pre_translate(-sx, -sy);
-    // pre-scaled to device pixels (thumbnails): a plain copy, bicubic would cost ~10x per frame
-    let exact = ts.kx == 0.0 && ts.ky == 0.0 && (ts.sx * dw / sw - 1.0).abs() < 1e-3 && (ts.sy * dh / sh - 1.0).abs() < 1e-3;
-    let quality = if exact { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bicubic };
-    let paint = PixmapPaint { quality, ..Default::default() };
-    if radius <= 0.0 {
-        if exact && !cover {
-            // pre-scaled to device pixels and wholly inside its box: a straight copy
-            blit(pm, pix, (ts.sx * dx + ts.tx).round() as i32, (ts.sy * dy + ts.ty).round() as i32, 1.0);
-            return;
-        }
-        // pattern fill over the visible part of the image, no clip mask
-        let Some(area) = Rect::from_xywh(dx, dy, dw, dh).and_then(|d| d.intersect(&c)) else { return };
-        let pt = Transform::from_translate(dx, dy).pre_scale(dw / sw, dh / sh).pre_translate(-sx, -sy);
-        let shader = tiny_skia::Pattern::new(pix, tiny_skia::SpreadMode::Pad, paint.quality, 1.0, pt);
-        pm.fill_rect(area, &Paint { shader, anti_alias: false, ..Default::default() }, ts, None);
-        return;
+    let k = (c.width() / iw).min(c.height() / ih).min(1.0);
+    let (dx, dy) = (c.x() + (c.width() - iw * k) / 2.0, c.y() + (c.height() - ih * k) / 2.0);
+    if ts.kx == 0.0 && ts.ky == 0.0 && (ts.sx * k - 1.0).abs() < 1e-3 && (ts.sy * k - 1.0).abs() < 1e-3 {
+        // pre-scaled to device pixels (thumbnails): a plain copy, bicubic would cost ~10x per frame
+        return blit(pm, pix, (ts.sx * dx + ts.tx).round() as i32, (ts.sy * dy + ts.ty).round() as i32, 1.0);
     }
-    // GTK `filter: blur()` blurs the rendered node; edges fade out over the radius, past the box.
-    // The result only depends on the image and the device rect, so it is cached.
-    let dev = c.transform(ts).unwrap_or(c);
-    let pad = (radius * ts.sx * 1.5).ceil();
-    let (ox, oy) = (dev.left().floor() - pad, dev.top().floor() - pad);
-    // the image placement too: the same device rect at another scale shows a different crop
-    let key = hash(&([dev.width(), dev.height(), dev.left() - dev.left().floor(), dev.top() - dev.top().floor(), radius, ts.sx, ts.sy].map(f32::to_bits)));
+    // pattern fill over the visible part of the image, no clip mask
+    let Some(area) = Rect::from_xywh(dx, dy, iw * k, ih * k).and_then(|d| d.intersect(&c)) else { return };
+    let at = Transform::from_translate(dx, dy).pre_scale(k, k);
+    let shader = tiny_skia::Pattern::new(pix, tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bicubic, 1.0, at);
+    pm.fill_rect(area, &Paint { shader, anti_alias: false, ..Default::default() }, ts, None);
+}
+
+fn paint_backdrop(pm: &mut PixmapMut, img: &Img, spec: &BackdropSpec) {
+    // the result only depends on the image and where it goes, so it is cached
+    let key = spec.key();
+    note_backdrop(key, *spec);
     // one entry per window header and monitor: a single slot made every window switch re-blur the
     // wallpaper. Only the current image's: a new wallpaper drops the old one's blurs.
     let cached = BLURRED.with(|b| {
@@ -1360,24 +1358,152 @@ fn paint_picture(pm: &mut PixmapMut, img: &Img, c: Rect, cover: bool, radius: f3
     let layer = match cached {
         Some(l) => l,
         None => {
-            let Some(mut layer) = Pixmap::new((dev.width() + pad * 2.0).ceil() as u32 + 1, (dev.height() + pad * 2.0).ceil() as u32 + 1) else {
-                return;
-            };
-            let lts = t.post_translate(-ox, -oy);
-            if !cut_from_blurred(&mut layer, img, lts, dev.transform(Transform::from_translate(-ox, -oy)).unwrap_or(dev), radius * ts.sx) {
-                let mut clip = tiny_skia::Mask::new(layer.width(), layer.height()).unwrap();
-                clip.fill_path(&PathBuilder::from_rect(c), FillRule::Winding, false, ts.post_translate(-ox, -oy));
-                // about to be blurred: bilinear is indistinguishable and much cheaper than bicubic
-                let smooth = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..paint };
-                layer.draw_pixmap(0, 0, pix, &smooth, lts, Some(&clip));
-                blur(&mut layer, radius * ts.sx);
-            }
-            let l = Rc::new(Layer::new(layer));
+            let mut sources = BLURRED.with(|b| std::mem::take(&mut b.borrow_mut().sources));
+            let layer = spec.render(img.as_ref(), &mut sources);
+            BLURRED.with(|b| b.borrow_mut().sources = sources);
+            let Some(l) = layer.map(Rc::new) else { return };
             BLURRED.with(|b| b.borrow_mut().layers.insert(key, l.clone()));
             l
         }
     };
+    let (ox, oy) = spec.origin(spec.look.blurs[0]);
     blit_layer(pm, &layer, ox as i32, oy as i32);
+}
+
+/// How a backdrop shows its image: blurred copies stacked (GTK's `filter: blur()` radii, widest
+/// first: edges fade out over the radius, past the box), then a tint reaching `bleed` past the box.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    pub blurs: [f32; 2],
+    pub tint: Color,
+    pub bleed: f32,
+}
+
+/// A backdrop asked for: everything its layer depends on but the image.
+#[derive(Clone, Copy)]
+pub struct BackdropSpec {
+    c: Rect,
+    ts: Transform,
+    look: Look,
+}
+
+impl BackdropSpec {
+    /// The box in device px.
+    fn device(&self) -> Rect {
+        self.c.transform(self.ts).unwrap_or(self.c)
+    }
+
+    /// How far a blur reaches past the box, in device px.
+    fn pad(&self, radius: f32) -> f32 {
+        (radius * self.ts.sx * 1.5).ceil()
+    }
+
+    /// Where the copy blurred by `radius` starts, in device px.
+    fn origin(&self, radius: f32) -> (f32, f32) {
+        let (dev, pad) = (self.device(), self.pad(radius));
+        (dev.left().floor() - pad, dev.top().floor() - pad)
+    }
+
+    /// The image placement too: the same device rect at another scale shows a different crop.
+    fn key(&self) -> u64 {
+        let (dev, Look { blurs, tint, bleed }) = (self.device(), self.look);
+        let at = [dev.width(), dev.height(), dev.left() - dev.left().floor(), dev.top() - dev.top().floor(), self.ts.sx, self.ts.sy];
+        hash(&(at.map(f32::to_bits), blurs.map(f32::to_bits), bleed.to_bits(), [tint.red(), tint.green(), tint.blue(), tint.alpha()].map(f32::to_bits)))
+    }
+
+    /// All of it in one layer: painted with one copy, kept once.
+    fn render(&self, pix: tiny_skia::PixmapRef, sources: &mut Sources) -> Option<Layer> {
+        let Look { blurs: [wide, sharp], tint, bleed } = self.look;
+        let mut layer = self.blurred(wide, pix, sources)?;
+        let (origin, over) = (self.origin(wide), self.origin(sharp));
+        blit(&mut layer.as_mut(), self.blurred(sharp, pix, sources)?.as_ref(), (over.0 - origin.0) as i32, (over.1 - origin.1) as i32, 1.0);
+        let c = self.c;
+        if let Some(r) = Rect::from_ltrb(c.left() - bleed, c.top() - bleed, c.right() + bleed, c.bottom() + bleed) {
+            fill_rect(&mut layer.as_mut(), r, tint, self.ts.post_translate(-origin.0, -origin.1));
+        }
+        Some(Layer::new(layer))
+    }
+
+    fn blurred(&self, radius: f32, pix: tiny_skia::PixmapRef, sources: &mut Sources) -> Option<Pixmap> {
+        let (dev, (ox, oy), pad) = (self.device(), self.origin(radius), self.pad(radius));
+        let mut layer = Pixmap::new((dev.width() + pad * 2.0).ceil() as u32 + 1, (dev.height() + pad * 2.0).ceil() as u32 + 1)?;
+        // cover-fit
+        let c = self.c;
+        let (sx, sy, sw, sh) = super::image::cover(pix.width() as f32, pix.height() as f32, c.width(), c.height());
+        let lts = self.ts.post_translate(-ox, -oy).pre_translate(c.x(), c.y()).pre_scale(c.width() / sw, c.height() / sh).pre_translate(-sx, -sy);
+        let radius = radius * self.ts.sx;
+        if !cut_from_blurred(&mut layer, pix, sources, lts, dev.transform(Transform::from_translate(-ox, -oy)).unwrap_or(dev), radius) {
+            let mut clip = tiny_skia::Mask::new(layer.width(), layer.height())?;
+            clip.fill_path(&PathBuilder::from_rect(c), FillRule::Winding, false, self.ts.post_translate(-ox, -oy));
+            // about to be blurred: bilinear is indistinguishable and much cheaper than bicubic
+            let smooth = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+            layer.draw_pixmap(0, 0, pix, &smooth, lts, Some(&clip));
+            blur(&mut layer, radius);
+        }
+        Some(layer)
+    }
+}
+
+thread_local! {
+    /// the backdrops windows have asked for, least recently used first: a new wallpaper gets them made
+    /// ahead (`render_blurs`), so no window's first frame waits on one
+    static SPECS: std::cell::RefCell<Vec<(u64, BackdropSpec)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A handful of sizes per output; ones no window has anymore age out.
+const MAX_SPECS: usize = 12;
+
+fn note_backdrop(key: u64, spec: BackdropSpec) {
+    SPECS.with(|s| {
+        let mut s = s.borrow_mut();
+        match s.iter().position(|(k, _)| *k == key) {
+            Some(i) => s[i..].rotate_left(1),
+            None => {
+                if s.len() >= MAX_SPECS {
+                    s.remove(0);
+                }
+                s.push((key, spec));
+            }
+        }
+    });
+}
+
+/// The noted backdrops `img` has no layer for yet.
+pub fn missing_blurs(img: &Img) -> Vec<BackdropSpec> {
+    BLURRED.with(|b| {
+        let b = b.borrow();
+        SPECS.with(|s| s.borrow().iter().filter(|(k, _)| b.img != img.key() || !b.layers.map.contains_key(k)).map(|(_, s)| *s).collect())
+    })
+}
+
+/// Finished blurs of one image, made on a worker thread.
+pub struct Blurs {
+    layers: Vec<(u64, Layer)>,
+    sources: Sources,
+}
+
+/// `specs` of an image: 20-40 ms per size, so off the loop.
+pub fn render_blurs(specs: &[BackdropSpec], pix: tiny_skia::PixmapRef) -> Blurs {
+    let mut sources = Sources::default();
+    let layers: Vec<_> = specs.iter().filter_map(|s| Some((s.key(), s.render(pix, &mut sources)?))).collect();
+    sources.trim();
+    Blurs { layers, sources }
+}
+
+/// Keeps `img`'s finished blurs for the windows to come.
+pub fn adopt_blurs(img: &Img, blurs: Blurs) {
+    BLURRED.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.img != img.key() {
+            *b = Blurred { img: img.key(), ..Blurred::default() };
+        }
+        for (key, layer) in blurs.layers {
+            b.layers.insert(key, Rc::new(layer));
+        }
+        if b.sources.sources.is_empty() {
+            b.sources = blurs.sources;
+        }
+    });
 }
 
 /// Bytes of finished wallpaper blurs kept (the headers of a few windows on each output).
@@ -1388,15 +1514,21 @@ const BLUR_BUDGET: usize = 32 << 20;
 struct Blurred {
     img: u64,
     layers: LayerCache,
+    sources: Sources,
+}
+
+/// The whole image blurred, what the layers are cut from.
+#[derive(Default)]
+struct Sources {
     /// (radius bucket, blurred image, image px per blurred px x/y)
-    sources: Vec<(i32, Rc<(Pixmap, f32, f32)>)>,
+    sources: Vec<(i32, std::sync::Arc<(Pixmap, f32, f32)>)>,
     /// the image shrunk to (w, h) before blurring: nearby buckets share a shrink factor
     shrunk: Vec<((u32, u32), Pixmap)>,
 }
 
 impl Default for Blurred {
     fn default() -> Self {
-        Self { img: 0, layers: LayerCache::new(BLUR_BUDGET), sources: vec![], shrunk: vec![] }
+        Self { img: 0, layers: LayerCache::new(BLUR_BUDGET), sources: Sources::default() }
     }
 }
 
@@ -1405,13 +1537,25 @@ const SOURCE_BUDGET: usize = 32 << 20;
 /// Bytes of them kept through `trim_caches`.
 const KEPT_SOURCES: usize = 4 << 20;
 
-impl Blurred {
+impl Sources {
+    /// Keeps only the newest whole-image blurs, KEPT_SOURCES of them.
+    fn trim(&mut self) {
+        let mut kept = 0;
+        let keep = self.sources.iter().rev().take_while(|s| {
+            kept += s.1.0.data().len();
+            kept <= KEPT_SOURCES
+        });
+        let drop = self.sources.len() - keep.count();
+        self.sources.drain(..drop);
+        self.shrunk.clear();
+    }
+
     fn keep_shrunk(&mut self, size: (u32, u32), p: Pixmap) {
         self.make_room(p.data().len());
         self.shrunk.push((size, p));
     }
 
-    fn keep_source(&mut self, bucket: i32, s: Rc<(Pixmap, f32, f32)>) {
+    fn keep_source(&mut self, bucket: i32, s: std::sync::Arc<(Pixmap, f32, f32)>) {
         self.make_room(s.0.data().len());
         self.sources.push((bucket, s));
     }
@@ -1436,28 +1580,11 @@ thread_local! {
     static BLURRED: std::cell::RefCell<Blurred> = std::cell::RefCell::new(Blurred::default());
 }
 
-/// Drops every cached shadow, blur, layout and glyph but the wallpaper's newest whole-image blurs (a
-/// few MB at most), for when nothing but the bar is on screen: rebuilding those would cost the next
-/// window's first frame a shrink and a blur of the whole wallpaper (~15 ms).
+/// Drops the wallpaper's whole-image blurs but the newest (a few MB at most, for a size not seen
+/// before), for when nothing but the bar is on screen. What windows paint with stays: finished blurs,
+/// shadows, layouts and glyphs, all bounded, would cost the next one's first frame 5-40 ms.
 pub fn trim_caches() {
-    SHADOWS.with(|s| *s.borrow_mut() = LayerCache::new(SHADOW_BUDGET));
-    BLURRED.with(|b| {
-        let mut b = b.borrow_mut();
-        let mut kept = 0;
-        let mut sources: Vec<_> = b
-            .sources
-            .drain(..)
-            .rev()
-            .take_while(|s| {
-                kept += s.1.0.data().len();
-                kept <= KEPT_SOURCES
-            })
-            .collect();
-        sources.reverse();
-        *b = Blurred { img: b.img, sources, ..Blurred::default() };
-    });
-    text::trim_caches();
-    super::icons::trim_caches();
+    BLURRED.with(|b| b.borrow_mut().sources.trim());
 }
 
 /// Fills `layer` with `img` (placed by `t`, image -> layer px) clipped to `area` and blurred by
@@ -1465,12 +1592,11 @@ pub fn trim_caches() {
 /// scaling, so a crop of the shared blur scaled up is the crop blurred (the box's fade-out is
 /// applied as its own blurred edge profile). False when that wouldn't be cheaper (the caller
 /// blurs the layer itself).
-fn cut_from_blurred(layer: &mut Pixmap, img: &Img, t: Transform, area: Rect, radius: f32) -> bool {
+fn cut_from_blurred(layer: &mut Pixmap, pix: tiny_skia::PixmapRef, sources: &mut Sources, t: Transform, area: Rect, radius: f32) -> bool {
     use super::image::{blur_profile, downscale};
     if t.kx != 0.0 || t.ky != 0.0 || t.sx <= 0.0 || t.sy <= 0.0 || radius <= 0.0 {
         return false;
     }
-    let pix = img.as_ref();
     let (iw, ih) = (pix.width(), pix.height());
     // radius in image px, in steps of an eighth of an octave: headers of slightly different sizes share a blur
     let bucket = ((radius / t.sx).log2() * 8.0).round() as i32;
@@ -1481,24 +1607,24 @@ fn cut_from_blurred(layer: &mut Pixmap, img: &Img, t: Transform, area: Rect, rad
     if bw as u64 * bh as u64 > 2 * layer.width() as u64 * layer.height() as u64 {
         return false;
     }
-    let found = BLURRED.with(|b| b.borrow().sources.iter().find(|s| s.0 == bucket).map(|s| s.1.clone()));
+    let found = sources.sources.iter().find(|s| s.0 == bucket).map(|s| s.1.clone());
     let src = match found {
         Some(s) => s,
         None => {
-            let cached = BLURRED.with(|b| b.borrow().shrunk.iter().find(|s| s.0 == (bw, bh)).map(|s| s.1.clone()));
+            let cached = sources.shrunk.iter().find(|s| s.0 == (bw, bh)).map(|s| s.1.clone());
             let mut small = match cached {
                 Some(s) => s,
                 None => {
                     let Some(mut s) = Pixmap::new(bw, bh) else { return false };
                     downscale(pix.data(), iw as usize, ih as usize, s.data_mut(), bw as usize, bh as usize);
-                    BLURRED.with(|b| b.borrow_mut().keep_shrunk((bw, bh), s.clone()));
+                    sources.keep_shrunk((bw, bh), s.clone());
                     s
                 }
             };
             let (fx, fy) = (iw as f32 / bw as f32, ih as f32 / bh as f32);
             blur(&mut small, r_img / fx.max(fy));
-            let s = Rc::new((small, fx, fy));
-            BLURRED.with(|b| b.borrow_mut().keep_source(bucket, s.clone()));
+            let s = std::sync::Arc::new((small, fx, fy));
+            sources.keep_source(bucket, s.clone());
             s
         }
     };

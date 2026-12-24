@@ -110,7 +110,7 @@ struct Face {
     png: bool,
     /// has a wght axis (or others): opened once more per weight
     variable: bool,
-    /// bounded, dropped by trim_caches
+    /// bounded
     outlines: RefCell<FxHashMap<u32, Option<Rc<Path>>>>,
 }
 
@@ -246,6 +246,50 @@ fn open_face(file: &'static str, index: u32, wght: f32) -> Option<Rc<Face>> {
     if base.variable { get(wght) } else { Some(base) }
 }
 
+/// A face opened off the loop: HarfBuzz objects may change threads, and its cache is empty yet.
+struct Opened(Face);
+unsafe impl Send for Opened {}
+
+/// Opens every family's faces on a worker thread and shapes a little text with each primary one,
+/// which builds HarfBuzz's tables for it (~20 ms per Iosevka weight): the first window with that font
+/// finds it ready.
+pub async fn warm_fonts() {
+    let opened = crate::ui::runtime::blocking(|| {
+        let mut out: HashMap<(&'static str, u32, u32), Option<Opened>> = HashMap::new();
+        let mut last = None;
+        for &(name, weight, file, index, _) in font_rows() {
+            let mut open = |w: f32| out.entry((file, index, w.to_bits())).or_insert_with(|| Face::open(file, index, w).map(Opened)).as_ref().is_some_and(|f| f.0.variable);
+            let wght = if open(0.0) { css_weight(weight) } else { 0.0 };
+            open(wght);
+            // a family's first row is its primary face
+            if last.replace((name, weight)) != Some((name, weight))
+                && let Some(Some(f)) = out.get(&(file, index, wght.to_bits()))
+            {
+                for s in ["0123456789", "Ab", "50%", "…"] {
+                    shape_face(&f.0, 0, 16.0, s, 0, &mut vec![]);
+                }
+            }
+        }
+        out
+    });
+    for (key, face) in opened.await.unwrap_or_default() {
+        // one the loop needed meanwhile is open already
+        FILES.with(|m| {
+            m.borrow_mut().entry(key).or_insert_with(|| face.map(|f| Rc::new(f.0)));
+        });
+    }
+}
+
+/// The CSS weight a fontconfig one came from.
+fn css_weight(fc: i32) -> f32 {
+    match fc {
+        ..=80 => 400.0,
+        81..=100 => 500.0,
+        101..=180 => 600.0,
+        _ => 700.0,
+    }
+}
+
 /// (family, fontconfig weight, file, index, embolden), in fallback order.
 type FontRow = (&'static str, i32, &'static str, u32, bool);
 
@@ -273,13 +317,7 @@ fn family(name: &'static str, weight: i32) -> Rc<Family> {
     }
     let rows = font_rows().iter().filter(|r| r.0 == name);
     let nearest = rows.clone().map(|r| r.1).min_by_key(|w| (w - weight).abs());
-    // the CSS weight fc_weight came from
-    let wght = match weight {
-        ..=80 => 400.0,
-        81..=100 => 500.0,
-        101..=180 => 600.0,
-        _ => 700.0,
-    };
+    let wght = css_weight(weight);
     let rows = rows.filter(|r| Some(r.1) == nearest);
     let faces = rows.filter_map(|&(_, _, file, index, bold)| Some((open_face(file, index, wght)?, bold))).collect();
     let fam = Rc::new(Family { faces });
@@ -445,15 +483,6 @@ thread_local! {
 }
 
 const LAYOUT_CACHE: usize = 512;
-
-/// Drops every cached layout, outline, glyph mask and color glyph (nothing on screen needs them
-/// right now).
-pub fn trim_caches() {
-    LAYOUTS.with(|c| *c.borrow_mut() = FxHashMap::default());
-    FILES.with(|m| m.borrow().values().flatten().for_each(|f| *f.outlines.borrow_mut() = FxHashMap::default()));
-    GLYPHS.with(|c| *c.borrow_mut() = (FxHashMap::default(), 0));
-    EMOJI.with(|c| *c.borrow_mut() = FxHashMap::default());
-}
 
 /// Lays out `text`; `max_width` triggers wrapping (Wrap::Word) or ellipsizing (`ellipsize`).
 pub fn layout(text: &str, font: &Font, max_width: Option<f32>, wrap: Wrap, ellipsize: bool) -> Rc<Layout> {

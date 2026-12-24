@@ -51,6 +51,14 @@ fn next_word(s: &str, i: usize) -> usize {
     s.len() - s[i..].trim_start_matches(|c: char| !c.is_alphanumeric()).trim_start_matches(char::is_alphanumeric).len()
 }
 
+/// Keeps a secret's pages out of swap (best effort: RLIMIT_MEMLOCK may refuse). Never undone: an
+/// munlock would also unlock other secrets sharing the page.
+pub fn mlock(p: *const u8, len: usize) {
+    if len > 0 {
+        unsafe { libc::mlock(p.cast(), len) };
+    }
+}
+
 /// Zeroes a secret's whole buffer (spare capacity holds deleted bytes too); empties the string.
 pub fn wipe(s: &mut String) {
     wipe_bytes(unsafe { s.as_mut_vec() });
@@ -58,25 +66,43 @@ pub fn wipe(s: &mut String) {
 
 /// `wipe` for bytes.
 pub fn wipe_bytes(v: &mut Vec<u8>) {
-    let p = v.as_mut_ptr();
-    for i in 0..v.capacity() {
-        unsafe { std::ptr::write_volatile(p.add(i), 0) };
-    }
+    // a memset the compiler may not drop: a copied image is megabytes
+    unsafe { libc::explicit_bzero(v.as_mut_ptr().cast(), v.capacity()) };
     v.clear();
 }
 
-/// Secret bytes, zeroed on drop.
+/// Secret bytes, zeroed on drop. Only passwords and passphrases (`new_locked`: the entry's, PAM's,
+/// pinentry's) are also mlocked: clipboard payloads can be large and many, and RLIMIT_MEMLOCK is
+/// small (locking them would starve the passwords).
 pub struct Secret(Box<[u8]>);
 
 impl Secret {
     /// Takes `v` without leaving a copy: a shrinking `into_boxed_slice` would free the tail unwiped.
-    pub fn new(mut v: Vec<u8>) -> Secret {
+    pub fn new(v: Vec<u8>) -> Secret {
+        Secret::take(v, false)
+    }
+
+    /// `new`, kept out of swap too.
+    pub fn new_locked(v: Vec<u8>) -> Secret {
+        Secret::take(v, true)
+    }
+
+    fn take(mut v: Vec<u8>, lock: bool) -> Secret {
         if v.len() == v.capacity() {
-            return Secret(v.into_boxed_slice());
+            let b = v.into_boxed_slice();
+            if lock {
+                mlock(b.as_ptr(), b.len());
+            }
+            return Secret(b);
         }
-        let s = Secret(v.as_slice().into());
+        let s = if lock { Secret::locked(v.as_slice().into()) } else { Secret(v.as_slice().into()) };
         wipe_bytes(&mut v);
         s
+    }
+
+    fn locked(b: Box<[u8]>) -> Secret {
+        mlock(b.as_ptr(), b.len());
+        Secret(b)
     }
 
     /// The bytes as text ("" if they aren't UTF-8; an entry's text always is).
@@ -94,9 +120,7 @@ impl std::ops::Deref for Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        for b in self.0.iter_mut() {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+        unsafe { libc::explicit_bzero(self.0.as_mut_ptr().cast(), self.0.len()) };
     }
 }
 
@@ -117,6 +141,7 @@ impl Entry {
             return;
         }
         let mut grown = String::with_capacity(need.max(self.text.capacity() * 2).max(64));
+        mlock(grown.as_ptr(), grown.capacity());
         grown.push_str(&self.text);
         wipe(&mut self.text);
         self.text = grown;
@@ -127,6 +152,7 @@ impl Entry {
             wipe(&mut self.text); // and keep the buffer: no reallocation copies while typing
             self.reserve(t.len());
             self.text.push_str(t);
+            mlock(self.text.as_ptr(), self.text.capacity());
         } else {
             self.text = t.into();
         }
@@ -138,7 +164,7 @@ impl Entry {
     /// Takes the text out as a `Secret`: the entry is left empty with its buffer wiped (and its
     /// capacity kept, so typing the next one doesn't reallocate).
     pub fn take_secret(&mut self) -> Secret {
-        let s = Secret(self.text.as_bytes().into());
+        let s = Secret::locked(self.text.as_bytes().into());
         wipe(&mut self.text);
         (self.cursor, self.anchor) = (0, 0);
         self.changed();
@@ -170,6 +196,9 @@ impl Entry {
         self.delete_selection();
         // sized up front: a growing collect would free secret-holding buffers unwiped
         let mut clean = String::with_capacity(s.len());
+        if self.password {
+            mlock(clean.as_ptr(), clean.capacity());
+        }
         clean.extend(s.chars().filter(|c| !c.is_control()));
         let mut s = clean;
         if let Some(max) = self.max_len {
@@ -180,6 +209,9 @@ impl Entry {
             }
         }
         self.reserve(s.len());
+        if self.password {
+            mlock(self.text.as_ptr(), self.text.capacity());
+        }
         self.text.insert_str(self.cursor, &s);
         self.cursor += s.len();
         self.anchor = self.cursor;

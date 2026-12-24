@@ -97,6 +97,8 @@ enum Proxy {
     Node(u32),
     Device(u32),
     Metadata(u32),
+    /// a recording stream, followed for the privacy indicator
+    Stream(u32),
 }
 
 struct Pw {
@@ -195,7 +197,8 @@ fn mute_led() {
     thread_local! { static LED: Cell<Option<bool>> = const { Cell::new(None) }; }
     let on = match BLINK.get() {
         Some((_, lit)) => lit,
-        None => default_speaker().is_some_and(|s| s.silent()),
+        // no Sink clone: this runs on every speakers update
+        None => default_name().with(|n| n.as_deref().is_some_and(|n| speakers().with(|l| l.iter().any(|s| s.name == n && s.silent())))),
     };
     if LED.replace(Some(on)) == Some(on) {
         return;
@@ -205,8 +208,13 @@ fn mute_led() {
 
 /// Connects to PipeWire, or waits for its socket to appear and connects then.
 pub fn start() {
+    crate::lib::privacy::watch_cameras();
     speakers().subscribe(mute_led);
     default_name().subscribe(mute_led);
+    connect_or_wait();
+}
+
+fn connect_or_wait() {
     if !connect() {
         eprintln!("flurry: pipewire: can't connect, waiting for its socket");
         wait_for_socket();
@@ -225,7 +233,8 @@ fn socket_path() -> Option<String> {
 }
 
 /// inotify on the socket's directory until it is (re)created: a restarted PipeWire that isn't
-/// socket-activated binds a fresh one.
+/// socket-activated binds a fresh one. `<name>-manager` counts too: it is bound once `name` listens,
+/// while `name` itself shows up between bind and listen, when connecting may still be refused.
 fn wait_for_socket() {
     let Some((dir, name)) = socket_path().and_then(|p| p.rsplit_once('/').map(|(d, n)| (d.to_string(), n.to_string()))) else { return };
     let Ok(cdir) = std::ffi::CString::new(if dir.is_empty() { "/".into() } else { dir }) else { return };
@@ -245,7 +254,7 @@ fn wait_for_socket() {
         let mut buf = [0u8; 4096];
         let mut hit = false;
         while let Ok(n @ 1..) = (&ino).read(&mut buf) {
-            hit |= inotify_names(&buf[..n]).any(|n| n == name.as_bytes());
+            hit |= inotify_names(&buf[..n]).any(|n| n.starts_with(name.as_bytes()));
         }
         if hit && connect() {
             runtime::unwatch(fd);
@@ -314,9 +323,10 @@ fn lost() {
     speakers().set(vec![]);
     default_name().set(None);
     CONFIGURED.with(|c| c.borrow_mut().take());
+    crate::lib::privacy::reset();
     settled().set(false);
     ready().set(false);
-    start();
+    connect_or_wait();
 }
 
 fn event(id: u32, op: u8, mut f: Fields) -> Option<()> {
@@ -344,6 +354,7 @@ fn event(id: u32, op: u8, mut f: Fields) -> Option<()> {
         (Proxy::Registry, pw::REGISTRY_GLOBAL_REMOVE) => global_remove(f.int()? as u32),
         // id, max in/out ports, change mask, in/out ports, state, error, then props
         (Proxy::Node(gid), pw::NODE_INFO) => node_info(gid, &f.skip(8)?.dict()?),
+        (Proxy::Stream(gid), pw::NODE_INFO) => crate::lib::privacy::info(gid, f),
         // seq, param id, index, next, then the param
         (Proxy::Node(gid), pw::PARAM) => node_param(gid, f.skip(4)?.next()?),
         (Proxy::Device(gid), pw::PARAM) => device_param(gid, f.skip(4)?.next()?),
@@ -384,6 +395,14 @@ fn global(gid: u32, ty: &str, props: &Dict) {
     let class = props.get("media.class");
     match ty.strip_prefix("PipeWire:Interface:") {
         Some("Node") if class == Some("Audio/Sink") => bind_node(gid, props),
+        Some("Node") => {
+            if let Some((kind, app)) = crate::lib::privacy::classify(props) {
+                // its info events carry the state: running is capturing
+                if with(|p| bind(p, gid, "PipeWire:Interface:Node", Proxy::Stream(gid))).is_some() {
+                    crate::lib::privacy::added(gid, kind, app);
+                }
+            }
+        }
         Some("Device") if class == Some("Audio/Device") => {
             with(|p| {
                 let id = bind(p, gid, "PipeWire:Interface:Device", Proxy::Device(gid));
@@ -429,12 +448,13 @@ fn remove_id(id: u32) {
 }
 
 fn global_remove(gid: u32) {
+    crate::lib::privacy::removed(gid);
     with(|p| {
         p.nodes.remove(&gid);
         p.devices.remove(&gid);
         p.ports.remove(&gid);
         p.links.remove(&gid);
-        p.proxies.retain(|_, x| !matches!(x, Proxy::Node(g) | Proxy::Device(g) | Proxy::Metadata(g) if *g == gid));
+        p.proxies.retain(|_, x| !matches!(x, Proxy::Node(g) | Proxy::Device(g) | Proxy::Metadata(g) | Proxy::Stream(g) if *g == gid));
         p.metadata = p.metadata.filter(|m| p.proxies.contains_key(m));
     });
     speakers().update(|l| {
@@ -668,6 +688,8 @@ pub const VOLUME_STEP: f64 = 0.05;
 
 pub fn step_volume(delta: Option<f64>) -> bool {
     let Some(s) = default_speaker().filter(Sink::known) else { return false };
+    // the user's change: first, so the OSD shows it
+    settled().set(true);
     let Some(d) = delta else {
         set_mute(&s, !s.mute);
         set_volume(&s, if s.mute { 1.0 } else { 0.0 });
@@ -684,6 +706,8 @@ pub fn step_volume(delta: Option<f64>) -> bool {
 }
 
 pub fn set_mute(sink: &Sink, mute: bool) {
+    // shown now, like the volume: the echo only confirms it
+    update_sink(sink.id, |s| s.mute = mute);
     apply(sink, None, Some(mute));
 }
 
@@ -785,14 +809,19 @@ mod tests {
         assert!((after.volume - d.volume).abs() < 1e-3, "{} -> {}", d.volume, after.volume);
         assert_eq!(after.mute, d.mute);
         let wpctl = |id: u32| String::from_utf8(std::process::Command::new("wpctl").args(["get-volume", &id.to_string()]).output().unwrap().stdout).unwrap();
-        let wait_for = |what: &str, id: u32, want: &dyn Fn(&Sink) -> bool| until(what, &|| speakers().peek().iter().any(|s| s.id == id && want(s)));
+        // changes show at once: a sync tells when the server has handled them
+        let synced = |what: &str| {
+            let seq = with(|p| p.conn.sync()).unwrap();
+            ROUTE_READS.with(|r| r.borrow_mut().push((seq, u32::MAX)));
+            until(what, &|| ROUTE_READS.with(|r| r.borrow().iter().all(|(s, _)| *s != seq)));
+        };
         // a routed sink: mute through its device Route, then back
         let routed = speakers().peek().into_iter().find(|s| s.routed).expect("a routed sink");
         set_mute(&routed, !routed.mute);
-        wait_for("the routed mute", routed.id, &|s| s.mute != routed.mute);
+        synced("the routed mute");
         println!("wpctl after mute: {}", wpctl(routed.id).trim());
         set_mute(&routed, routed.mute);
-        wait_for("the routed unmute", routed.id, &|s| s.mute == routed.mute);
+        synced("the routed unmute");
         println!("wpctl restored: {}", wpctl(routed.id).trim());
         // a deviceless sink: node Props
         if let Some(null) = speakers().peek().into_iter().find(|s| !s.routed && s.device.is_none()) {

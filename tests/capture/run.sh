@@ -14,7 +14,8 @@ if [[ ${1:-} != __inner ]]; then
   mkdir -p "$out"
   tools='with import <nixpkgs> {}; buildEnv { name = "flurry-capture"; paths = [
     grim wtype imagemagick dbus glib.bin bubblewrap libnotify (python3.withPackages (p: [ p.python-dbusmock p.pygobject3 ])) ]; }'
-  exec nix shell --impure --expr "$tools" -c dbus-run-session -- "$0" __inner "$flurry" "$out"
+  np=$(nix eval --raw --impure --expr "(builtins.getFlake \"path:$here/../..\").inputs.nixpkgs.outPath") # flake.lock pin, no NIX_PATH needed
+  exec nix shell -I nixpkgs="$np" --impure --expr "$tools" -c dbus-run-session -- "$0" __inner "$flurry" "$out"
 fi
 
 flurry=$2 out=$3
@@ -25,7 +26,10 @@ trap 'mkdir -p "$out/.logs"; cp "$tmp"/*.log "$out/.logs/" 2>/dev/null; kill $(j
 H=$tmp/home
 mkdir -p "$H/.local/share" "$H/.config" "$H/Wallpapers" "$H/Downloads" "$H/.local/state/flurry" "$H/.password-store/web" "$tmp/run" "$tmp/pw"
 chmod 700 "$tmp/run"
-magick -size 2560x1600 gradient:'#2e3440-#5e81ac' -swirl 90 "$H/Wallpapers/dark.jpg"
+# Random real wallpaper (from WALLPAPERS, default ~/Wallpapers, any depth); generated swirl if none
+wp=$(find "${WALLPAPERS:-$HOME/Wallpapers}" -type f -iname '*.jpg' 2>/dev/null | shuf -n 1)
+if [ -n "$wp" ]; then cp "$wp" "$H/Wallpapers/wallpaper.jpg"
+else magick -size 2560x1600 gradient:'#2e3440-#5e81ac' -swirl 90 "$H/Wallpapers/wallpaper.jpg"; fi
 date +%s000 > "$H/.local/state/flurry/lastSync" # just synced: no reminder in the shots
 for e in github.com mail.example.org web/forum.example.net web/shop.example.com; do : > "$H/.password-store/$e.gpg"; done
 
@@ -46,14 +50,14 @@ export MPD_HOST=127.0.0.1 MPD_PORT=1 # refused: never the live mpd
 [[ ${DBUS_SESSION_BUS_ADDRESS:-} == *"/run/user/"* || -z ${DBUS_SESSION_BUS_ADDRESS:-} ]] && { echo "refusing: not on a private session bus" >&2; exit 1; }
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME WAYLAND_DISPLAY SWAYSOCK DISPLAY I3SOCK
 # clipboard history: entry files plus the index (newest first)
-C=$H/.cache/flurry/clipboard url=https://example.org/a/very/long/link/that/should/wrap/inside/the/clipboard/list/item
+C=$XDG_RUNTIME_DIR/flurry/clipboard now=$(date +%s) url=https://example.org/a/very/long/link/that/should/wrap/inside/the/clipboard/list/item
 mkdir -p "$C"
 printf 'hello from the clipboard' > "$C/1"
 printf '%s' "$url" > "$C/2"
 printf 'second line\nthird line' > "$C/3"
 magick -size 320x200 gradient:"#bf616a-#5e81ac" "png:$C/4.png"
-printf '4\timage/png\t%s\t320x200\n3\ttext/plain\t%s\tsecond line third line\n2\ttext/plain\t%s\t%s\n1\ttext/plain\t%s\thello from the clipboard\n' \
-  "$(stat -c %s "$C/4.png")" "$(stat -c %s "$C/3")" "$(stat -c %s "$C/2")" "$url" "$(stat -c %s "$C/1")" > "$C/index"
+printf '4\timage/png\t%s\t%s\t320x200\n3\ttext/plain\t%s\t%s\tsecond line third line\n2\ttext/plain\t%s\t%s\t%s\n1\ttext/plain\t%s\t%s\thello from the clipboard\n' \
+  "$(stat -c %s "$C/4.png")" "$now" "$(stat -c %s "$C/3")" "$now" "$(stat -c %s "$C/2")" "$now" "$url" "$(stat -c %s "$C/1")" "$now" > "$C/index"
 
 mkdir -p "$tmp/bin"
 printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/gpu-screen-recorder"

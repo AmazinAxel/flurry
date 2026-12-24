@@ -87,6 +87,9 @@ extern "C" fn conv(n: c_int, msgs: *mut *const PamMessage, resp: *mut *mut PamRe
                 d.answered = true;
                 let s = d.password.as_deref().map_or(c"".as_ptr(), |p| p.as_ptr().cast());
                 r.resp = unsafe { libc::strdup(s) };
+                if !r.resp.is_null() {
+                    crate::ui::entry::mlock(r.resp.cast(), unsafe { libc::strlen(r.resp) } + 1);
+                }
             }
             PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON => {
                 // a second secret or a visible answer (username, OTP...): never the password
@@ -126,9 +129,10 @@ fn c_password(p: Secret) -> Option<Secret> {
         return None;
     }
     let mut c = Vec::with_capacity(p.len() + 1);
+    crate::ui::entry::mlock(c.as_ptr(), c.capacity());
     c.extend_from_slice(&p);
     c.push(0);
-    Some(Secret::new(c))
+    Some(Secret::new_locked(c))
 }
 
 /// Loads `service`'s modules (pam_start + pam_end, no authentication, nothing logged) on a worker

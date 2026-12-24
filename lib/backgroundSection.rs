@@ -2,7 +2,7 @@
 
 use crate::lib::style::*;
 use crate::lib::wallpaper;
-use crate::ui::node::{Align, Node, Sides, Style};
+use crate::ui::node::{Align, Look, Node, Sides, Style};
 
 /// `.backgroundSection .header:first-child` text/icon look
 /// a card whose header is one icon (record menu, pinentry): ICONS.md sizes are multiples of 16
@@ -27,10 +27,10 @@ pub fn background_section(base: &Style, header: Node, content: Option<Node>, hei
     let filler = Node::hbox(Style { padding: Sides::trbl(48.0, 48.0, 48.0, 0.0), min_height: 32.0, ..hs.inherit() }, 0.0, vec![]);
     // tint() (cabin --tint) keeps light text readable on any wallpaper
     // out to the card's padding, over the blur's bleed: stopping at the box leaves a dark line there
-    let tint = Node::hbox(Style { background: Some(tint()), margin: Sides::all(-SPACE_L), ..hs.inherit() }, 0.0, vec![]);
     // a wide, soft halo past the box under a sharper copy that keeps the detail: radius 16 / 4 =
     // gaussian sigma 8 / 2, cabin's .scene blur(8px) / blur(2px)
-    let header = Node::overlay(overlay_style, vec![filler, wallpaper::picture(hs.inherit(), 16.0), wallpaper::picture(hs.inherit(), 4.0), tint, header]);
+    let look = Look { blurs: [16.0, 4.0], tint: tint(), bleed: SPACE_L };
+    let header = Node::overlay(overlay_style, vec![filler, wallpaper::backdrop(hs.inherit(), look), header]);
     let mut kids = vec![header];
     kids.extend(content);
     let card = Node::vbox(section, SPACE_M, kids).size(width, 0.0).align(Align::Fill, Align::Start);

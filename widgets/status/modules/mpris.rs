@@ -54,13 +54,16 @@ fn publish() {
         let best = p.iter().filter(|(_, pl)| !pl.title.is_empty()).min_by(|a, b| key(*a).cmp(&key(*b)).then(a.0.cmp(b.0)));
         best.map(|(n, pl)| (n.clone(), (pl.title.clone(), pl.artist.clone()), pl.volume))
     });
-    volume().set(best.as_ref().and_then(|b| b.2));
+    // steps on their way show where they add up to, not what the player last said
+    let ahead = |name: &str| STEPS.with(|s| s.borrow().as_ref().filter(|s| s.name == name).map(|s| s.target));
+    volume().set(best.as_ref().and_then(|b| ahead(&b.0).or(b.2)));
     track().set(best.as_ref().map(|b| b.1.clone()));
     SHOWN.with(|s| *s.borrow_mut() = best.map(|b| b.0));
 }
 
 /// Steps the shown player's volume by `delta`. Steps add up on a local target, so fast scrolls are
-/// not lost; one Set at a time is on the bus, and `volume` shows only what the player reads back.
+/// not lost, and `volume` shows it at once; one Set at a time is on the bus, and what the player
+/// reads back after the last one stands.
 pub fn step_volume(delta: f64) {
     let Some(name) = SHOWN.with(|s| s.borrow().clone()) else { return };
     let ours = STEPS.with(|s| s.borrow().as_ref().filter(|s| s.name == name).map(|s| (s.target, s.busy)));
@@ -72,6 +75,7 @@ pub fn step_volume(delta: f64) {
     if !busy {
         send_volume(name, target);
     }
+    volume().set(Some(target));
 }
 
 /// Sets `v`, then the newer target if the steps moved on meanwhile, else reads the volume back
@@ -79,7 +83,7 @@ pub fn step_volume(delta: f64) {
 fn send_volume(name: String, v: f64) {
     let Some(bus) = dbus::session() else {
         STEPS.with(|s| s.borrow_mut().take());
-        return;
+        return publish();
     };
     bus.call_cb(dbus::set_prop(&name, PATH, PLAYER, "Volume", v), move |_| {
         let next = STEPS.with(|s| {
@@ -97,7 +101,9 @@ fn send_volume(name: String, v: f64) {
 
 /// First string inside a (possibly variant- or array-wrapped) value, truncated.
 fn first_str(v: &dyn RefArg) -> Option<String> {
-    v.as_str().map(|s| s.chars().take(MAX_CHARS).collect()).or_else(|| v.as_iter()?.find_map(first_str))
+    // cut before cleaning: a player sending megabytes costs no full pass
+    let cut = |s: &str| -> String { crate::lib::sanitize::sanitize_display(&s.chars().take(MAX_CHARS).collect::<String>()) };
+    v.as_str().map(cut).or_else(|| v.as_iter()?.find_map(first_str))
 }
 
 /// Applies PlaybackStatus/Metadata present in `props`.
@@ -134,14 +140,15 @@ fn refresh(name: String, sent: Option<f64>) {
                 }
             });
         }
-        let Ok(m) = r else { return };
-        let Ok(props) = m.read1::<PropMap>() else { return };
-        PLAYERS.with(|p| {
-            if let Some(pl) = p.borrow_mut().get_mut(&name) {
-                *pl = Player { owner: std::mem::take(&mut pl.owner), ..Default::default() };
-                apply(pl, &props);
-            }
-        });
+        if let Some(props) = r.ok().and_then(|m| m.read1::<PropMap>().ok()) {
+            PLAYERS.with(|p| {
+                if let Some(pl) = p.borrow_mut().get_mut(&name) {
+                    *pl = Player { owner: std::mem::take(&mut pl.owner), ..Default::default() };
+                    apply(pl, &props);
+                }
+            });
+        }
+        // even unread: the steps shown ahead end here
         publish();
     });
 }
@@ -193,16 +200,22 @@ pub fn start() {
             return;
         }
         // one connection can own several player names
+        let mut matched = false;
         let stale: Vec<String> = PLAYERS.with(|p| {
             let mut p = p.borrow_mut();
             p.iter_mut()
                 .filter(|(_, pl)| pl.owner == *sender)
                 .filter_map(|(name, pl)| {
+                    matched = true;
                     apply(pl, &changed);
                     invalidated.iter().any(|k| k == "PlaybackStatus" || k == "Metadata" || k == "Volume").then(|| name.clone())
                 })
                 .collect()
         });
+        // any session client may send this signal: one from no tracked player changes nothing
+        if !matched {
+            return;
+        }
         for name in stale {
             refresh(name, None);
         }

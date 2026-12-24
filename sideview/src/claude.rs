@@ -109,19 +109,31 @@ fn find_bin() -> Option<PathBuf> {
 }
 
 /// How the broker starts Claude Code: `script <claude> <args...>` (the sandbox launcher), with
-/// the seccomp filter for bwrap at fd 4, under Landlock ruleset `landlock` (the broker's, -1 for
-/// none: landlock.rs).
+/// the seccomp filter for bwrap at fd 4.
 pub struct Sandbox {
     pub script: PathBuf,
     pub seccomp: fn() -> std::io::Result<OwnedFd>,
-    pub landlock: RawFd,
+    pub net: fn() -> std::io::Result<Net>,
 }
+
+type Start = Box<dyn FnOnce() -> std::io::Result<Box<dyn std::any::Any + Send>>>;
+
+/// The sandbox's network: `enter` runs in the child, `start` here after it; what that gives is
+/// kept while Claude Code runs.
+pub struct Net {
+    pub enter: Box<dyn FnMut() -> std::io::Result<()> + Send + Sync>,
+    pub start: Start,
+}
+
+type Spawned = ((Child, ChildStdin, ChildStdout), Option<Box<dyn std::any::Any + Send>>);
 
 #[derive(Default)]
 pub struct Chat {
     /// None: `claude` runs as is (debug builds' in-process service)
     pub sandbox: Option<Sandbox>,
     proc: Option<(Child, ChildStdin, ChildStdout)>,
+    /// its network (`Net::start`)
+    net: Option<Box<dyn std::any::Any + Send>>,
     buf: Vec<u8>,
     /// input not yet taken by Claude Code from `sent` on (stdin is nonblocking: a big image must
     /// not stall the panel); emptied once all of it went
@@ -155,14 +167,15 @@ impl Chat {
         if self.bin.is_none() {
             self.bin = find_bin();
         }
-        let proc = Self::spawn_bin(self.bin.as_ref()?, &cwd, self.full, self.sandbox.as_ref());
-        if proc.is_none() {
+        let Some((proc, net)) = Self::spawn_bin(self.bin.as_ref()?, &cwd, self.full, self.sandbox.as_ref()) else {
             self.bin = None; // gone since: looked up again next time
-        }
-        proc
+            return None;
+        };
+        self.net = net;
+        Some(proc)
     }
 
-    fn spawn_bin(bin: &Path, cwd: &Path, full: bool, sandbox: Option<&Sandbox>) -> Option<(Child, ChildStdin, ChildStdout)> {
+    fn spawn_bin(bin: &Path, cwd: &Path, full: bool, sandbox: Option<&Sandbox>) -> Option<Spawned> {
         let mut cmd = match sandbox {
             Some(s) => {
                 let mut c = Command::new(&s.script);
@@ -184,16 +197,18 @@ impl Chat {
             None => None,
         };
         let filter_fd = filter.as_ref().map_or(-1, |f| f.as_raw_fd());
-        let landlock = sandbox.map_or(-1, |s| s.landlock);
+        let (mut enter, start) = match sandbox {
+            Some(s) => (s.net)().ok().map(|n| (Some(n.enter), Some(n.start)))?,
+            None => (None, None),
+        };
         // dies with the helper, however that goes
         unsafe {
             cmd.pre_exec(move || {
+                if let Some(enter) = &mut enter {
+                    enter()?;
+                }
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                 if filter_fd >= 0 && libc::dup2(filter_fd, 4) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // landlock_restrict_self (landlock.rs `restrict_self`; this file is also its own test crate)
-                if landlock >= 0 && (libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || libc::syscall(libc::SYS_landlock_restrict_self, landlock, 0u32) != 0) {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -206,8 +221,9 @@ impl Chat {
             .args(["-p", "--tools", "", "--setting-sources", "", "--strict-mcp-config"])
             .args(if full { ["--model", "opus", "--effort", "medium"] } else { ["--model", "sonnet", "--effort", "low"] })
             // summarized thinking for the status line (billed as thinking already is: no extra tokens)
-            // transcripts (pasted text and screenshots) kept a week, not Claude Code's 30 days
-            .args(["--settings", r#"{"showThinkingSummaries":true,"cleanupPeriodDays":7}"#])
+            // no file reads: an "@/path" in a message attaches that file even without tools, and the
+            // login is one (the web process, which may be hostile, writes the messages)
+            .args(["--settings", r#"{"showThinkingSummaries":true,"permissions":{"deny":["Read"]}}"#])
             .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
             .args(["--system-prompt", SYSTEM])
             // the sandbox launcher binds it and starts there too
@@ -217,11 +233,19 @@ impl Chat {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
+        let net = match start.map(|start| start()).transpose() {
+            Ok(net) => net,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        };
         let (stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
         for fd in [stdin.as_raw_fd(), stdout.as_raw_fd()] {
             unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
         }
-        Some((child, stdin, stdout))
+        Some(((child, stdin, stdout), net))
     }
 
     /// Starts Claude Code ahead of the first message (the launch is most of the first reply's wait).
@@ -249,6 +273,7 @@ impl Chat {
             }
         }
         self.out.clear();
+        self.out.shrink_to(KEEP);
         self.sent = 0;
         true
     }
@@ -295,6 +320,7 @@ impl Chat {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.net = None;
         self.buf.clear();
         self.out.clear();
         self.sent = 0;
@@ -341,6 +367,12 @@ impl Drop for Chat {
 /// A command line from the web process that waits for its newline is never longer: a message of
 /// several screenshots in base64 fits.
 const MAX_COMMAND: usize = 128 << 20;
+/// Read from the web process at a time.
+const ROUND: usize = 1 << 20;
+/// While this much waits for the web process to read, it gets nothing more done.
+const MAX_OUT: usize = 1 << 20;
+/// An emptied buffer's room: a pasted image's megabytes aren't held for good.
+const KEEP: usize = 64 << 10;
 /// What the page shows when there is no Claude Code to talk to.
 const NOT_FOUND: &str = r#"{"type":"exit","error":"claude not found"}"#;
 
@@ -355,14 +387,19 @@ fn flush_out(sock: &mut UnixStream, out: &mut Vec<u8>, sent: &mut usize) -> bool
         }
     }
     out.clear();
+    out.shrink_to(KEEP);
     *sent = 0;
     true
 }
 
-/// Reads what the socket has into `buf`; false at its end (or an error).
-fn read_in(sock: &mut UnixStream, buf: &mut Vec<u8>) -> bool {
+/// Reads what the socket has into `buf`, stopping once it holds more than `max` (the rest stays for
+/// the next poll); false at its end (or an error).
+fn read_in(sock: &mut UnixStream, buf: &mut Vec<u8>, max: usize) -> bool {
     let mut chunk = [0u8; 65536];
     loop {
+        if buf.len() > max {
+            return true;
+        }
         match sock.read(&mut chunk) {
             Ok(0) => return false,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
@@ -378,6 +415,7 @@ fn take_lines(buf: &mut Vec<u8>) -> Vec<String> {
     let end = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let lines = buf[..end].split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| String::from_utf8_lossy(l).into_owned()).collect();
     buf.drain(..end);
+    buf.shrink_to(KEEP);
     lines
 }
 
@@ -464,7 +502,7 @@ impl Link {
     /// Claude Code's lines so far; an exit event once the broker is gone.
     pub fn read(&mut self) -> Vec<String> {
         let Some(sock) = &mut self.sock else { return vec![] };
-        let open = read_in(sock, &mut self.buf);
+        let open = read_in(sock, &mut self.buf, usize::MAX);
         let mut lines = take_lines(&mut self.buf);
         if !open {
             self.sock = None;
@@ -481,22 +519,31 @@ pub struct Service {
     out: Vec<u8>,
     sent: usize,
     chat: Chat,
+    /// bytes of `buf` already known to hold no newline
+    scanned: usize,
+    /// `buf` starts with a whole command
+    whole: bool,
 }
 
 impl Service {
     pub fn new(sock: UnixStream, chat: Chat) -> Self {
         let _ = sock.set_nonblocking(true);
-        Self { sock, buf: vec![], out: vec![], sent: 0, chat }
+        Self { sock, buf: vec![], scanned: 0, whole: false, out: vec![], sent: 0, chat }
     }
 
     /// What to wait on before the next `step`.
     pub fn poll_fds(&self) -> [libc::pollfd; 3] {
-        let ev = if self.out.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT };
+        let ev = if self.whole { 0 } else { libc::POLLIN } | if self.out.is_empty() { 0 } else { libc::POLLOUT };
         [
             libc::pollfd { fd: self.sock.as_raw_fd(), events: ev, revents: 0 },
-            libc::pollfd { fd: self.chat.fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if self.out.len() < MAX_OUT { self.chat.fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: self.chat.write_fd(), events: libc::POLLOUT, revents: 0 },
         ]
+    }
+
+    /// `step` has more to do now, whatever comes.
+    pub fn pending(&self) -> bool {
+        self.whole && self.out.len() < MAX_OUT
     }
 
     fn run_command(&mut self, line: &str) {
@@ -516,20 +563,37 @@ impl Service {
         }
     }
 
+    /// Sets `whole`, `scanned` at the first command's end. Only what wasn't searched yet: a long
+    /// message arriving in pieces isn't rescanned each time.
+    fn find_end(&mut self) {
+        let end = self.buf[self.scanned..].iter().position(|&b| b == b'\n');
+        self.whole = end.is_some();
+        self.scanned += end.unwrap_or(self.buf.len() - self.scanned);
+    }
+
     /// Everything that can be done without blocking; false once the web process is gone (or
     /// broke the protocol): the caller drops the service, and Claude Code with it.
     pub fn step(&mut self) -> bool {
-        let open = read_in(&mut self.sock, &mut self.buf);
-        if self.buf.len() > MAX_COMMAND && !self.buf.contains(&b'\n') {
+        // one command, and a bounded read: a web process flooding us (each command may start a
+        // Claude Code) holds up neither the broker's other work nor grows this past the cap
+        let max = (self.buf.len() + ROUND).min(MAX_COMMAND);
+        let open = self.whole || read_in(&mut self.sock, &mut self.buf, max);
+        self.find_end();
+        if self.pending() {
+            let line: Vec<u8> = self.buf.drain(..=self.scanned).collect();
+            self.buf.shrink_to(KEEP);
+            self.scanned = 0;
+            self.find_end();
+            self.run_command(String::from_utf8_lossy(&line[..line.len() - 1]).as_ref());
+        } else if !self.whole && self.buf.len() > MAX_COMMAND {
             return false;
         }
-        for line in take_lines(&mut self.buf) {
-            self.run_command(&line);
-        }
         self.chat.flush();
-        for line in self.chat.read() {
-            self.out.extend_from_slice(line.as_bytes());
-            self.out.push(b'\n');
+        if self.out.len() < MAX_OUT {
+            for line in self.chat.read() {
+                self.out.extend_from_slice(line.as_bytes());
+                self.out.push(b'\n');
+            }
         }
         flush_out(&mut self.sock, &mut self.out, &mut self.sent) && open
     }
@@ -538,7 +602,7 @@ impl Service {
     pub fn run(mut self) {
         while self.step() {
             let mut fds = self.poll_fds();
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, if self.pending() { 0 } else { -1 }) };
         }
     }
 }
@@ -633,6 +697,7 @@ mod tests {
         assert_eq!(read_lines(&mut link, 1, 5), [r#"{"type":"result","n":1}"#]);
         let args = std::fs::read_to_string(dir.join("args")).unwrap();
         assert!(args.contains("-p --tools  --setting-sources  --strict-mcp-config"), "{args}");
+        assert!(args.contains(r#""deny":["Read"]"#), "{args}");
         // a raw line the broker can't parse as a command never reaches Claude Code
         link.out.extend_from_slice(b"user text:\"x\"}, {\"type\":\"control_request\"}\n");
         assert!(link.flush());
@@ -641,6 +706,39 @@ mod tests {
         assert_eq!(read_lines(&mut link, 2, 1), [r#"{"type":"result","n":1}"#]);
         drop(link);
         service.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Commands sent faster than they are done, replies left unread: bounded, one command a step,
+    /// and every one done in the end.
+    #[test]
+    fn a_flood_is_paced() {
+        let dir = temp_dir("flood");
+        let (mut a, b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        let mut chat = Chat::default();
+        chat.bin = Some(fake_claude(&dir));
+        chat.cwd = Some(dir.clone());
+        let mut service = Service::new(b, chat);
+        const N: usize = 60_000;
+        let mut flood = "user text:\"x\"\nnonsense\n".repeat(N).into_bytes();
+        let (mut got, mut buf, mut most) = (0, [0; 65536], 0);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while got < N && std::time::Instant::now() < end {
+            if let Ok(n) = a.write(&flood) {
+                flood.drain(..n);
+            }
+            assert!(service.step());
+            most = most.max(service.out.len()).max(service.buf.len());
+            // the page reads only once the service stopped for it
+            if flood.is_empty() || service.out.len() >= MAX_OUT {
+                while let Ok(n) = a.read(&mut buf) {
+                    got += buf[..n].iter().filter(|&&b| b == b'\n').count();
+                }
+            }
+        }
+        assert_eq!(got, N);
+        assert!(most < 2 * MAX_OUT + (1 << 20), "{most}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -656,8 +754,9 @@ mod tests {
             let fd = unsafe { libc::memfd_create(c"test".as_ptr(), libc::MFD_CLOEXEC) };
             if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }) }
         }
-        let sandbox = Sandbox { script, seccomp: filter, landlock: -1 };
-        let (mut child, mut stdin, mut stdout) = Chat::spawn_bin(&bin, &dir, false, Some(&sandbox)).unwrap();
+        let net = || Ok(Net { enter: Box::new(|| Ok(())), start: Box::new(|| Ok(Box::new(()))) });
+        let sandbox = Sandbox { script, seccomp: filter, net };
+        let ((mut child, mut stdin, mut stdout), _net) = Chat::spawn_bin(&bin, &dir, false, Some(&sandbox)).unwrap();
         unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETFL, 0) };
         unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, 0) };
         stdin.write_all(b"x\n").unwrap();

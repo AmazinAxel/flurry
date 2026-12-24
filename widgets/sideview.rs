@@ -122,7 +122,13 @@ fn watch_stdout(out: ChildStdout) {
     runtime::watch(raw, move || {
         let mut buf = [0u8; 4096];
         let mut lines = vec![];
+        // reads per wakeup: a (sandboxed, untrusted) helper writing nonstop can't hold the loop
+        let mut reads = 0;
         let eof = loop {
+            if reads == 16 {
+                break false;
+            }
+            reads += 1;
             match out.borrow_mut().read(&mut buf) {
                 Ok(0) => break true,
                 Ok(n) => {
@@ -130,12 +136,15 @@ fn watch_stdout(out: ChildStdout) {
                     for &b in &buf[..n] {
                         if b != b'\n' {
                             // anything else it prints is no command of ours: never kept past a line
-                            if line.len() < 4096 {
+                            if line.len() <= 4096 {
                                 line.push(b);
                             }
                             continue;
                         }
-                        lines.push(String::from_utf8_lossy(&line).into_owned());
+                        // an overlong line (one byte past the cap) is dropped whole, never acted on cut short
+                        if line.len() <= 4096 {
+                            lines.push(String::from_utf8_lossy(&line).into_owned());
+                        }
                         line.clear();
                     }
                 }

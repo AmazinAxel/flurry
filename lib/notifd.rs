@@ -8,6 +8,7 @@ use std::rc::Rc;
 use ::dbus::arg::{ArgType, Iter};
 
 use crate::lib::dbus::{self, Message};
+use crate::lib::sanitize::{sanitize_display, sanitize_display_lines};
 use crate::ui::runtime;
 
 const PATH: &str = "/org/freedesktop/Notifications";
@@ -94,25 +95,38 @@ fn exists(id: u32) -> bool {
 pub fn resolve(id: u32, reason: Reason) {
     let removed = NOTIFS.with(|n| {
         let mut n = n.borrow_mut();
-        let removed = n.map.remove(&id).is_some();
-        if removed {
+        let removed = n.map.remove(&id).map(|x| x.sender);
+        if removed.is_some() {
             n.order.retain(|x| *x != id);
         }
         removed
     });
-    if !removed {
-        return;
-    }
+    let Some(sender) = removed else { return };
     LOCAL_ACTIONS.with(|a| a.borrow_mut().remove(&id));
     if let Some(t) = EXPIRY.with(|e| e.borrow_mut().remove(&id)) {
         t.cancel();
     }
     if let Some(bus) = dbus::session() {
-        bus.emit(PATH, IFACE, "NotificationClosed", |m| m.append2(id, reason as u32));
+        bus.emit(PATH, IFACE, "NotificationClosed", |m| to_sender(m.append2(id, reason as u32), &sender));
     }
     for f in ON_RESOLVED.with(|l| l.borrow().clone()) {
         f(id, reason);
     }
+}
+
+/// A signal about a client's notification goes to that client only (a unicast signal): other
+/// session clients don't learn which actions were taken; local ones (no sender) stay broadcast.
+/// The destination is the unique name that called Notify (`m.sender()`, a ":1.N" connection),
+/// so the signal reaches only that connection: a client that reconnected, or another process of
+/// the same app (its new name), never gets it. A replaces_id from another connection takes
+/// over the notification and its sender (see `add`), so the newest caller is the one told.
+fn to_sender(mut m: Message, sender: &str) -> Message {
+    if !sender.is_empty()
+        && let Ok(dest) = ::dbus::strings::BusName::new(sender.to_string())
+    {
+        m.set_destination(Some(dest));
+    }
+    m
 }
 
 pub fn dismiss(id: u32) {
@@ -122,7 +136,7 @@ pub fn dismiss(id: u32) {
 pub fn invoke(id: u32, action: &str) {
     let Some(n) = get(id) else { return };
     if let Some(bus) = dbus::session() {
-        bus.emit(PATH, IFACE, "ActionInvoked", |m| m.append2(id, action));
+        bus.emit(PATH, IFACE, "ActionInvoked", |m| to_sender(m.append2(id, action), &n.sender));
     }
     if let Some(f) = LOCAL_ACTIONS.with(|a| a.borrow().get(&id).cloned()) {
         f(action);
@@ -253,11 +267,12 @@ fn add(
     }
     let n = Notification {
         id,
-        app_name: cap(app_name),
+        // cut before cleaning (cleaning never lengthens): a 100 MB body costs no full pass
+        app_name: sanitize_display(&cap(app_name)),
         icon,
-        summary: cap(summary),
-        body: cap(body),
-        actions,
+        summary: sanitize_display(&cap(summary)),
+        body: sanitize_display_lines(&cap(body)),
+        actions: actions.into_iter().map(|(k, l)| (k, sanitize_display(&l))).collect(),
         resident: hints.resident,
         desktop_entry: hints.desktop_entry,
         critical: hints.critical,
@@ -305,23 +320,24 @@ pub fn update_local(id: u32, summary: &str) {
     add(&n.app_name, n.icon, id, summary, "", n.actions, Hints::default(), -1, "");
 }
 
+fn notify(m: &Message, sender: &str) -> Option<Message> {
+    let mut it = m.iter_init();
+    let app: &str = it.read().ok()?;
+    let replaces: u32 = it.read().ok()?;
+    let _icon: &str = it.read().ok()?;
+    let summary: &str = it.read().ok()?;
+    let body: &str = it.read().ok()?;
+    let actions = read_actions(&mut it)?;
+    let hints = read_hints(&mut it)?;
+    let timeout: i32 = it.read().ok()?;
+    let id = add(app, "", replaces, summary, body, actions, hints, timeout, sender);
+    Some(m.method_return().append1(id))
+}
+
 /// Method handlers return None on bad arguments: dbus.rs answers InvalidArgs.
 pub fn start() {
     let Some(bus) = dbus::session() else { return };
-    bus.export(IFACE, "Notify", |m: &Message| {
-        let mut it = m.iter_init();
-        let sender = m.sender()?;
-        let app: &str = it.read().ok()?;
-        let replaces: u32 = it.read().ok()?;
-        let _icon: &str = it.read().ok()?;
-        let summary: &str = it.read().ok()?;
-        let body: &str = it.read().ok()?;
-        let actions = read_actions(&mut it)?;
-        let hints = read_hints(&mut it)?;
-        let timeout: i32 = it.read().ok()?;
-        let id = add(app, "", replaces, summary, body, actions, hints, timeout, &sender);
-        Some(m.method_return().append1(id))
-    });
+    bus.export(IFACE, "Notify", |m| notify(m, &m.sender()?));
     bus.export(IFACE, "CloseNotification", |m| {
         let id = m.read1::<u32>().ok()?;
         // another client's (or a local) notification reads as missing
@@ -368,6 +384,50 @@ mod tests {
         let d = add("t", "", 0, "d", "", vec![], Hints::default(), -1, ":1.6");
         assert_eq!(add("t", "", d, "e", "", vec![], Hints::default(), -1, ":1.7"), d);
         assert_eq!(newest(|_| true, 1)[0].summary, "e");
+    }
+
+    /// Notify from any client: wrong types, corrupt bytes and odd hints never panic.
+    #[test]
+    fn notify_survives_malformed_messages() {
+        use crate::lib::dbus::{PropMap, Variant, method};
+        let call = |hints: PropMap| {
+            let mut m = method(IFACE, PATH, IFACE, "Notify").append3("app", 0u32, "").append3("sum\u{202e}", "a\nb", vec!["k", "l", "odd"]).append2(hints, 1000i32);
+            m.set_serial(1);
+            m
+        };
+        let hint = |k: &str, v: Box<dyn dbus::RefArg>| PropMap::from([(k.to_string(), Variant(v))]);
+        let ok = call(hint("urgency", Box::new(2u8)));
+        assert!(notify(&ok, ":1.9").is_some());
+        let n = newest(|_| true, 1).remove(0);
+        assert_eq!((n.summary.as_str(), n.body.as_str(), n.critical, n.actions.len()), ("sum", "a\nb", true, 1));
+        for k in ["urgency", "resident", "desktop-entry"] {
+            for v in [Box::new("x".to_string()) as Box<dyn dbus::RefArg>, Box::new(vec![1u8]), Box::new(-1.5f64), Box::new(Variant(7i64))] {
+                let _ = notify(&call(hint(k, v)), ":1.9");
+            }
+        }
+        assert!(notify(&method(IFACE, PATH, IFACE, "Notify"), ":1.9").is_none());
+        let mut raw = vec![];
+        ok.marshal::<(), _>(|b| {
+            raw.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        let mut parsed = 0;
+        // byte 1 is the message type: the dbus crate itself panics on an unknown one (caught by runtime::guard)
+        for i in (0..raw.len()).filter(|&i| i != 1) {
+            for v in [0, 1, b'a', b's', b'v', b'i', 0x7f, 0xff] {
+                let mut b = raw.clone();
+                b[i] = v;
+                // the header's lengths decide how much libdbus reads
+                if Message::demarshal_bytes_needed(&b) == Ok(b.len())
+                    && let Ok(m) = Message::demarshal(&b)
+                {
+                    parsed += 1;
+                    let _ = notify(&m, ":1.9");
+                }
+            }
+        }
+        assert!(parsed > 100, "{parsed}");
     }
 
     #[test]

@@ -18,6 +18,28 @@ fn too_big(w: usize, h: usize, max: u64) -> bool {
 type Cursor<'a> = zune_jpeg::zune_core::bytestream::ZCursor<&'a [u8]>;
 type PngDecoder<'a> = zune_png::PngDecoder<Cursor<'a>>;
 
+/// The chunks of the still image alone (header, palette, transparency, data). zune-png inflates every
+/// iCCP and zTXt chunk too, up to 1 GiB each and all of them kept, whatever the pixel cap: a few MB
+/// of them would take all memory.
+fn still_image(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = bytes.get(..8)?.to_vec();
+    let mut rest = &bytes[8..];
+    loop {
+        let len = u32::from_be_bytes(*rest.first_chunk()?) as usize;
+        // length, type, data, CRC
+        let (chunk, next) = rest.split_at_checked(len.checked_add(12)?)?;
+        let kind = &chunk[4..8];
+        if matches!(kind, b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND") {
+            out.extend_from_slice(chunk);
+        }
+        if kind == b"IEND" {
+            return Some(out);
+        }
+        rest = next;
+    }
+}
+
+/// `bytes`: a `still_image`.
 /// Palette and tRNS expanded, 16-bit cut to 8: Luma, LumaA, RGB or RGBA.
 fn png_reader(bytes: &[u8], max: u64) -> Option<PngDecoder<'_>> {
     let opts = zune_jpeg::zune_core::options::DecoderOptions::default().png_set_strip_to_8bit(true).set_max_width(1 << 15).set_max_height(1 << 15);
@@ -100,7 +122,8 @@ pub fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
 }
 
 fn png_pixels(bytes: &[u8], max: u64) -> Option<(Vec<u8>, u32, u32)> {
-    let mut reader = png_reader(bytes, max)?;
+    let bytes = still_image(bytes)?;
+    let mut reader = png_reader(&bytes, max)?;
     let (w, h) = png_dims(&reader);
     let mut buf = vec![0; w as usize * h as usize * 4];
     png_frame(&mut reader, &mut buf)?;
@@ -243,9 +266,11 @@ pub fn decode_into<T: AsMut<[u8]>>(bytes: &[u8], max: u64, fit: impl Fn(u32, u32
     };
     match bytes {
         [0x89, b'P', b'N', b'G', ..] => {
-            let mut reader = png_reader(bytes, max)?;
-            let (w, h) = png_dims(&reader);
-            if target(w, h) == (w, h) {
+            // the header alone tells whether it will be shrunk
+            if dims(bytes).is_some_and(|(w, h)| w > 0 && h > 0 && target(w, h) == (w, h)) {
+                let bytes = still_image(bytes)?;
+                let mut reader = png_reader(&bytes, max)?;
+                let (w, h) = png_dims(&reader);
                 let mut t = alloc(w, h)?;
                 png_frame(&mut reader, t.as_mut())?;
                 return Some(t);
@@ -670,5 +695,23 @@ mod tests {
         assert_eq!(decode_pixels(&pal, 100).unwrap().0, [0, 0, 0, 0, 0, 0, 255, 255]);
         let gray = raw_png([16, 0, 0, 0, 0], &[], &[0, 0x80, 0xff, 0xff, 0x00], 2, 1);
         assert_eq!(decode_pixels(&gray, 100).unwrap().0, [128, 128, 128, 255, 255, 255, 255, 255]);
+    }
+
+    /// Ancillary chunks never reach the decoder: it would inflate and keep every one of them.
+    #[test]
+    fn png_text_bombs_are_dropped() {
+        let bomb = [b"k\0\0".to_vec(), fdeflate::compress_to_vec(&vec![0; 1 << 20])].concat();
+        let png = raw_png([8, 0, 0, 0, 0], &[(b"iCCP", &bomb), (b"zTXt", &bomb), (b"zTXt", &bomb)], &[0, 7, 9], 2, 1);
+        assert_eq!(still_image(&png).unwrap(), raw_png([8, 0, 0, 0, 0], &[], &[0, 7, 9], 2, 1));
+        assert_eq!(decode_pixels(&png, 100).unwrap().0, [7, 7, 7, 255, 9, 9, 9, 255]);
+        let full = decode_into(&png, 100, |w, h| (w, h), |w, h| Some(vec![0; (w * h * 4) as usize])).unwrap();
+        assert_eq!(full, [7, 7, 7, 255, 9, 9, 9, 255]);
+        let small = decode_into(&png, 100, |_, _| (1, 1), |w, h| Some(vec![0; (w * h * 4) as usize])).unwrap();
+        assert_eq!(small, [8, 8, 8, 255]);
+        // cut anywhere, or a length past the end: refused
+        assert!((0..png.len()).all(|n| still_image(&png[..n]).is_none()));
+        let mut long = png.clone();
+        long[8..12].fill(0xff);
+        assert!(still_image(&long).is_none());
     }
 }
