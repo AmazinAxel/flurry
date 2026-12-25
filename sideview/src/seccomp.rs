@@ -268,7 +268,7 @@ mod tests {
         for profile in [Profile::Tool, Profile::Untrusted] {
             let p = program(profile);
             assert!(p.len() < u16::MAX as usize);
-            assert!(p.iter().enumerate().all(|(at, i)| i.code & 7 != 5 || at + 1 + i.jt.max(i.jf) as usize <= p.len() - 1));
+            assert!(p.iter().enumerate().all(|(at, i)| i.code & 7 != 5 || at + 1 + (i.jt.max(i.jf) as usize) < p.len()));
             assert_eq!(p.last().unwrap().k, RET_ALLOW);
         }
     }
@@ -391,7 +391,7 @@ mod tests {
                     (libc::SOCK_DGRAM, 115 /* L2TP */),
                     (libc::SOCK_RAW, libc::IPPROTO_ICMP),
                     (libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::IPPROTO_RAW),
-                    (libc::SOCK_PACKET, 0),
+                    (10 /* SOCK_PACKET */, 0),
                 ] {
                     if libc::socket(family, kind, proto) != -1 || errno_now() != libc::EPROTONOSUPPORT {
                         return 15;
