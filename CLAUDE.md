@@ -23,7 +23,7 @@ Rust Wayland shell for sway (no GTK, no async runtime), consumed by borealis. **
 History in `$XDG_RUNTIME_DIR/flurry/clipboard`, entries expire after 1 h; password managers are skipped (`clipboardExclude`). Recompressed videos in `~/.cache/flurry` go after 24 h. A wipe, which every lock does, deletes both. ffmpeg and ffprobe run in bubblewrap with `sideview/src/seccomp.rs`, on passed fds only.
 
 ## Sideview
-`widgets/sideview.rs` starts `flurry-sideview-broker`, which runs the Servo web process in bubblewrap; treat that process as compromised. It gets the GPU, a short `/etc`, its own data dir, and only these ways out:
+`widgets/sideview.rs` starts `flurry-sideview-broker`, which runs the Servo web process in bubblewrap; treat that process as compromised. It gets the GPU (render nodes only), a short `/etc`, its own data dir, and only these ways out:
 - `wlfilter.rs`: filtering Wayland proxy, an allowlist of globals. The panel's surface exists only between flurry's `show` and `hide` lines, so a hidden page gets no keyboard, clicks or clipboard.
 - `net.rs`: its network namespace ends at the broker, which relays to public addresses only. Exception: configured pages, by exact host name and port.
 - `claude.rs` (fd 3): the assistant page (`sideview/claude/`). The broker rebuilds each message and runs `claude -p` in a second sandbox with its own config dir, no tools and Read denied (`@path` would attach files).
