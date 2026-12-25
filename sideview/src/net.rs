@@ -1,7 +1,8 @@
 // The sandboxes' network: a namespace of their own in which every address is local (`enter`), so
 // each connection and name lookup ends at the broker's sockets there, and a relay on its own thread
 // (`Relay`) that makes the real ones, to public addresses only: no localhost, LAN, mesh or
-// link-local, whatever name or address was asked for (what is checked is the address connected to).
+// link-local, whatever name or address was asked for (what is checked is the address connected to), nor
+// the router's own public address, or what it forwards from there (`HOPS`).
 // The one exception is a page flurry itself shows (`Control::allow`), by exact host name and port
 // (`stand_in`; the relay can't tell which page asks, so every page can reach it by that name).
 // Transparent rather than an HTTP proxy: Servo's WebSockets ignore its proxy settings.
@@ -14,7 +15,9 @@ use std::mem::{size_of, size_of_val, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
+use crate::addr::{attr, check, ip_of, local_only, netlink, on_link, page_host, public};
 use crate::wlfilter::{recv_one, send};
 
 const PORTS: [u16; 4] = [80, 443, 8080, 8443];
@@ -29,153 +32,17 @@ const MAX_ADDRS: usize = 16;
 const CHUNK: usize = 64 << 10;
 /// Unanswered SYNs before the next address: about 15 s.
 const SYN_RETRIES: i32 = 3;
+/// Whoever answers within so many routers isn't on the internet, whatever the address: the router at its
+/// public one, or a host there it passes that on to. Each connection has a probe that gets no further.
+const HOPS: i32 = 2;
+/// The probe's unanswered SYNs: about 3 s. (Beyond HOPS, a router's word ends it sooner.)
+const PROBE_RETRIES: i32 = 1;
+/// An address found so near is refused at once for a while (a lost probe lets a second through), then
+/// looked at again: a laptop moves.
+const NEAR_FOR: Duration = Duration::from_secs(600);
 
 const A: u16 = 1;
 const AAAA: u16 = 28;
-
-fn check(r: libc::c_int) -> std::io::Result<libc::c_int> {
-    if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(r) }
-}
-
-// --- addresses
-
-const RTM_F_FIB_MATCH: u32 = 0x2000;
-
-fn v4_public(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !matches!(
-        (a, b, c),
-        (0 | 10 | 127 | 224.., _, _)
-            | (100, 64..=127, _)
-            | (169, 254, _)
-            | (172, 16..=31, _)
-            | (192, 0, 0 | 2)
-            | (192, 88, 99)
-            | (192, 168, _)
-            | (198, 18 | 19, _)
-            | (198, 51, 100)
-            | (203, 0, 113)
-    )
-}
-
-/// An address on the public internet. IPv6: global unicast only (so no ULA, link-local, multicast
-/// or NAT64), without the ranges that carry an IPv4 address (6to4, Teredo) or are reserved.
-fn public(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => v4_public(ip),
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            s[0] & 0xe000 == 0x2000 && !(s[0] == 0x2001 && (s[1] < 0x200 || s[1] == 0xdb8)) && s[0] != 0x2002 && !(s[0] == 0x3fff && s[1] < 0x1000)
-        }
-    }
-}
-
-/// This machine or the link alone: never what a shown page's name may stand for.
-fn local_only(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.octets()[0] == 0 || ip.is_link_local() || ip.octets()[0] >= 224,
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified() || ip.is_unicast_link_local() || ip.is_multicast(),
-    }
-}
-
-fn ip_of(sa: *const libc::sockaddr) -> Option<IpAddr> {
-    if sa.is_null() {
-        return None;
-    }
-    unsafe {
-        match (*sa).sa_family as i32 {
-            libc::AF_INET => Some(IpAddr::V4(u32::from_be((*sa.cast::<libc::sockaddr_in>()).sin_addr.s_addr).into())),
-            libc::AF_INET6 => Some(IpAddr::V6((*sa.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr.into())),
-            _ => None,
-        }
-    }
-}
-
-fn bits(ip: IpAddr) -> u128 {
-    match ip {
-        IpAddr::V4(ip) => (u32::from(ip) as u128) << 96,
-        IpAddr::V6(ip) => ip.into(),
-    }
-}
-
-/// `ip` in the network `addr`/`mask`; one wider than /8 says nothing about who is near.
-fn in_network(ip: IpAddr, addr: IpAddr, mask: IpAddr) -> bool {
-    let mask = bits(mask);
-    ip.is_ipv4() == addr.is_ipv4() && mask.leading_ones() >= 8 && bits(ip) & mask == bits(addr) & mask
-}
-
-/// Whether an address is this machine's own or on a network it is attached to right now: public
-/// addresses too (IPv6 gives every LAN device one).
-fn on_link() -> impl Fn(IpAddr) -> bool {
-    let (mut nets, mut tunnels) = (vec![], vec![]);
-    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-    let known = unsafe { libc::getifaddrs(&mut list) } == 0;
-    let mut at = list;
-    while !at.is_null() {
-        let i = unsafe { &*at };
-        nets.extend(ip_of(i.ifa_addr).zip(ip_of(i.ifa_netmask)));
-        if i.ifa_flags & libc::IFF_POINTOPOINT as u32 != 0 {
-            tunnels.push(unsafe { libc::if_nametoindex(i.ifa_name) });
-        }
-        at = i.ifa_next;
-    }
-    if known {
-        unsafe { libc::freeifaddrs(list) };
-    }
-    move |ip| {
-        let ip = ip.to_canonical();
-        // unknown: refused. (a tunnel's routes never name a router: its far end is no neighbor)
-        !known || nets.iter().any(|&(addr, mask)| addr == ip || in_network(ip, addr, mask)) || direct_link(ip).map_or(true, |link| link.is_some_and(|l| !tunnels.contains(&l)))
-    }
-}
-
-/// The link the kernel would look for `ip` on itself, not through a router. The addresses alone
-/// don't tell: DHCPv6 gives a /128, and only a route says that its network is on the link.
-fn direct_link(ip: IpAddr) -> std::io::Result<Option<u32>> {
-    let (family, addr) = match ip {
-        IpAddr::V4(ip) => (libc::AF_INET, ip.octets().to_vec()),
-        IpAddr::V6(ip) => (libc::AF_INET6, ip.octets().to_vec()),
-    };
-    // rtmsg, as in `own_every_address`; the flag: the route itself, with its prefix
-    let mut m = vec![family as u8, addr.len() as u8 * 8, 0, 0, 0, 0, 0, 0];
-    m.extend(RTM_F_FIB_MATCH.to_ne_bytes());
-    attr(&mut m, libc::RTA_DST, &addr);
-    Ok(route_link(&netlink(libc::RTM_GETROUTE, 0, &m)?))
-}
-
-/// `direct_link`'s answer in a route message; one wider than /8 is the internet, whoever is asked.
-fn route_link(m: &[u8]) -> Option<u32> {
-    let (prefix, kind) = (*m.get(1)?, *m.get(7)?);
-    let (mut at, mut link, mut router) = (12, None, false);
-    while let Some(h) = m.get(at..at + 4) {
-        let (len, kind) = (u16::from_ne_bytes([h[0], h[1]]) as usize, u16::from_ne_bytes([h[2], h[3]]));
-        let Some(data) = m.get(at + 4..at + len.max(4)) else { break };
-        match kind {
-            libc::RTA_OIF => link = data.try_into().ok().map(u32::from_ne_bytes),
-            libc::RTA_GATEWAY | libc::RTA_VIA => router = true,
-            _ => {}
-        }
-        at += len.max(4).next_multiple_of(4);
-    }
-    link.filter(|_| kind != libc::RTN_UNICAST || (!router && prefix >= 8))
-}
-
-/// A shown page's URL as the (host, port) it may reach.
-pub fn page_host(url: &str) -> Option<(String, u16)> {
-    let (default, rest) = url.strip_prefix("https://").map(|r| (443, r)).or_else(|| url.strip_prefix("http://").map(|r| (80, r)))?;
-    let auth = rest.split(['/', '?', '#', '\\']).next()?;
-    let auth = auth.rsplit('@').next()?;
-    let (host, port) = match auth.strip_prefix('[') {
-        Some(v6) => {
-            let (h, p) = v6.split_once(']')?;
-            (h, p.strip_prefix(':').unwrap_or(""))
-        }
-        None => auth.split_once(':').unwrap_or((auth, "")),
-    };
-    let port = if port.is_empty() { default } else { port.parse().ok()? };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    (!host.is_empty() && !host.contains(char::is_whitespace)).then_some((host, port))
-}
 
 // --- DNS
 
@@ -320,9 +187,21 @@ fn stand_in(i: usize, v4: bool) -> IpAddr {
 struct Names {
     known: VecDeque<(String, Vec<IpAddr>)>,
     pages: Vec<Page>,
+    /// public addresses that answered within HOPS lately
+    near: VecDeque<(IpAddr, Instant)>,
 }
 
 impl Names {
+    fn found_near(&mut self, ip: IpAddr) {
+        self.near.retain(|(a, at)| *a != ip && at.elapsed() < NEAR_FOR);
+        self.near.push_back((ip, Instant::now()));
+        self.near.truncate(MAX_NAMES);
+    }
+
+    fn was_near(&self, ip: IpAddr) -> bool {
+        self.near.iter().any(|(a, at)| *a == ip && at.elapsed() < NEAR_FOR)
+    }
+
     fn show(&mut self, host: &str, port: u16) {
         let i = self.pages.iter().position(|p| p.host == host).unwrap_or_else(|| {
             self.pages.push(Page { host: host.into(), ports: vec![], private: vec![] });
@@ -379,41 +258,15 @@ impl Names {
         }
         ips.into_iter().filter(|&ip| public(ip) && !near(ip)).map(at).collect()
     }
+
+    /// Whether `to` is a shown page's: that may be anywhere.
+    fn shows(&self, to: SocketAddr) -> bool {
+        let known = |name: &str| self.known.iter().any(|(n, v)| n == name && v.contains(&to.ip()));
+        !public(to.ip()) || self.pages.iter().any(|p| p.ports.contains(&to.port()) && (p.private.contains(&to.ip()) || known(&p.host) || p.host.parse().is_ok_and(|h: IpAddr| h.to_canonical() == to.ip())))
+    }
 }
 
 // --- the namespace
-
-/// Appends a netlink attribute.
-fn attr(m: &mut Vec<u8>, kind: u16, data: &[u8]) {
-    m.extend((4 + data.len() as u16).to_ne_bytes());
-    m.extend(kind.to_ne_bytes());
-    m.extend(data);
-    m.resize(m.len().next_multiple_of(4), 0);
-}
-
-/// One rtnetlink request; the body of its answer (none: acknowledged).
-fn netlink(kind: u16, flags: i32, body: &[u8]) -> std::io::Result<Vec<u8>> {
-    unsafe {
-        let s = OwnedFd::from_raw_fd(check(libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE))?);
-        let mut m = (16 + body.len() as u32).to_ne_bytes().to_vec();
-        m.extend(kind.to_ne_bytes());
-        m.extend(((libc::NLM_F_REQUEST | flags) as u16).to_ne_bytes());
-        m.extend([0; 8]); // seq, pid
-        m.extend(body);
-        check(libc::send(s.as_raw_fd(), m.as_ptr().cast(), m.len(), 0) as i32)?;
-        let mut b = [0u8; 2048];
-        let n = check(libc::recv(s.as_raw_fd(), b.as_mut_ptr().cast(), b.len(), 0) as i32)? as usize;
-        let (Some(head), Some(body)) = (b[..n].get(..16), b[..n].get(16..)) else { return Err(ErrorKind::InvalidData.into()) };
-        if u16::from_ne_bytes([head[4], head[5]]) != libc::NLMSG_ERROR as u16 {
-            return Ok(body.to_vec());
-        }
-        match body.get(..4).map(|e| i32::from_ne_bytes(e.try_into().unwrap())) {
-            Some(0) => Ok(vec![]),
-            Some(e) => Err(std::io::Error::from_raw_os_error(-e)),
-            None => Err(ErrorKind::InvalidData.into()),
-        }
-    }
-}
 
 /// Every address of a family is this namespace's, and it has one that isn't loopback (resolvers
 /// skip a family without).
@@ -644,11 +497,67 @@ fn write(fd: RawFd, b: &[u8]) -> std::io::Result<Option<usize>> {
     if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) { Ok(None) } else { Err(e) }
 }
 
+/// A TCP connection being made; `hops`: no further than that.
+fn connect(a: SocketAddr, retries: i32, hops: Option<i32>) -> Option<OwnedFd> {
+    let s = socket(if a.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 }, libc::SOCK_STREAM).ok()?;
+    let fd = s.as_raw_fd();
+    set(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
+    set(fd, libc::IPPROTO_TCP, libc::TCP_SYNCNT, retries);
+    match hops {
+        Some(n) if a.is_ipv4() => set(fd, libc::IPPROTO_IP, libc::IP_TTL, n),
+        Some(n) => set(fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, n),
+        None => {}
+    }
+    let (sa, len) = raw_addr(a);
+    let r = unsafe { libc::connect(fd, (&raw const sa).cast(), len) };
+    (r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINPROGRESS)).then_some(s)
+}
+
+/// How a connection `poll` says something of turned out.
+fn connected(s: &OwnedFd) -> bool {
+    let (mut e, mut len) = (0i32, size_of::<i32>() as u32);
+    unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut e).cast(), &mut len) };
+    e == 0
+}
+
+/// An address far away, to tell a near one's answer from that of something that answers for everyone
+/// (a satellite link's or a hotspot's proxy, a VPN a hop from it all).
+fn far(to: SocketAddr) -> SocketAddr {
+    let ip = if to.is_ipv4() { Ipv4Addr::new(1, 1, 1, 1).into() } else { Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).into() };
+    SocketAddr::new(ip, to.port())
+}
+
+struct Server {
+    sock: OwnedFd,
+    to: SocketAddr,
+    /// the same within HOPS, until it is decided: sent ahead, so a near host answers it first
+    probe: Option<OwnedFd>,
+    /// it was answered
+    near: bool,
+}
+
+impl Server {
+    /// Takes in what came of the probe.
+    fn look(&mut self) {
+        let Some(p) = &self.probe else { return };
+        let mut f = libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+        if unsafe { libc::poll(&mut f, 1, 0) } == 1 {
+            self.near = connected(p);
+            reset(p);
+            self.probe = None;
+        }
+    }
+}
+
 struct Conn {
     client: OwnedFd,
     /// the server; while connecting, the one or two addresses being tried
-    server: Vec<OwnedFd>,
+    server: Vec<Server>,
     connecting: bool,
+    /// where a near server's answer is put to the test (`far`); None: the server may be anywhere
+    far: Option<fn(SocketAddr) -> SocketAddr>,
+    /// that test, under way: nothing is relayed until it is over
+    test: Option<OwnedFd>,
     /// addresses still to try
     rest: Vec<SocketAddr>,
     up: Half,
@@ -658,42 +567,44 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(client: OwnedFd, mut to: Vec<SocketAddr>) -> Option<Self> {
+    fn new(client: OwnedFd, mut to: Vec<SocketAddr>, far: Option<fn(SocketAddr) -> SocketAddr>) -> Option<Self> {
         // both families at once, the first to answer wins: the client, connected to us already,
         // can't do its own happy eyeballs, and a dead IPv6 path would cost it seconds
         let both = to.len() > 1 && to[0].is_ipv4() != to[1].is_ipv4();
         to.reverse();
-        let server: Vec<_> = (0..1 + both as usize).filter_map(|_| Self::connect(&mut to)).collect();
+        let server: Vec<_> = (0..1 + both as usize).filter_map(|_| Self::connect(&mut to, far.is_some())).collect();
         if server.is_empty() {
             reset(&client);
             return None;
         }
         set(client.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
-        Some(Self { client, server, connecting: true, rest: to, up: Half::default(), down: Half::default(), cut: false })
+        Some(Self { client, server, connecting: true, far, test: None, rest: to, up: Half::default(), down: Half::default(), cut: false })
     }
 
-    fn connect(rest: &mut Vec<SocketAddr>) -> Option<OwnedFd> {
-        while let Some(a) = rest.pop() {
-            let Ok(s) = socket(if a.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 }, libc::SOCK_STREAM) else { continue };
-            set(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
-            set(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_SYNCNT, SYN_RETRIES);
-            let (sa, len) = raw_addr(a);
-            let r = unsafe { libc::connect(s.as_raw_fd(), (&raw const sa).cast(), len) };
-            if r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINPROGRESS) {
-                return Some(s);
+    fn connect(rest: &mut Vec<SocketAddr>, probed: bool) -> Option<Server> {
+        while let Some(to) = rest.pop() {
+            let probe = if probed { connect(to, PROBE_RETRIES, Some(HOPS)) } else { None };
+            if let Some(sock) = connect(to, SYN_RETRIES, None) {
+                return Some(Server { sock, to, probe, near: false });
             }
         }
         None
     }
 
     /// What to wait on, as wlfilter's `interest`: no fd where there is nothing to do.
-    fn interest(&self) -> [libc::pollfd; 3] {
+    fn interest(&self) -> [libc::pollfd; 5] {
         let pfd = |fd: Option<&OwnedFd>, events: i16| libc::pollfd { fd: fd.filter(|_| events != 0).map_or(-1, |f| f.as_raw_fd()), events, revents: 0 };
         let ev = |r: bool, w: bool| if r { libc::POLLIN } else { 0 } | if w { libc::POLLOUT } else { 0 };
-        if self.connecting {
-            return [pfd(Some(&self.client), libc::POLLRDHUP), pfd(self.server.first(), libc::POLLOUT), pfd(self.server.get(1), libc::POLLOUT)];
+        let (client, none) = (Some(&self.client), pfd(None, 0));
+        if self.test.is_some() {
+            return [pfd(client, libc::POLLRDHUP), pfd(self.test.as_ref(), libc::POLLOUT), none, none, none];
         }
-        [pfd(Some(&self.client), ev(self.up.reads(), self.down.writes())), pfd(self.server.first(), ev(self.down.reads(), self.up.writes())), pfd(None, 0)]
+        let sock = |i: usize| self.server.get(i).map(|s| &s.sock);
+        let probe = |i: usize| pfd(self.server.get(i).and_then(|s| s.probe.as_ref()), libc::POLLOUT);
+        if self.connecting {
+            return [pfd(client, libc::POLLRDHUP), pfd(sock(0), libc::POLLOUT), pfd(sock(1), libc::POLLOUT), probe(0), probe(1)];
+        }
+        [pfd(client, ev(self.up.reads(), self.down.writes())), pfd(sock(0), ev(self.down.reads(), self.up.writes())), none, probe(0), none]
     }
 
     /// The client is done with it, the server isn't: over, but for a client that only ended its
@@ -704,27 +615,38 @@ impl Conn {
 
     /// False once it is over; `ready`: `interest` after the wait.
     fn step(&mut self, ready: &[libc::pollfd], chunk: &mut [u8]) -> bool {
+        if let Some(t) = &self.test {
+            // only the near server answers so near: it isn't on the internet
+            if ready[0].revents != 0 || (ready[1].revents != 0 && !connected(t)) {
+                return self.reset();
+            }
+            if ready[1].revents != 0 {
+                reset(t);
+                (self.test, self.far) = (None, None);
+                self.server[0].near = false;
+            }
+            return true;
+        }
+        self.server.iter_mut().for_each(Server::look);
         if self.connecting {
             // the client gave up
             if ready[0].revents != 0 {
                 return self.reset();
             }
             let mut i = 0;
-            for r in &ready[1..] {
+            for r in &ready[1..3] {
                 if r.revents == 0 {
                     i += 1;
                     continue;
                 }
-                let (mut e, mut len) = (0i32, size_of::<i32>() as u32);
-                unsafe { libc::getsockopt(self.server[i].as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut e).cast(), &mut len) };
-                if e == 0 {
+                if connected(&self.server[i].sock) {
                     self.server.swap(0, i);
                     self.server.truncate(1);
                     self.connecting = false;
                     break;
                 }
                 self.server.remove(i);
-                self.server.extend(Self::connect(&mut self.rest));
+                self.server.extend(Self::connect(&mut self.rest, self.far.is_some()));
             }
             if self.server.is_empty() {
                 return self.reset();
@@ -733,7 +655,12 @@ impl Conn {
                 return true;
             }
         }
-        let (c, s) = (self.client.as_raw_fd(), self.server[0].as_raw_fd());
+        // (its first probe lost, a near server is found out by the next, a second in)
+        if let (true, Some(far)) = (self.server[0].near, self.far) {
+            self.test = connect(far(self.server[0].to), PROBE_RETRIES, Some(HOPS));
+            return self.test.is_some() || self.reset();
+        }
+        let (c, s) = (self.client.as_raw_fd(), self.server[0].sock.as_raw_fd());
         match self.up.pump(c, s, true, chunk) {
             Ok(()) => {}
             // it may have answered before it closed
@@ -744,6 +671,11 @@ impl Conn {
             return self.reset();
         }
         !(self.up.done && self.down.done)
+    }
+
+    /// Over because its server turned out near: that one's address.
+    fn refused(&self) -> Option<IpAddr> {
+        self.server.first().filter(|s| s.near && !self.connecting).map(|s| s.to.ip())
     }
 
     /// Ends it with a reset, not an end the client could take for the whole answer.
@@ -807,9 +739,16 @@ impl Relay {
         if fds[0].revents != 0 && !self.commands() {
             return false;
         }
-        let mut ready = fds[conns_at..].chunks(3);
+        let mut ready = fds[conns_at..].chunks(5);
         let chunk = &mut self.chunk;
-        self.conns.retain_mut(|c| ready.next().is_none_or(|r| r.iter().all(|f| f.revents == 0) || c.step(r, chunk)));
+        let names = &mut self.names;
+        self.conns.retain_mut(|c| {
+            let on = ready.next().is_none_or(|r| r.iter().all(|f| f.revents == 0) || c.step(r, chunk));
+            if let Some(ip) = c.refused().filter(|_| !on) {
+                names.found_near(ip);
+            }
+            on
+        });
         let mut answered = fds[lookups_at..conns_at].iter().map(|f| f.revents != 0);
         for l in std::mem::take(&mut self.lookups) {
             if !answered.next().unwrap_or(false) || !self.answered(&l) {
@@ -881,7 +820,12 @@ impl Relay {
                 reset(&client);
                 continue;
             }
-            self.conns.extend(Conn::new(client, to));
+            if !self.names.shows(to[0]) && self.names.was_near(to[0].ip()) {
+                reset(&client);
+                continue;
+            }
+            let far = (!self.names.shows(to[0])).then_some(far as fn(SocketAddr) -> SocketAddr);
+            self.conns.extend(Conn::new(client, to, far));
         }
     }
 
@@ -966,58 +910,9 @@ mod tests {
     }
 
     #[test]
-    fn only_public_addresses() {
-        for a in ["1.1.1.1", "100.63.0.1", "100.128.0.1", "172.15.0.1", "172.32.0.1", "192.0.1.1", "198.17.0.1", "223.255.255.1", "2606:4700::1111", "::ffff:1.1.1.1", "2a00:1450::1"] {
-            assert!(public(ip(a)), "{a}");
-        }
-        for a in [
-            "0.0.0.0", "10.77.1.5", "100.64.0.1", "100.127.255.255", "127.0.0.1", "127.9.9.9", "169.254.169.254", "172.16.0.1", "172.31.0.1", "192.168.1.1", "198.18.0.1", "198.19.0.1",
-            "224.0.0.251", "255.255.255.255", "::", "::1", "fe80::1", "fc00::1", "fdff::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::7f00:1", "64:ff9b::7f00:1", "64:ff9b:1::1",
-            "2002:7f00:1::", "2001:0:1::1", "2001:db8::1", "3fff::1",
-        ] {
-            assert!(!public(ip(a)), "{a}");
-        }
-        assert!(on_link()(ip("127.0.0.1")));
-        // rtmsg (the prefix second, the type eighth), then its attributes
-        let route = |prefix: u8, kind: u8, attrs: &[(u16, u32)]| {
-            let mut m = vec![10, prefix, 0, 0, 0, 0, 0, kind, 0, 0, 0, 0];
-            attrs.iter().for_each(|(k, v)| attr(&mut m, *k, &v.to_ne_bytes()));
-            m
-        };
-        let (link, router) = ((libc::RTA_OIF, 3), (libc::RTA_GATEWAY, 9));
-        // a network on the link, one behind a router, the internet through a tunnel, this machine
-        assert_eq!(route_link(&route(64, libc::RTN_UNICAST, &[link])), Some(3));
-        assert_eq!(route_link(&route(48, libc::RTN_UNICAST, &[router, link])), None);
-        assert_eq!(route_link(&route(1, libc::RTN_UNICAST, &[link])), None);
-        assert_eq!(route_link(&route(0, libc::RTN_LOCAL, &[link])), Some(3));
-        let whole = route(64, libc::RTN_UNICAST, &[link]);
-        assert!((0..whole.len()).all(|i| route_link(&whole[..i]).is_none_or(|l| l == 3)));
-        assert_eq!(direct_link(ip("127.0.0.1")).unwrap(), Some(1));
-        assert!(in_network(ip("2a00:1:2:3::9"), ip("2a00:1:2:3::1"), ip("ffff:ffff:ffff:ffff::")));
-        assert!(!in_network(ip("2a00:1:2:4::9"), ip("2a00:1:2:3::1"), ip("ffff:ffff:ffff:ffff::")));
-        assert!(!in_network(ip("8.8.8.8"), ip("10.0.0.1"), ip("0.0.0.0")));
-    }
-
-    #[test]
-    fn page_hosts() {
-        for (url, want) in [
-            ("http://plan.example.com/", Some(("plan.example.com", 80))),
-            ("https://A.example:8443?x", Some(("a.example", 8443))),
-            ("http://u:p@h.example.:3000/a@b", Some(("h.example", 3000))),
-            ("http://[fd00::1]:81/", Some(("fd00::1", 81))),
-            ("http://10.0.0.1", Some(("10.0.0.1", 80))),
-            ("flurry:claude", None),
-            ("http://h:99999/", None),
-            ("http:///x", None),
-        ] {
-            assert_eq!(page_host(url), want.map(|(h, p)| (h.to_string(), p)), "{url}");
-        }
-    }
-
-    #[test]
     fn page_hosts_by_name_only() {
         let far = |_| false;
-        let (plan, stand) = (ip("10.77.1.5"), ip("198.19.0.1"));
+        let (plan, stand) = (ip("10.1.2.3"), ip("198.19.0.1"));
         let mut n = Names::default();
         // before it is shown, a private address is no answer
         assert!(n.learn("plan.example", A, vec![plan], far).is_empty());
@@ -1164,7 +1059,7 @@ mod tests {
         let url = |h: &str| format!("http://{h}:{port}/");
         let (page, other) = (url("127.0.0.1"), url("127.0.0.2"));
         let page = page.trim_end_matches('/').to_string();
-        let urls = [&page, &other, "http://127.0.0.1:80/", "http://10.77.1.5/", "http://192.168.1.1/", "http://[::1]:443/", "http://[fd00::1]/", "http://198.19.0.1/", "http://127.0.0.1:631/"];
+        let urls = [&page, &other, "http://127.0.0.1:80/", "http://10.1.2.3/", "http://192.168.1.1/", "http://[::1]:443/", "http://[fd00::1]/", "http://198.19.0.1/", "http://127.0.0.1:631/"];
         let (ours, theirs) = pair().unwrap();
         let Some(got) = curl(&theirs, &ours, std::slice::from_ref(&page), &urls) else { return eprintln!("skipped: bwrap or curl can't run here") };
         assert_eq!(got[0], (0, "reached".into()));
@@ -1217,7 +1112,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let (client, ours) = tcp();
         ours.set_nonblocking(true).unwrap();
-        let mut c = Conn::new(ours.into(), vec![l.local_addr().unwrap()]).unwrap();
+        let mut c = Conn::new(ours.into(), vec![l.local_addr().unwrap()], None).unwrap();
         let server = l.accept().unwrap().0;
         assert!(run(&mut c, 50));
         (client, server, c)
@@ -1228,13 +1123,55 @@ mod tests {
         let mut chunk = vec![0; CHUNK];
         loop {
             let mut fds = c.interest();
-            if unsafe { libc::poll(fds.as_mut_ptr(), 3, ms) } == 0 {
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } == 0 {
                 return true;
             }
             if !c.step(&fds, &mut chunk) {
                 return false;
             }
         }
+    }
+
+    /// (loopback is as near as it gets: every probe is answered)
+    #[test]
+    fn a_near_server_is_refused() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = l.local_addr().unwrap();
+        let mut n = Names::default();
+        let nobody = |_: SocketAddr| SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1);
+        let everyone = |a: SocketAddr| a;
+        for (far, relayed) in [(nobody as fn(SocketAddr) -> SocketAddr, false), (everyone, true)] {
+            let (mut client, ours) = tcp();
+            ours.set_nonblocking(true).unwrap();
+            client.write_all(b"hi").unwrap();
+            let mut c = Conn::new(ours.into(), vec![to], Some(far)).unwrap();
+            assert_eq!(run(&mut c, 200), relayed);
+            assert_eq!(c.refused(), (!relayed).then_some(to.ip()));
+            drop(c);
+            client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            // refused with a reset, before anything was passed on
+            assert!(client.read(&mut [0; 2]).is_err() || relayed);
+            // the probe, the connection, and the test where it went to the same place
+            l.set_nonblocking(true).unwrap();
+            let got: Vec<Vec<u8>> = std::iter::from_fn(|| l.accept().ok())
+                .map(|(mut s, _)| {
+                    let mut b = vec![];
+                    let _ = s.read_to_end(&mut b);
+                    b
+                })
+                .collect();
+            assert_eq!(got.iter().any(|b| b == b"hi"), relayed, "{got:?}");
+        }
+        n.found_near(ip("7.7.7.7"));
+        assert!(n.was_near(ip("7.7.7.7")) && !n.was_near(ip("7.7.7.8")));
+        // a shown page may be there: by its name or its address, on its port
+        let near = SocketAddr::new(ip("8.8.8.8"), 80);
+        n.learn("home.example", A, vec![near.ip()], |_| false);
+        assert!(!n.shows(near));
+        n.show("home.example", 80);
+        assert!(n.shows(near) && !n.shows(SocketAddr::new(near.ip(), 443)));
+        n.show("9.9.9.9", 443);
+        assert!(n.shows(SocketAddr::new(ip("9.9.9.9"), 443)) && !n.shows(SocketAddr::new(ip("9.9.9.9"), 80)));
     }
 
     /// Whatever the size, the end arrives with nothing cut off (and nobody waits for it for good).
@@ -1245,7 +1182,7 @@ mod tests {
             for s in [&client, &server] {
                 set(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 4 << 20);
             }
-            set(c.server[0].as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 4 << 20);
+            set(c.server[0].sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 4 << 20);
             let t = std::thread::spawn(move || {
                 server.write_all(&vec![7; size]).unwrap();
                 server.shutdown(std::net::Shutdown::Write).unwrap();
@@ -1277,10 +1214,10 @@ mod tests {
         unsafe { libc::getsockname(full.as_raw_fd(), (&raw mut sa).cast(), &mut len) };
         let port = u16::from_be(unsafe { (*(&raw const sa).cast::<libc::sockaddr_in6>()).sin6_port });
         let dead = SocketAddr::new(ip("::1"), port);
-        let _fill: Vec<_> = (0..4).filter_map(|_| Conn::connect(&mut vec![dead])).collect();
+        let _fill: Vec<_> = (0..4).filter_map(|_| connect(dead, SYN_RETRIES, None)).collect();
         let (mut client, ours) = tcp();
         ours.set_nonblocking(true).unwrap();
-        let mut c = Conn::new(ours.into(), vec![dead, good]).unwrap();
+        let mut c = Conn::new(ours.into(), vec![dead, good], None).unwrap();
         assert_eq!(c.server.len(), 2);
         assert!(run(&mut c, 50) && !c.connecting);
         client.write_all(b"hi").unwrap();
@@ -1291,9 +1228,9 @@ mod tests {
         // refused one after the other: a reset; a client that gave up: over, whatever the server
         let (_client, ours) = tcp();
         let nobody = SocketAddr::new(ip("127.0.0.1"), 1);
-        assert!(Conn::new(ours.into(), vec![nobody, nobody]).is_none_or(|mut c| !run(&mut c, 500)));
+        assert!(Conn::new(ours.into(), vec![nobody, nobody], None).is_none_or(|mut c| !run(&mut c, 500)));
         let (client, ours) = tcp();
-        let mut c = Conn::new(ours.into(), vec![dead]).unwrap();
+        let mut c = Conn::new(ours.into(), vec![dead], None).unwrap();
         assert!(run(&mut c, 50) && c.connecting);
         drop(client);
         assert!(!run(&mut c, 50));

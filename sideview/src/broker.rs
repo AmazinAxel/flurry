@@ -5,9 +5,10 @@
 //   - serves the claude page's chat over a socket at the web process's fd 3 (claude.rs `Service`),
 //     running Claude Code in a sandbox of its own: the web process never holds its credentials,
 //   - hands bwrap its seccomp filter at fd 4,
-//   - relays flurry's stdin to the web process, reading its "focus true|false" lines: the panel's
-//     layer surface gets the keyboard exclusively only while flurry says it is focused (wlfilter
-//     `Shared`, `Filter::unfocus`), and its "show <page> <url>" lines: that page's host is reachable,
+//   - relays flurry's stdin to the web process, reading its "show <page> <url>", "hide" and
+//     "focus true|false" lines: the panel's layer surface exists only while flurry shows it, with the
+//     keyboard exclusively only while flurry says it is focused (wlfilter `Shared`, `Filter::hide`,
+//     `Filter::unfocus`), and a shown page's host is reachable,
 //   - puts the web process and Claude Code each in a network namespace whose only way out is a relay
 //     to public addresses (net.rs),
 // and exits with the web process (stopping Claude Code). flurry's stdout pipe goes straight to the
@@ -16,6 +17,8 @@
 //     [--claude-sandbox <launcher>] -- <bwrap ...>
 // std + libc only.
 
+#[allow(dead_code)] // the links' check is flurry's
+mod addr;
 #[cfg_attr(not(test), allow(dead_code))] // the Link side is the web process's (tests: its own attribute)
 mod claude;
 mod net;
@@ -37,13 +40,19 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 const MAX_CONNS: usize = 8;
 /// flurry's commands waiting for the web process: stdin isn't read beyond this.
 const MAX_RELAY: usize = 1 << 20;
-/// A longer command line isn't a focus line: it is relayed, not parsed.
+/// A longer command line is none of flurry's: it is relayed, not parsed.
 const MAX_LINE: usize = 4096;
 
-/// What the focus lines in `bytes` (whole lines, one more partial one kept in `line`) say last;
-/// the URLs of the show lines go to `show`.
-fn read_lines(line: &mut Vec<u8>, bytes: &[u8], mut show: impl FnMut(&str)) -> Option<bool> {
-    let mut focus = None;
+/// What flurry's commands mean here.
+#[derive(Debug, PartialEq, Eq)]
+enum Cmd<'a> {
+    Show(&'a str),
+    Hide,
+    Focus(bool),
+}
+
+/// The commands in `bytes` (whole lines, one more partial one kept in `line`), in order.
+fn read_lines(line: &mut Vec<u8>, bytes: &[u8], mut run: impl FnMut(Cmd)) {
     for &b in bytes {
         if b != b'\n' {
             if line.len() < MAX_LINE {
@@ -53,19 +62,18 @@ fn read_lines(line: &mut Vec<u8>, bytes: &[u8], mut show: impl FnMut(&str)) -> O
         }
         let text = String::from_utf8_lossy(line);
         let mut words = text.split_whitespace();
-        match words.next() {
-            Some("focus") => focus = Some(words.next() == Some("true")),
-            // (a line cut short is no URL of flurry's)
-            Some("show") if line.len() < MAX_LINE => {
+        match words.next().filter(|_| line.len() < MAX_LINE) {
+            Some("focus") => run(Cmd::Focus(words.next() == Some("true"))),
+            Some("hide") => run(Cmd::Hide),
+            Some("show") => {
                 if let Some(url) = words.nth(1) {
-                    show(url);
+                    run(Cmd::Show(url));
                 }
             }
             _ => {}
         }
         line.clear();
     }
-    focus
 }
 
 struct Args {
@@ -165,7 +173,7 @@ fn main() {
     };
     let (t, f) = (theirs.as_raw_fd(), filter.as_raw_fd());
     let parent = unsafe { libc::getpid() };
-    // flurry's commands reach the web process through us (focus lines read on the way)
+    // flurry's commands reach the web process through us (read on the way)
     let mut pipe = [0; 2];
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
         eprintln!("flurry-sideview-broker: no stdin pipe");
@@ -284,15 +292,23 @@ fn main() {
             } else if n > 0 {
                 let bytes = &buf[..n as usize];
                 relay.extend_from_slice(bytes);
-                // before the web process reads it: its exclusive request then finds the focus set
-                match read_lines(&mut line, bytes, |url| network.allow(url)) {
-                    Some(true) => shared.focused.set(true),
-                    Some(false) => {
-                        shared.focused.set(false);
-                        conns.retain_mut(|c| c.unfocus());
+                // before the web process reads it: what it then asks for finds the panel shown and focused
+                read_lines(&mut line, bytes, |cmd| match cmd {
+                    Cmd::Show(url) => {
+                        shared.visible.set(true);
+                        network.allow(url);
                     }
-                    None => {}
-                }
+                    Cmd::Hide => {
+                        shared.visible.set(false);
+                        conns.iter_mut().for_each(wlfilter::Conn::hide);
+                    }
+                    Cmd::Focus(focused) => {
+                        shared.focused.set(focused);
+                        if !focused {
+                            conns.retain_mut(|c| c.unfocus());
+                        }
+                    }
+                });
             }
         }
         if let Some(w) = to_child.as_ref().filter(|_| !relay.is_empty()) {
@@ -323,16 +339,18 @@ mod tests {
     #[test]
     fn reads_flurrys_lines() {
         let mut line = vec![];
-        let mut shown = vec![];
-        assert_eq!(read_lines(&mut line, b"show a http://h/\nhide\nshow b\nshow c https://x", |u| shown.push(u.to_string())), None);
-        assert_eq!(read_lines(&mut line, b"/y\n", |u| shown.push(u.to_string())), None);
-        assert_eq!(shown, ["http://h/", "https://x/y"]);
-        let focus_lines = |line: &mut Vec<u8>, b: &[u8]| read_lines(line, b, |_| {});
-        assert_eq!(focus_lines(&mut line, b"width 400\nfocus true exclusive\n"), Some(true));
-        assert_eq!(focus_lines(&mut line, b"focus fal"), None);
-        assert_eq!(focus_lines(&mut line, b"se ignore\nshow a b\n"), Some(false));
-        assert_eq!(focus_lines(&mut line, b"focus true ignore\nfocus false x\n"), Some(false));
-        assert_eq!(focus_lines(&mut line, b"show focus true\n"), None);
+        let mut read = |b: &[u8]| {
+            let mut v = vec![];
+            read_lines(&mut line, b, |c| v.push(format!("{c:?}")));
+            v
+        };
+        assert_eq!(read(b"focus true ignore\nshow a http://h/\nhide\nshow b\nshow c https://x"), ["Focus(true)", r#"Show("http://h/")"#, "Hide"]);
+        assert_eq!(read(b"/y\nwidth 400\nfocus fal"), [r#"Show("https://x/y")"#]);
+        assert_eq!(read(b"se ignore\nhide x\nhidden\n"), ["Focus(false)", "Hide"]);
+        // the last word counts, a quick hide and show too
+        assert_eq!(read(b"hide\nfocus false exclusive\nfocus true ignore\nshow focus true\n"), ["Hide", "Focus(false)", "Focus(true)", r#"Show("true")"#]);
+        let long = [b"show a http://h/", &[b'a'; MAX_LINE][..], b"\nhide\n"].concat();
+        assert_eq!(read(&long), ["Hide"]);
     }
 
     #[test]

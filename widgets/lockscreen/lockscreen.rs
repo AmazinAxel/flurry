@@ -340,9 +340,6 @@ fn on_lock_event(ev: LockEvent) {
             // move cursor up a pixel so that it updates and disappears
             sway::command("seat - cursor move 1 1, seat - cursor move -1 -1");
             if let Some(f) = FPRINT.with(|f| f.borrow().clone()) {
-                if f.mismatches.replace(0) >= MAX_FAILURES {
-                    fprint_ready().set(true);
-                }
                 f.backoff.set(FPRINT_BACKOFF_MIN);
                 f.sync();
             }
@@ -431,7 +428,9 @@ fn end_lock() {
     DISPLAY_OFF.with(|d| d.set(false));
     sway::command("output * power on");
     logind::inhibit_lid(false);
+    fprint_ready().set(true);
     if let Some(f) = FPRINT.with(|f| f.borrow().clone()) {
+        f.misses.forget();
         f.sync();
     }
     auth_failed().set(Failed::None);
@@ -515,7 +514,7 @@ fn prepare_unlock() {
 }
 
 const FPRINT_BACKOFF_MIN: u64 = 250;
-/// how long after a wake the reader's bad scans and mismatches are ignored
+/// how long after a wake the reader's bad scans and (a few) mismatches are ignored
 const RESUME_NOISE: Duration = Duration::from_millis(1500);
 const FPRINT_BACKOFF_MAX: u64 = 60_000;
 
@@ -523,10 +522,38 @@ fn next_fprint_backoff(ms: u64) -> u64 {
     (ms * 2).min(FPRINT_BACKOFF_MAX)
 }
 
+/// Verifies that ended on an unenrolled finger since the last unlock: no suspend, and no relock, gives
+/// a finger more tries.
+#[derive(Default)]
+struct Misses {
+    counted: Cell<u32>,
+    /// taken for resume noise: not counted, but no more of them than of the others (a suspend every
+    /// few tries would make them endless)
+    ignored: Cell<u32>,
+}
+
+impl Misses {
+    /// One more; whether it counts.
+    fn add(&self, resuming: bool) -> bool {
+        let noise = resuming && self.ignored.get() < MAX_FAILURES;
+        let n = if noise { &self.ignored } else { &self.counted };
+        n.set(n.get() + 1);
+        !noise
+    }
+
+    fn spent(&self) -> bool {
+        self.counted.get() >= MAX_FAILURES
+    }
+
+    fn forget(&self) {
+        self.counted.set(0);
+        self.ignored.set(0);
+    }
+}
+
 struct Fprint {
     reader: Rc<fprintd::Verifier>,
-    /// verifies that ended on an unenrolled finger, this lock
-    mismatches: Cell<u32>,
+    misses: Misses,
     /// next delay after a failure (no reader, device busy or resuming, fprintd gone...)
     backoff: Cell<u64>,
     wait: RefCell<Option<Timer>>,
@@ -537,9 +564,9 @@ struct Fprint {
 }
 
 impl Fprint {
-    /// verifying while locked and awake (a suspend cancels the verify), up to MAX_FAILURES mismatches
+    /// verifying while locked and awake (a suspend cancels the verify), until the misses are spent
     fn wanted(&self) -> bool {
-        is_locked() && !sleeping().peek() && self.mismatches.get() < MAX_FAILURES
+        is_locked() && !sleeping().peek() && !self.misses.spent()
     }
 
     fn resuming(&self) -> bool {
@@ -571,16 +598,16 @@ impl Fprint {
                 self.backoff.set(FPRINT_BACKOFF_MIN);
                 fprint_ready().set(true);
             }
-            // resume noise: no flash, no count, the verify goes on (a match still unlocks at once)
-            fprintd::Event::BadScan | fprintd::Event::NoMatch if self.resuming() => {
-                if ev == fprintd::Event::NoMatch {
-                    self.reader.again();
+            // resume noise: no flash, no count (`Misses`), the verify goes on (a match still unlocks at once)
+            fprintd::Event::BadScan => {
+                if !self.resuming() {
+                    self.flash();
                 }
             }
-            fprintd::Event::BadScan => self.flash(),
             fprintd::Event::NoMatch => {
-                self.flash();
-                self.mismatches.set(self.mismatches.get() + 1);
+                if self.misses.add(self.resuming()) {
+                    self.flash();
+                }
                 if self.wanted() {
                     self.reader.again();
                 } else {
@@ -646,7 +673,7 @@ pub fn start() {
         let Some(reader) = reader else { return };
         let f = Rc::new(Fprint {
             reader,
-            mismatches: Cell::new(0),
+            misses: Misses::default(),
             backoff: Cell::new(FPRINT_BACKOFF_MIN),
             wait: RefCell::default(),
             woke: Cell::new(None),
@@ -727,6 +754,29 @@ mod tests {
         assert_eq!(failure_backoff(MAX_FAILURES + 1), Some(Duration::from_secs(60)));
         assert_eq!(failure_backoff(MAX_FAILURES + 7), Some(Duration::from_secs(30 << 7)));
         assert_eq!(failure_backoff(MAX_FAILURES + 100), Some(Duration::from_secs(30 << 7)));
+    }
+
+    #[test]
+    fn a_suspend_gives_no_more_fingerprint_tries() {
+        // the reader's one mismatch at a wake never counts, nor flashes
+        let m = Misses::default();
+        for _ in 0..MAX_FAILURES {
+            assert!(!m.add(true));
+        }
+        assert!(!m.spent());
+        // suspended before every try: still over
+        let tries = (0..100).map_while(|_| (!m.spent()).then(|| m.add(true))).count();
+        assert_eq!(tries, MAX_FAILURES as usize);
+        // awake, the first MAX_FAILURES are all there are, whatever comes between
+        m.forget();
+        for i in 0..MAX_FAILURES {
+            assert!(!m.spent());
+            assert!(m.add(false));
+            assert!(!m.add(true), "{i}");
+        }
+        assert!(m.spent());
+        m.forget();
+        assert!(!m.spent() && !m.add(true));
     }
 
     #[test]

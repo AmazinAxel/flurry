@@ -9,6 +9,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::lib::addr;
 use crate::lib::colorScheme::{self, dark};
 use crate::lib::inputControl::DIM;
 use crate::lib::style;
@@ -101,15 +102,27 @@ fn watch_exit(child: Child, pidfd: Rc<OwnedFd>) {
     });
 }
 
-/// A page's link, opened outside the sandbox: http(s) only, one a second at most.
+/// A shown page's own host, which its links may lead to wherever it is (the sandbox reaches it too).
+fn page_host(host: &str, port: u16) -> bool {
+    settings::SIDEVIEW.iter().any(|(_, u)| addr::page_host(u).is_some_and(|(h, p)| h == host && p == port))
+}
+
+/// A page's link, opened outside the sandbox (in the browser, with its cookies): http(s) only, one a
+/// second at most, to the public internet as the sandbox's own connections (or a page's host).
 fn open(url: &str) {
     let ok = (url.starts_with("https://") || url.starts_with("http://")) && !url.chars().any(|c| c.is_whitespace() || c.is_control());
     let now = Instant::now();
     if !ok || !visible() || OPENED_AT.with(Cell::get).is_some_and(|at| now - at < Duration::from_secs(1)) {
         return;
     }
+    let Some((host, port)) = addr::page_host(url) else { return };
     OPENED_AT.with(|o| o.set(Some(now)));
-    crate::lib::apps::launch(&["xdg-open".into(), url.into()]);
+    let url = url.to_string();
+    runtime::spawn(async move {
+        if page_host(&host, port) || runtime::blocking(move || addr::public_host(&host, port)).await == Some(true) {
+            crate::lib::apps::launch(&["xdg-open".into(), url]);
+        }
+    });
 }
 
 /// Helper stdout lines: "mapped" once the panel is on screen after a show, "closed" when its

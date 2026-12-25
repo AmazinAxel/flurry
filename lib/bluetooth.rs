@@ -61,6 +61,10 @@ impl Bt {
     pub fn discovering(&self) -> bool {
         self.adapter().is_some_and(|a| a.discovering)
     }
+    /// A pairing or connect from the menu is running for this device.
+    fn started(&self, device: &str) -> bool {
+        self.devices.iter().any(|d| d.path == device && (d.pairing || d.connecting))
+    }
 }
 
 thread_local! {
@@ -366,7 +370,8 @@ pub fn toggle_power() {
 }
 
 // Pairing agent (KeyboardDisplay): codes show in the device's row, so both sides can be compared
-// (MITM protection); confirmations wait for Enter in the menu.
+// (MITM protection); confirmations wait for Enter in the menu. A device pairing by itself only gets
+// those: codes that need no answer here are for what the menu started.
 
 const AGENT: &str = "org.bluez.Agent1";
 const AGENT_PATH: &str = "/org/flurry/BluezAgent";
@@ -410,6 +415,11 @@ fn defer(m: &Message, device: &str, code: String) -> Option<Message> {
     PENDING.with(|p| *p.borrow_mut() = Some((m.method_return(), rejected(m))));
     show(device, code, true);
     dbus::deferred()
+}
+
+/// Whether the menu asked for this call's device, where the agent answers without the user.
+fn expected(member: &str, m: &Message) -> bool {
+    !matches!(member, "RequestPinCode" | "DisplayPinCode" | "DisplayPasskey") || m.read1::<dbus::Path>().is_ok_and(|dev| bt().with(|b| b.started(&dev)))
 }
 
 fn export_agent(bus: &Rc<dbus::Bus>) {
@@ -459,7 +469,7 @@ fn export_agent(bus: &Rc<dbus::Bus>) {
     ];
     for (member, h) in handlers {
         let weak = Rc::downgrade(bus);
-        bus.export(AGENT, member, move |m| if guard(&weak, m) { h(m) } else { Some(rejected(m)) });
+        bus.export(AGENT, member, move |m| if guard(&weak, m) && expected(member, m) { h(m) } else { Some(rejected(m)) });
     }
 }
 
@@ -468,4 +478,23 @@ fn register_agent(bus: &dbus::Bus) {
     let manager = |member| method(BLUEZ, "/org/bluez", "org.bluez.AgentManager1", member);
     bus.call_cb(manager("RegisterAgent").append2(path.clone(), "KeyboardDisplay"), |_| {});
     bus.call_cb(manager("RequestDefaultAgent").append1(path), |_| {});
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_only_for_pairings_from_the_menu() {
+        let ask = |member: &str, dev: &str| expected(member, &method(BLUEZ, AGENT_PATH, AGENT, member).append1(dbus::Path::from(dev.to_string())));
+        let device = |path: &str| Device { path: path.into(), ..Default::default() };
+        bt().set(Bt { devices: vec![device("/a"), Device { pairing: true, ..device("/b") }, Device { connecting: true, ..device("/c") }], ..Default::default() });
+        for member in ["RequestPinCode", "DisplayPinCode", "DisplayPasskey"] {
+            assert_eq!(["/a", "/b", "/c", "/d"].map(|d| ask(member, d)), [false, true, true, false], "{member}");
+            assert!(!expected(member, &method(BLUEZ, AGENT_PATH, AGENT, member)));
+        }
+        // the user answers these, whoever asks
+        assert!(ask("RequestConfirmation", "/a") && ask("RequestAuthorization", "/d") && ask("Cancel", "/a"));
+        bt().set(Bt::default());
+    }
 }

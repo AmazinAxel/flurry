@@ -9,8 +9,10 @@
 // their global events are dropped unless allowed (and their global_remove with them), and a bind
 // of any name not announced as allowed ends the connection. Everything else is relayed as is,
 // message by message, with its file descriptors. Besides, layer-shell (the web process is the
-// panel) is held to the panel's one overlay surface (`Filter`, counted across connections), its
-// keyboard exclusive only while flurry says focused, every surface to the panel's bounds (viewport
+// panel) is held to the panel's one overlay surface (`Filter`, counted across connections), up only
+// while flurry shows the panel (no keyboard, selection or clicks for a hidden one: sway leaves it the
+// keyboard on an empty workspace, so its keys and reads of the selection stop here too), its keyboard
+// exclusive only while flurry says focused, every surface to the panel's bounds (viewport
 // destinations, buffer sizes, subsurface positions; no cursor or drag icon surfaces), and a
 // connection's unrelayed bytes and descriptors are capped.
 // std + libc only: flurry's Cargo.toml tests it (CI can't build Servo).
@@ -22,8 +24,8 @@ use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
-/// What the panel, Servo's GL (Mesa's EGL/Vulkan WSI) and the page clipboard (wl_data_device:
-/// focus-gated, unlike data-control) use.
+/// What the panel, Servo's GL (Mesa's EGL/Vulkan WSI) and the page clipboard (wl_data_device: with
+/// the keyboard only, unlike data-control) use.
 pub const ALLOWED: &[&str] = &[
     "wl_compositor",
     "wl_subcompositor",
@@ -77,11 +79,13 @@ const ANCHOR: u32 = 1 | 2 | 8; // top | bottom | right
 const MARGIN: [u32; 4] = [5, 0, 5, 0]; // top, right, bottom, left
 const MAX_WIDTH: u32 = 700;
 const LSURF_GET_POPUP: u16 = 5;
+const LSURF_DESTROY: u16 = 7;
 const LSURF_SET_LAYER: u16 = 8;
 /// What main.rs asks for: the overlay layer, namespace "sideview".
 const LAYER: u32 = 3;
 const NAMESPACE: &str = "sideview";
 /// keyboard_interactivity values
+const KB_NONE: u32 = 0;
 const KB_EXCLUSIVE: u32 = 1;
 const KB_ON_DEMAND: u32 = 2;
 /// main.rs BORDER: the page's subsurface sits this far into the border surface
@@ -92,6 +96,7 @@ const DEFAULT_MAX_HEIGHT: u32 = 4320;
 // requests and events of the objects whose geometry is checked
 const COMPOSITOR_CREATE_SURFACE: u16 = 0;
 const SURFACE_ATTACH: u16 = 1;
+const SURFACE_FRAME: u16 = 3;
 const SURFACE_COMMIT: u16 = 6;
 const SURFACE_SET_BUFFER_TRANSFORM: u16 = 7;
 const SURFACE_SET_BUFFER_SCALE: u16 = 8;
@@ -101,13 +106,20 @@ const SUBSURFACE_SET_POSITION: u16 = 1;
 const VIEWPORTER_GET_VIEWPORT: u16 = 1;
 const VIEWPORT_SET_SOURCE: u16 = 1;
 const VIEWPORT_SET_DESTINATION: u16 = 2;
+const CALLBACK_DONE: u16 = 0;
 const SEAT_GET_POINTER: u16 = 0;
+const SEAT_GET_KEYBOARD: u16 = 1;
+const KEYBOARD_LEAVE: u16 = 2;
+const KEYBOARD_KEY: u16 = 3;
 const POINTER_SET_CURSOR: u16 = 0;
 const DDM_GET_DATA_DEVICE: u16 = 1;
 const DATA_DEVICE_START_DRAG: u16 = 0;
+const DATA_DEVICE_DATA_OFFER: u16 = 0;
+const DATA_OFFER_RECEIVE: u16 = 1;
 const SHM_CREATE_POOL: u16 = 0;
 const SHM_POOL_CREATE_BUFFER: u16 = 0;
 const DMABUF_CREATE_PARAMS: u16 = 1;
+const PARAMS_ADD: u16 = 1;
 const PARAMS_CREATE_IMMED: u16 = 3;
 const DRM_CREATE_BUFFER: u16 = 1;
 const DRM_CREATE_PLANAR_BUFFER: u16 = 2;
@@ -116,11 +128,15 @@ const SINGLE_PIXEL_CREATE: u16 = 1;
 /// wp_linux_drm_syncobj_manager_v1.get_surface, wp_fifo_manager_v1.get_fifo,
 /// wp_commit_timing_manager_v1.get_timer: all (new id, surface)
 const COMMIT_DELAY_GET: u16 = 1;
+/// wp_linux_drm_syncobj_manager_v1's (the others have none)
+const IMPORT_TIMELINE: u16 = 2;
 const OUTPUT_MODE: u16 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Forward,
+    /// forwarded, then these messages of ours
+    Then(Vec<u8>),
     Drop,
     /// a protocol violation (or a bind of a hidden global): the connection ends
     Kill,
@@ -176,11 +192,13 @@ fn string(msg: &[u8], at: usize) -> Option<(&str, usize)> {
 }
 
 /// What every connection of one broker shares: the panel's one layer surface is counted across
-/// them (a second connection gets no second one), and the keyboard is the panel's to hold
-/// (exclusive) only while flurry says it is focused (the broker reads that off flurry's
-/// "focus true|false" lines to the web process).
+/// them (a second connection gets no second one), it exists only while flurry shows the panel, and
+/// the keyboard is the panel's to hold (exclusive) only while flurry says it is focused (the broker
+/// reads both off flurry's lines to the web process, before that gets them: a request made for a
+/// show never comes ahead of it).
 #[derive(Default)]
 pub struct Shared {
+    pub visible: Cell<bool>,
     pub focused: Cell<bool>,
     layer_surfaces: Cell<usize>,
 }
@@ -191,6 +209,8 @@ enum Kind {
     Registry,
     LayerShell,
     LayerSurface,
+    /// a layer surface already destroyed here (the panel is hidden), which the client still has
+    Gone,
     Compositor,
     Surface,
     Subcompositor,
@@ -199,8 +219,11 @@ enum Kind {
     Viewport,
     Seat,
     Pointer,
+    Keyboard,
     DataDeviceManager,
     DataDevice,
+    /// made by the compositor: someone's selection (or drag)
+    DataOffer,
     Output,
     Shm,
     ShmPool,
@@ -218,13 +241,22 @@ fn destroys(kind: Kind, op: u16) -> bool {
     use Kind::*;
     let destructor = match kind {
         Registry | Drm => return false,
-        Surface | Subcompositor | Subsurface | Viewporter | Viewport | Output | Dmabuf | DmabufParams | SinglePixel | CommitDelay => 0,
+        Surface | Subcompositor | Subsurface | Viewporter | Viewport | Output | Dmabuf | DmabufParams | SinglePixel | CommitDelay | Keyboard => 0,
         LayerShell | Pointer | Shm | ShmPool => 1,
-        Compositor | DataDeviceManager | DataDevice => 2,
+        Compositor | DataDeviceManager | DataDevice | DataOffer => 2,
         Seat => 3,
-        LayerSurface => 7,
+        LayerSurface | Gone => LSURF_DESTROY,
     };
     op == destructor
+}
+
+/// The descriptors a request carries: all that the allowed protocols have.
+fn carries(kind: Kind, op: u16) -> usize {
+    use Kind::*;
+    matches!(
+        (kind, op),
+        (Shm, SHM_CREATE_POOL) | (DmabufParams, PARAMS_ADD) | (Drm, DRM_CREATE_PRIME_BUFFER) | (CommitDelay, IMPORT_TIMELINE) | (DataOffer, DATA_OFFER_RECEIVE)
+    ) as usize
 }
 
 fn bound_kind(iface: &str) -> Option<Kind> {
@@ -297,14 +329,25 @@ impl SurfaceState {
 struct LayerState {
     id: u32,
     surface: u32,
-    /// asked for the keyboard exclusively since the focus last went: what the compositor has may
-    /// still be that, whatever was asked for since (a request counts from the next commit)
-    exclusive: bool,
+    /// on screen: a commit gave it a buffer
+    mapped: bool,
+    /// asked since the focus last went for a keyboard it needs no click for (exclusive, or any when it
+    /// maps: sway focuses it then): what the compositor has may still be that, whatever was asked for
+    /// since (a request counts from the next commit)
+    takes: bool,
+}
+
+impl LayerState {
+    /// The most it gets of the keyboard without flurry's focus: none before it maps, then on demand
+    /// (a click away).
+    fn unfocused(&self) -> u32 {
+        if self.mapped { KB_ON_DEMAND } else { KB_NONE }
+    }
 }
 
 /// One connection's view of the registry, and of what bounds the panel on screen: layer-shell
-/// (one overlay surface, on main.rs's layer and namespace, counted across connections, its
-/// keyboard exclusive only while flurry says focused) and every surface's size (no wider than the
+/// (one overlay surface, on main.rs's layer and namespace, counted across connections, only while
+/// flurry shows the panel, its keyboard exclusive only while flurry says focused) and every surface's size (no wider than the
 /// panel, no taller than the tallest output; subsurfaces at most the border inset in, no cursor
 /// or drag icon surfaces: main.rs sets none).
 #[derive(Default)]
@@ -319,6 +362,12 @@ pub struct Filter {
     viewports: HashMap<u32, u32>,
     /// wl_buffer -> its size (a new buffer on a reused id replaces it)
     buffers: HashMap<u32, (u32, u32)>,
+    /// frame callbacks not answered yet
+    frames: HashSet<u32>,
+    /// events of ours for the client
+    events: Vec<u8>,
+    /// (wl_keyboard, key) the client saw pressed and not yet released
+    pressed: HashSet<(u32, u32)>,
     /// the longest side of any output mode seen
     tallest: u32,
     layer: Option<LayerState>,
@@ -387,6 +436,11 @@ impl Filter {
         matches!(s.size(), Some((w, h)) if w <= MAX_WIDTH && h <= self.max_height())
     }
 
+    /// How many descriptors came with this request (before `request` judges it).
+    fn carries(&self, msg: &[u8]) -> usize {
+        header(msg).map_or(0, |(obj, op, _)| self.objects.get(&obj).map_or(0, |&k| carries(k, op)))
+    }
+
     /// A whole request from the client (rewritten in place where it is tamed).
     pub fn request(&mut self, msg: &mut [u8]) -> Verdict {
         let Some((obj, op, _)) = header(msg) else { return Verdict::Kill };
@@ -397,6 +451,16 @@ impl Filter {
             // a buffer's, region's, callback's...: nothing to check
             return Verdict::Forward;
         };
+        if kind == Kind::Gone {
+            // the client hasn't read the hide yet; its destroy frees the id
+            if op == LSURF_GET_POPUP {
+                return Verdict::Kill;
+            }
+            if op == LSURF_DESTROY {
+                self.objects.remove(&obj);
+            }
+            return Verdict::Drop;
+        }
         if destroys(kind, op) {
             self.forget(obj, kind);
             return Verdict::Forward;
@@ -430,9 +494,16 @@ impl Filter {
                     eprintln!("flurry-sideview: the web process asked for a second or foreign layer surface");
                     return Verdict::Kill;
                 }
+                // made for a show already over: gone again before it can map (dropped instead, its id
+                // would be missing at the compositor)
+                if !self.shared.visible.get() {
+                    let Some(id) = self.track(msg, 8, Kind::Gone) else { return Verdict::Kill };
+                    self.answer_frames();
+                    return Verdict::Then(message(id, LSURF_DESTROY, &[]));
+                }
                 let Some(id) = self.track(msg, 8, Kind::LayerSurface) else { return Verdict::Kill };
                 self.shared.layer_surfaces.set(self.shared.layer_surfaces.get() + 1);
-                self.layer = Some(LayerState { id, surface, exclusive: false });
+                self.layer = Some(LayerState { id, surface, mapped: false, takes: false });
             }
             (Kind::LayerShell, _) => return Verdict::Kill,
             (Kind::LayerSurface, op) => match op {
@@ -450,13 +521,12 @@ impl Filter {
                 LSURF_SET_MARGIN if (0..4).any(|i| word(msg, 8 + 4 * i) != Some(MARGIN[i])) => return Verdict::Kill,
                 LSURF_SET_KEYBOARD_INTERACTIVITY => {
                     let Some(mut k) = word(msg, 8).filter(|&k| k <= 2) else { return Verdict::Kill };
-                    // exclusive only while flurry says focused: else on demand (a click away)
-                    if k == KB_EXCLUSIVE && !self.shared.focused.get() {
-                        k = KB_ON_DEMAND;
-                        msg[8..12].copy_from_slice(&k.to_ne_bytes());
-                    }
                     if let Some(l) = self.layer.as_mut().filter(|l| l.id == obj) {
-                        l.exclusive |= k == KB_EXCLUSIVE;
+                        if k != KB_NONE && !self.shared.focused.get() {
+                            k = l.unfocused();
+                            msg[8..12].copy_from_slice(&k.to_ne_bytes());
+                        }
+                        l.takes |= k == KB_EXCLUSIVE || (k == KB_ON_DEMAND && !l.mapped);
                     }
                 }
                 _ => {}
@@ -479,6 +549,13 @@ impl Filter {
                             s.buffer = attached;
                         }
                     }
+                    SURFACE_FRAME => {
+                        let Some(id) = new_id(msg, 8) else { return Verdict::Kill };
+                        self.frames.insert(id);
+                        if self.objects.values().any(|k| *k == Kind::Gone) {
+                            self.answer_frames();
+                        }
+                    }
                     SURFACE_OFFSET if (word(msg, 8), word(msg, 12)) != (Some(0), Some(0)) => return Verdict::Kill,
                     SURFACE_SET_BUFFER_TRANSFORM => {
                         let Some(t) = word(msg, 8) else { return Verdict::Kill };
@@ -497,13 +574,28 @@ impl Filter {
                         eprintln!("flurry-sideview: the web process committed a surface of {size:?} (at most {MAX_WIDTH} x {tallest})");
                         return Verdict::Kill;
                     }
+                    SURFACE_COMMIT => {
+                        let shown = self.surfaces.get(&obj).is_some_and(|s| s.buffer != Attached::Null);
+                        let Some(l) = self.layer.as_mut().filter(|l| l.surface == obj && l.mapped != shown) else { return Verdict::Forward };
+                        // main.rs destroys the layer surface first; unmapped, it could map (and be focused) again
+                        if l.mapped {
+                            return Verdict::Kill;
+                        }
+                        l.mapped = true;
+                        if !self.shared.focused.get() {
+                            return Verdict::Then([message(l.id, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]), message(obj, SURFACE_COMMIT, &[])].concat());
+                        }
+                    }
                     _ => {}
                 }
             }
             (Kind::Subcompositor, SUBCOMPOSITOR_GET_SUBSURFACE) => {
                 // (new id, surface, parent): one level only, as nested insets would add up past the strip
                 let (Some(surface), Some(parent)) = (word(msg, 12), word(msg, 16)) else { return Verdict::Kill };
-                if self.surfaces.get(&surface).is_none_or(|s| s.parent) || self.surfaces.get(&parent).is_none_or(|s| s.child) || self.track(msg, 8, Kind::Subsurface).is_none() {
+                if self.surfaces.get(&surface).is_none_or(|s| s.parent)
+                    || self.surfaces.get(&parent).is_none_or(|s| s.child)
+                    || self.track(msg, 8, Kind::Subsurface).is_none()
+                {
                     return Verdict::Kill;
                 }
                 if let Some(s) = self.surfaces.get_mut(&surface) {
@@ -574,6 +666,13 @@ impl Filter {
             // set_cursor(serial, surface, x, y): main.rs only ever hides it (a cursor surface
             // has no size bound: a full-screen one could fake a prompt)
             (Kind::Pointer, POINTER_SET_CURSOR) if word(msg, 12) != Some(0) => return Verdict::Kill,
+            (Kind::Seat, SEAT_GET_KEYBOARD) => {
+                if self.track(msg, 8, Kind::Keyboard).is_none() {
+                    return Verdict::Kill;
+                }
+            }
+            // its pipe closes: a paste that comes to nothing
+            (Kind::DataOffer, DATA_OFFER_RECEIVE) if !self.shared.visible.get() => return Verdict::Drop,
             (Kind::DataDeviceManager, DDM_GET_DATA_DEVICE) => {
                 if self.track(msg, 8, Kind::DataDevice).is_none() {
                     return Verdict::Kill;
@@ -619,24 +718,50 @@ impl Filter {
         Verdict::Forward
     }
 
-    /// flurry took the focus away: a layer surface that may still hold the keyboard exclusively gets
-    /// on_demand and a commit, as if the client had sent them. None: nothing to send; Err: its
-    /// pending state wouldn't pass that commit (the connection ends).
+    /// The compositor answers none for a panel it doesn't show, and a buffer swap waits for one: a web
+    /// process that doesn't know yet would never get to read the hide. (A second answer is ignored.)
+    fn answer_frames(&mut self) {
+        let ms = unsafe {
+            let mut t: libc::timespec = std::mem::zeroed();
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t);
+            (t.tv_sec * 1000 + t.tv_nsec / 1_000_000) as u32
+        };
+        for id in self.frames.drain() {
+            self.events.extend(message(id, CALLBACK_DONE, &[ms]));
+        }
+    }
+
+    /// flurry hid the panel: its layer surface is destroyed here and now, whatever the client does
+    /// (what that still asks of it is dropped).
+    pub fn hide(&mut self) -> Option<Vec<u8>> {
+        let id = self.layer.as_ref()?.id;
+        self.drop_layer();
+        self.objects.insert(id, Kind::Gone);
+        self.answer_frames();
+        Some(message(id, LSURF_DESTROY, &[]))
+    }
+
+    /// flurry took the focus away: a layer surface that may still take the keyboard by itself gets
+    /// what is left to it and a commit, as if the client had sent them. None: nothing to send; Err:
+    /// its pending state wouldn't pass that commit (the connection ends).
     pub fn unfocus(&mut self) -> Result<Option<Vec<u8>>, ()> {
-        let Some(l) = self.layer.as_ref().filter(|l| l.exclusive) else { return Ok(None) };
-        let (id, surface) = (l.id, l.surface);
+        let Some(l) = self.layer.as_ref().filter(|l| l.takes) else { return Ok(None) };
+        let (id, surface, left) = (l.id, l.surface, l.unfocused());
         if !self.commit_ok(surface) {
             return Err(());
         }
         if let Some(l) = self.layer.as_mut() {
-            l.exclusive = false;
+            l.takes = false;
         }
-        Ok(Some([message(id, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]), message(surface, SURFACE_COMMIT, &[])].concat()))
+        Ok(Some([message(id, LSURF_SET_KEYBOARD_INTERACTIVITY, &[left]), message(surface, SURFACE_COMMIT, &[])].concat()))
     }
 
     /// A whole event from the compositor.
     pub fn event(&mut self, msg: &[u8]) -> Verdict {
         let Some((obj, op, _)) = header(msg) else { return Verdict::Kill };
+        if op == CALLBACK_DONE {
+            self.frames.remove(&obj);
+        }
         match (self.objects.get(&obj).copied(), op) {
             (Some(Kind::Registry), GLOBAL) => {
                 let Some((name, iface)) = global(msg) else { return Verdict::Kill };
@@ -654,6 +779,22 @@ impl Filter {
                 Some(_) => Verdict::Drop,
                 None => Verdict::Kill,
             },
+            (Some(Kind::DataDevice), DATA_DEVICE_DATA_OFFER) => {
+                let Some(id) = new_id(msg, 8) else { return Verdict::Kill };
+                self.objects.insert(id, Kind::DataOffer);
+                Verdict::Forward
+            }
+            (Some(Kind::Keyboard), KEYBOARD_LEAVE) => {
+                self.pressed.retain(|(k, _)| *k != obj);
+                Verdict::Forward
+            }
+            // key(serial, time, key, state): hidden, only the release of one it saw pressed
+            (Some(Kind::Keyboard), KEYBOARD_KEY) => {
+                let (Some(key), Some(state)) = (word(msg, 16), word(msg, 20)) else { return Verdict::Kill };
+                let visible = self.shared.visible.get();
+                let seen = if state == 0 { self.pressed.remove(&(obj, key)) } else { visible && self.pressed.insert((obj, key)) };
+                if visible || seen { Verdict::Forward } else { Verdict::Drop }
+            }
             // mode(flags, width, height, refresh): physical px, at least the logical size
             (Some(Kind::Output), OUTPUT_MODE) => {
                 if let (Some(w), Some(h)) = (word(msg, 12), word(msg, 16)) {
@@ -762,6 +903,16 @@ pub fn send(fd: RawFd, bytes: &[u8], fds: &[RawFd]) -> std::io::Result<Option<us
     }
 }
 
+/// Adds whole messages of ours to a direction's `out` and `lens`.
+fn push(out: &mut Vec<u8>, lens: &mut VecDeque<usize>, msgs: &[u8]) {
+    let mut at = 0;
+    while let Some((_, _, size)) = header(&msgs[at..]) {
+        lens.push_back(size);
+        at += size;
+    }
+    out.extend_from_slice(msgs);
+}
+
 /// One direction of a connection.
 #[derive(Default)]
 struct Dir {
@@ -772,12 +923,16 @@ struct Dir {
     lens: VecDeque<usize>,
     /// received descriptors, in order: each goes out with or before the message that carries it
     fds: VecDeque<OwnedFd>,
+    /// descriptors sent on, and those of the messages framed so far: the next one's is theirs apart in `fds`
+    sent: usize,
+    framed: usize,
     eof: bool,
 }
 
 impl Dir {
-    /// Moves the whole messages in `inbuf` out, as `judge` says; false on a violation.
-    fn frame(&mut self, mut judge: impl FnMut(&mut [u8]) -> Verdict) -> bool {
+    /// Moves the whole messages in `inbuf` out, as `judge` says (and how many descriptors one carries:
+    /// they go with a dropped one); false on a violation.
+    fn frame(&mut self, mut judge: impl FnMut(&mut [u8]) -> (Verdict, usize)) -> bool {
         let mut at = 0;
         while let Some((_, _, size)) = header(&self.inbuf[at..]) {
             if size < 8 || size % 4 != 0 {
@@ -787,12 +942,27 @@ impl Dir {
                 break;
             }
             let msg = &mut self.inbuf[at..at + size];
-            match judge(msg) {
+            let (verdict, fds) = judge(msg);
+            if verdict != Verdict::Drop {
+                self.framed += fds;
+            }
+            match verdict {
                 Verdict::Forward => {
                     self.out.extend_from_slice(msg);
                     self.lens.push_back(size);
                 }
-                Verdict::Drop => {}
+                Verdict::Then(ours) => {
+                    self.out.extend_from_slice(msg);
+                    self.lens.push_back(size);
+                    push(&mut self.out, &mut self.lens, &ours);
+                }
+                Verdict::Drop => {
+                    for _ in 0..fds {
+                        if self.framed.checked_sub(self.sent).and_then(|at| self.fds.remove(at)).is_none() {
+                            return false;
+                        }
+                    }
+                }
                 Verdict::Kill => return false,
             }
             at += size;
@@ -813,6 +983,7 @@ impl Dir {
                 Ok(Some(n)) => {
                     // sent: our copies close
                     self.fds.drain(..nfds);
+                    self.sent += nfds;
                     self.out.drain(..n);
                     let mut left = n;
                     while left > 0 {
@@ -850,16 +1021,24 @@ impl Conn {
         Self { client, server, up: Dir::default(), down: Dir::default(), filter: Filter::new(shared) }
     }
 
+    /// flurry hid the panel (`Filter::hide`).
+    pub fn hide(&mut self) {
+        if let Some(msgs) = self.filter.hide() {
+            push(&mut self.up.out, &mut self.up.lens, &msgs);
+            self.tell();
+        }
+    }
+
+    /// The filter's own events go to the client too.
+    fn tell(&mut self) {
+        push(&mut self.down.out, &mut self.down.lens, &std::mem::take(&mut self.filter.events));
+    }
+
     /// flurry took the focus away (`Filter::unfocus`); false: the connection ends.
     pub fn unfocus(&mut self) -> bool {
         match self.filter.unfocus() {
             Ok(Some(msgs)) => {
-                let mut at = 0;
-                while let Some((_, _, size)) = header(&msgs[at..]) {
-                    self.up.lens.push_back(size);
-                    at += size;
-                }
-                self.up.out.extend_from_slice(&msgs);
+                push(&mut self.up.out, &mut self.up.lens, &msgs);
                 true
             }
             Ok(None) => true,
@@ -891,11 +1070,19 @@ impl Conn {
                     return false;
                 }
             }
-            let ok = if is_request { dir.frame(|m| filter.request(m)) } else { dir.frame(|m| filter.event(m)) };
+            let ok = if is_request {
+                dir.frame(|m| {
+                    let fds = filter.carries(m);
+                    (filter.request(m), fds)
+                })
+            } else {
+                dir.frame(|m| (filter.event(m), 0))
+            };
             if !ok {
                 return false;
             }
         }
+        self.tell();
         if !self.up.flush(self.server.as_raw_fd()) || !self.down.flush(self.client.as_raw_fd()) {
             return false;
         }
@@ -942,6 +1129,13 @@ mod tests {
         msg(reg, BIND, &args)
     }
 
+    /// What a broker's connections share while flurry shows the panel.
+    fn shown() -> Rc<Shared> {
+        let s = Shared::default();
+        s.visible.set(true);
+        Rc::new(s)
+    }
+
     /// Requests and events at random (over few ids, so they meet): never a panic, bytes in order.
     #[test]
     fn hostile_messages() {
@@ -954,7 +1148,8 @@ mod tests {
         };
         let mut killed = 0;
         for _ in 0..4000 {
-            let mut f = Filter::default();
+            let shared = shown();
+            let mut f = Filter::new(shared.clone());
             assert_eq!(f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2])), Verdict::Forward);
             for (i, iface) in ALLOWED.iter().enumerate() {
                 assert_eq!(f.event(&global_ev(2, i as u32, iface)), Verdict::Forward);
@@ -962,6 +1157,12 @@ mod tests {
             }
             let mut dir = Dir::default();
             for _ in 0..60 {
+                shared.focused.set(random(2) == 0);
+                shared.visible.set(random(4) != 0);
+                if !shared.visible.get() {
+                    f.hide();
+                    assert_eq!(shared.layer_surfaces.get(), 0);
+                }
                 let args: Vec<u32> = (0..random(8)).map(|_| [0, 1, 2, 3, u32::MAX, 0x7fff_ffff, 1 << 31, 20 + random(12) as u32][random(8)]).collect();
                 let m = msg(1 + random(32) as u32, random(11) as u16, &args);
                 f.event(&m);
@@ -971,7 +1172,7 @@ mod tests {
                     let at = random(dir.inbuf.len());
                     dir.inbuf[at] = random(256) as u8;
                 }
-                if !dir.frame(|m| f.request(m)) {
+                if !dir.frame(|m| (f.request(m), 0)) {
                     killed += 1;
                     break;
                 }
@@ -984,7 +1185,7 @@ mod tests {
 
     #[test]
     fn filters_the_registry() {
-        let mut f = Filter::default();
+        let mut f = Filter::new(shown());
         assert_eq!(f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2])), Verdict::Forward);
         assert_eq!(f.event(&global_ev(2, 1, "wl_compositor")), Verdict::Forward);
         assert_eq!(f.event(&global_ev(2, 2, "zwp_virtual_keyboard_manager_v1")), Verdict::Drop);
@@ -1022,7 +1223,7 @@ mod tests {
     #[test]
     fn one_panel_layer_surface() {
         let setup = || {
-            let mut f = Filter::default();
+            let mut f = Filter::new(shown());
             f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2]));
             f.event(&global_ev(2, 5, "zwlr_layer_shell_v1"));
             assert_eq!(f.request(&mut bind_req(2, 5, "zwlr_layer_shell_v1", 10)), Verdict::Forward);
@@ -1056,7 +1257,7 @@ mod tests {
     #[test]
     fn panel_geometry_only() {
         let with_surface = || {
-            let mut f = Filter::default();
+            let mut f = Filter::new(shown());
             f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2]));
             f.event(&global_ev(2, 5, "zwlr_layer_shell_v1"));
             assert_eq!(f.request(&mut bind_req(2, 5, "zwlr_layer_shell_v1", 10)), Verdict::Forward);
@@ -1095,7 +1296,17 @@ mod tests {
     fn bound(shared: Rc<Shared>) -> Filter {
         let mut f = Filter::new(shared);
         f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2]));
-        let ifaces = ["wl_compositor", "wl_subcompositor", "wp_viewporter", "wl_seat", "wl_data_device_manager", "wl_shm", "wl_output", "zwlr_layer_shell_v1", "zwp_linux_dmabuf_v1"];
+        let ifaces = [
+            "wl_compositor",
+            "wl_subcompositor",
+            "wp_viewporter",
+            "wl_seat",
+            "wl_data_device_manager",
+            "wl_shm",
+            "wl_output",
+            "zwlr_layer_shell_v1",
+            "zwp_linux_dmabuf_v1",
+        ];
         for (i, iface) in ifaces.iter().enumerate() {
             let (name, id) = (i as u32 + 1, i as u32 + 3);
             f.event(&global_ev(2, name, iface));
@@ -1106,7 +1317,7 @@ mod tests {
 
     #[test]
     fn surface_geometry_is_bounded() {
-        let mut f = bound(Rc::default());
+        let mut f = bound(shown());
         // what main.rs does: border 20 (on the layer surface), content 21 a subsurface BORDER in
         for mut m in [
             msg(3, COMPOSITOR_CREATE_SURFACE, &[20]),
@@ -1139,7 +1350,7 @@ mod tests {
             msg(25, POINTER_SET_CURSOR, &[1, 21, 0, 0]),
             msg(26, DATA_DEVICE_START_DRAG, &[0, 20, 21, 1]),
         ] {
-            let mut f = bound(Rc::default());
+            let mut f = bound(shown());
             for mut setup in [
                 msg(3, COMPOSITOR_CREATE_SURFACE, &[20]),
                 msg(3, COMPOSITOR_CREATE_SURFACE, &[21]),
@@ -1153,7 +1364,7 @@ mod tests {
             assert_eq!(f.request(&mut m), Verdict::Kill, "{m:?}");
         }
         // the tallest output's mode caps the height
-        let mut f = bound(Rc::default());
+        let mut f = bound(shown());
         assert_eq!(f.event(&msg(9, OUTPUT_MODE, &[1, 2560, 1440, 60000])), Verdict::Forward);
         f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
         f.request(&mut msg(5, VIEWPORTER_GET_VIEWPORT, &[23, 20]));
@@ -1163,7 +1374,7 @@ mod tests {
 
     #[test]
     fn buffers_without_a_viewport_are_bounded() {
-        let mut f = bound(Rc::default());
+        let mut f = bound(shown());
         f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
         f.request(&mut msg(8, SHM_CREATE_POOL, &[30, 1 << 24]));
         f.request(&mut msg(30, SHM_POOL_CREATE_BUFFER, &[31, 0, 1400, 2000, 5600, 0]));
@@ -1183,7 +1394,7 @@ mod tests {
         f.request(&mut msg(23, 0, &[]));
         assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Kill);
         // dmabuf; buffers of unknown size (a plain params create's too) only under a destination
-        let mut f = bound(Rc::default());
+        let mut f = bound(shown());
         f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
         f.request(&mut msg(11, DMABUF_CREATE_PARAMS, &[40]));
         f.request(&mut msg(40, PARAMS_CREATE_IMMED, &[41, 3000, 100, 0, 0]));
@@ -1201,7 +1412,7 @@ mod tests {
     fn reused_ids_stay_watched() {
         // an untracked object (a region) at 30 destroyed, 30 reused at once: its delete_id, coming
         // after, must not untrack the new layer surface
-        let shared: Rc<Shared> = Rc::default();
+        let shared = shown();
         let mut f = bound(shared.clone());
         f.request(&mut msg(3, 1, &[30]));
         f.request(&mut msg(30, 0, &[]));
@@ -1216,7 +1427,7 @@ mod tests {
 
     #[test]
     fn subsurfaces_dont_nest() {
-        let mut f = bound(Rc::default());
+        let mut f = bound(shown());
         for id in 20..=23 {
             f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[id]));
         }
@@ -1226,39 +1437,154 @@ mod tests {
         assert_eq!(f.request(&mut msg(4, SUBCOMPOSITOR_GET_SUBSURFACE, &[32, 20, 23])), Verdict::Kill);
     }
 
+    /// The panel's layer surface 30 on surface 20, asking for `kb`.
+    fn panel(f: &mut Filter, kb: u32) -> u32 {
+        assert_eq!(f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
+        keyboard(f, kb)
+    }
+
+    /// Asks for `kb` on layer surface 30; what the compositor is asked instead.
+    fn keyboard(f: &mut Filter, kb: u32) -> u32 {
+        let mut m = msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[kb]);
+        assert_eq!(f.request(&mut m), Verdict::Forward);
+        word(&m, 8).unwrap()
+    }
+
+    /// `kb` for layer surface 30, with surface 20's commit.
+    fn given(kb: u32) -> Vec<u8> {
+        [msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[kb]), msg(20, SURFACE_COMMIT, &[])].concat()
+    }
+
+    /// Gives surface 20 a buffer and commits it: a layer surface maps.
+    fn map(f: &mut Filter) -> Verdict {
+        f.buffers.insert(40, (400, 1000));
+        f.request(&mut msg(20, SURFACE_ATTACH, &[40, 0, 0]));
+        f.request(&mut msg(20, SURFACE_COMMIT, &[]))
+    }
+
     #[test]
     fn exclusive_keyboard_only_while_focused() {
-        let shared: Rc<Shared> = Rc::default();
+        let shared = shown();
         let mut f = bound(shared.clone());
         f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
-        assert_eq!(f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
-        // unfocused: exclusive becomes on demand
-        let mut m = msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]);
-        assert_eq!(f.request(&mut m), Verdict::Forward);
-        assert_eq!(m, msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]));
+        // unfocused: sway would focus whatever maps asking for the keyboard, so nothing until then...
+        assert_eq!(panel(&mut f, KB_EXCLUSIVE), KB_NONE);
+        assert_eq!(keyboard(&mut f, KB_ON_DEMAND), KB_NONE);
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Forward);
+        assert_eq!(f.unfocus(), Ok(None));
+        // ...and a click away after
+        assert_eq!(map(&mut f), Verdict::Then(given(KB_ON_DEMAND)));
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Forward);
+        assert_eq!(keyboard(&mut f, KB_EXCLUSIVE), KB_ON_DEMAND);
+        assert_eq!(keyboard(&mut f, KB_NONE), KB_NONE);
         assert_eq!(f.unfocus(), Ok(None));
         shared.focused.set(true);
-        let mut m = msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]);
-        assert_eq!(f.request(&mut m), Verdict::Forward);
-        assert_eq!(m, msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]));
+        assert_eq!(keyboard(&mut f, KB_EXCLUSIVE), KB_EXCLUSIVE);
         // focus gone while it holds it: the filter takes it back, with a commit
         shared.focused.set(false);
-        assert_eq!(f.unfocus(), Ok(Some([msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]), msg(20, SURFACE_COMMIT, &[])].concat())));
+        assert_eq!(f.unfocus(), Ok(Some(given(KB_ON_DEMAND))));
         assert_eq!(f.unfocus(), Ok(None));
         // asked back, but never committed: the compositor still has it exclusive
         shared.focused.set(true);
-        f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]));
+        keyboard(&mut f, KB_EXCLUSIVE);
         f.request(&mut msg(20, SURFACE_COMMIT, &[]));
-        f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_ON_DEMAND]));
+        keyboard(&mut f, KB_ON_DEMAND);
         shared.focused.set(false);
-        assert!(matches!(f.unfocus(), Ok(Some(_))));
+        assert_eq!(f.unfocus(), Ok(Some(given(KB_ON_DEMAND))));
         assert_eq!(f.unfocus(), Ok(None));
         // ...unless that commit would show a bad pending state
         shared.focused.set(true);
-        f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[KB_EXCLUSIVE]));
+        keyboard(&mut f, KB_EXCLUSIVE);
         f.request(&mut msg(20, SURFACE_ATTACH, &[99, 0, 0]));
         shared.focused.set(false);
         assert_eq!(f.unfocus(), Err(()));
+    }
+
+    #[test]
+    fn mapping_never_takes_the_keyboard_unfocused() {
+        for kb in [KB_ON_DEMAND, KB_EXCLUSIVE] {
+            // asked for while focused, on screen only after
+            let shared = shown();
+            shared.focused.set(true);
+            let mut f = bound(shared.clone());
+            f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
+            assert_eq!(panel(&mut f, kb), kb);
+            shared.focused.set(false);
+            assert_eq!(f.unfocus(), Ok(Some(given(KB_NONE))));
+            assert_eq!(map(&mut f), Verdict::Then(given(KB_ON_DEMAND)));
+            // taken off screen to come back: the end
+            f.request(&mut msg(20, SURFACE_ATTACH, &[0, 0, 0]));
+            assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Kill);
+        }
+        // as flurry shows it: focused first, nothing of ours in between
+        let shared = shown();
+        shared.focused.set(true);
+        let mut f = bound(shared);
+        f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
+        assert_eq!(panel(&mut f, KB_EXCLUSIVE), KB_EXCLUSIVE);
+        assert_eq!(map(&mut f), Verdict::Forward);
+    }
+
+    #[test]
+    fn no_layer_surface_while_hidden() {
+        let shared = shown();
+        shared.focused.set(true);
+        let mut f = bound(shared.clone());
+        f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
+        panel(&mut f, KB_EXCLUSIVE);
+        map(&mut f);
+        // hidden: destroyed at once
+        shared.visible.set(false);
+        assert_eq!(f.hide(), Some(msg(30, LSURF_DESTROY, &[])));
+        assert_eq!((f.hide(), f.unfocus(), shared.layer_surfaces.get()), (None, Ok(None), 0));
+        // what the web process still asks of it goes nowhere, and its id stays its own until it lets go
+        for mut m in [msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[1]), msg(30, LSURF_SET_SIZE, &[400, 0]), msg(30, 6, &[9])] {
+            assert_eq!(f.request(&mut m), Verdict::Drop);
+        }
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Forward);
+        assert_eq!(bound_with_gone().request(&mut msg(30, LSURF_GET_POPUP, &[31])), Verdict::Kill);
+        assert_eq!(bound_with_gone().request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[30])), Verdict::Kill);
+        assert_eq!(f.request(&mut msg(30, LSURF_DESTROY, &[])), Verdict::Drop);
+        // one made meanwhile (a show it read late) never gets to map
+        assert_eq!(f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Then(msg(30, LSURF_DESTROY, &[])));
+        assert_eq!(f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[2])), Verdict::Drop);
+        assert_eq!(shared.layer_surfaces.get(), 0);
+        // shown again: that one stays gone, the next is the panel's
+        shared.visible.set(true);
+        assert_eq!(f.request(&mut msg(30, LSURF_SET_KEYBOARD_INTERACTIVITY, &[2])), Verdict::Drop);
+        assert_eq!(f.request(&mut msg(30, LSURF_DESTROY, &[])), Verdict::Drop);
+        f.request(&mut msg(20, SURFACE_ATTACH, &[0, 0, 0]));
+        assert_eq!(f.request(&mut msg(20, SURFACE_COMMIT, &[])), Verdict::Forward);
+        assert_eq!(panel(&mut f, KB_EXCLUSIVE), KB_EXCLUSIVE);
+        assert_eq!(map(&mut f), Verdict::Forward);
+
+        fn bound_with_gone() -> Filter {
+            let mut f = bound(shown());
+            f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE));
+            f.hide();
+            f
+        }
+    }
+
+    /// The hide reaches the compositor without the web process.
+    #[test]
+    fn hide_goes_out_at_once() {
+        let (client, proxy_c) = UnixStream::pair().unwrap();
+        let (proxy_s, server) = UnixStream::pair().unwrap();
+        let mut conn = Conn::new(proxy_c.into(), proxy_s.into(), shown());
+        conn.hide();
+        assert_eq!(conn.interest().1.events, libc::POLLIN);
+        send(client.as_raw_fd(), &msg(WL_DISPLAY, GET_REGISTRY, &[2]), &[]).unwrap();
+        send(server.as_raw_fd(), &global_ev(2, 5, "zwlr_layer_shell_v1"), &[]).unwrap();
+        assert!(conn.pump());
+        send(client.as_raw_fd(), &[bind_req(2, 5, "zwlr_layer_shell_v1", 10), get_layer_surface(10, 30, LAYER, NAMESPACE)].concat(), &[]).unwrap();
+        assert!(conn.pump());
+        drain(&server);
+        conn.hide();
+        assert_eq!(conn.interest().1.events, libc::POLLIN | libc::POLLOUT);
+        assert!(conn.pump());
+        assert_eq!(drain(&server).0, msg(30, LSURF_DESTROY, &[]));
+        assert!(conn.up.lens.is_empty());
     }
 
     /// A commit held back would leave the keyboard with the panel after `unfocus`'s own commit.
@@ -1266,7 +1592,7 @@ mod tests {
     fn panel_commits_cant_be_held_back() {
         for iface in ["wp_linux_drm_syncobj_manager_v1", "wp_fifo_manager_v1", "wp_commit_timing_manager_v1"] {
             let with_manager = || {
-                let mut f = bound(Rc::default());
+                let mut f = bound(shown());
                 f.event(&global_ev(2, 20, iface));
                 assert_eq!(f.request(&mut bind_req(2, 20, iface, 19)), Verdict::Forward);
                 f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
@@ -1286,7 +1612,7 @@ mod tests {
     }
     #[test]
     fn one_layer_surface_across_connections() {
-        let shared: Rc<Shared> = Rc::default();
+        let shared = shown();
         let mut a = bound(shared.clone());
         assert_eq!(a.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE)), Verdict::Forward);
         let mut b = bound(shared.clone());
@@ -1339,6 +1665,114 @@ mod tests {
         let (mut buf, mut fds) = (vec![], VecDeque::new());
         recv(s.as_raw_fd(), &mut buf, &mut fds).unwrap();
         (buf, fds.len())
+    }
+
+    /// A web process waiting in a buffer swap when the panel is hidden gets out of it, to read the hide.
+    #[test]
+    fn frames_are_answered_while_hidden() {
+        let answered = |f: &mut Filter| {
+            let mut ids = vec![];
+            let e = std::mem::take(&mut f.events);
+            for m in e.chunks(12) {
+                assert_eq!(header(m).map(|(_, op, size)| (op, size)), Some((CALLBACK_DONE, 12)));
+                ids.push(word(m, 0).unwrap());
+            }
+            ids.sort();
+            ids
+        };
+        let shared = shown();
+        let mut f = bound(shared.clone());
+        f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
+        panel(&mut f, KB_NONE);
+        for id in 50..53 {
+            assert_eq!(f.request(&mut msg(20, SURFACE_FRAME, &[id])), Verdict::Forward);
+        }
+        // the compositor's own answers while shown
+        assert_eq!(f.event(&msg(51, CALLBACK_DONE, &[1])), Verdict::Forward);
+        assert!(answered(&mut f).is_empty());
+        shared.visible.set(false);
+        f.hide();
+        assert_eq!(answered(&mut f), [50, 52]);
+        // whatever it still draws before it lets go, also after a new show
+        f.request(&mut msg(20, SURFACE_FRAME, &[53]));
+        assert_eq!(answered(&mut f), [53]);
+        shared.visible.set(true);
+        f.request(&mut msg(20, SURFACE_FRAME, &[54]));
+        assert_eq!(answered(&mut f), [54]);
+        f.request(&mut msg(30, LSURF_DESTROY, &[]));
+        f.request(&mut msg(20, SURFACE_FRAME, &[55]));
+        assert!(answered(&mut f).is_empty());
+        // one made for a show already over
+        shared.visible.set(false);
+        f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE));
+        assert_eq!(answered(&mut f), [55]);
+    }
+
+    /// sway leaves the keyboard with the last surface that had it where nothing else takes it.
+    #[test]
+    fn no_keys_while_hidden() {
+        let shared = shown();
+        let mut f = bound(shared.clone());
+        f.request(&mut msg(6, SEAT_GET_KEYBOARD, &[30]));
+        let mut key = |visible: bool, key: u32, state: u32| {
+            shared.visible.set(visible);
+            f.event(&msg(30, KEYBOARD_KEY, &[1, 2, key, state])) == Verdict::Forward
+        };
+        assert!(key(true, 16, 1) && key(true, 16, 2) && key(true, 17, 1) && key(true, 17, 0));
+        // the shortcut that hid it is still let go of, once; nothing typed after comes through
+        assert!(key(false, 16, 0) && !key(false, 16, 0));
+        assert!(!key(false, 18, 1) && !key(false, 18, 2) && !key(false, 18, 0) && !key(false, 19, 1));
+        assert!(key(true, 19, 0) && key(true, 19, 1));
+        // modifiers stay right (a leave forgets what was held)
+        assert_eq!(f.event(&msg(30, KEYBOARD_LEAVE, &[1, 20])), Verdict::Forward);
+        shared.visible.set(false);
+        assert_eq!(f.event(&msg(30, KEYBOARD_KEY, &[1, 2, 19, 0])), Verdict::Drop);
+        assert_eq!(f.event(&msg(30, 4, &[1, 0, 0, 0, 0])), Verdict::Forward);
+    }
+
+    #[test]
+    fn no_paste_while_hidden() {
+        let (client, proxy_c) = UnixStream::pair().unwrap();
+        let (proxy_s, server) = UnixStream::pair().unwrap();
+        let shared = shown();
+        let mut conn = Conn::new(proxy_c.into(), proxy_s.into(), shared.clone());
+        conn.filter = bound(shared.clone());
+        conn.filter.request(&mut msg(7, DDM_GET_DATA_DEVICE, &[26, 6]));
+        let offer = SERVER_IDS + 1;
+        assert_eq!(conn.filter.event(&msg(26, DATA_DEVICE_DATA_OFFER, &[offer])), Verdict::Forward);
+        // a read of the selection between two shm pools, each with its own file
+        let files: Vec<OwnedFd> = (0..3).map(|_| memfd()).collect();
+        let raw: Vec<RawFd> = files.iter().map(|f| f.as_raw_fd()).collect();
+        let inode = |fd: RawFd| {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            unsafe { libc::fstat(fd, &mut st) };
+            st.st_ino
+        };
+        let mut id = 40;
+        let mut paste = |visible: bool| {
+            shared.visible.set(visible);
+            let pools = [msg(8, SHM_CREATE_POOL, &[id, 64]), msg(8, SHM_CREATE_POOL, &[id + 1, 64])];
+            id += 2;
+            let receive = msg(offer, DATA_OFFER_RECEIVE, &string_args("text/plain"));
+            send(client.as_raw_fd(), &[&pools[0][..], &receive, &pools[1]].concat(), &raw).unwrap();
+            assert!(conn.pump());
+            let (mut buf, mut fds) = (vec![], VecDeque::new());
+            recv(server.as_raw_fd(), &mut buf, &mut fds).unwrap();
+            let inodes: Vec<u64> = fds.iter().map(|f| inode(f.as_raw_fd())).collect();
+            (buf.len() - pools.concat().len(), inodes, receive.len())
+        };
+        let all: Vec<u64> = raw.iter().map(|&f| inode(f)).collect();
+        let (extra, fds, len) = paste(true);
+        assert_eq!((extra, fds), (len, all.clone()));
+        for _ in 0..2 {
+            let (extra, fds, _) = paste(false);
+            assert_eq!((extra, fds), (0, vec![all[0], all[2]]));
+        }
+        assert_eq!(paste(true).1, all);
+        // one without its descriptor: the end
+        shared.visible.set(false);
+        send(client.as_raw_fd(), &msg(offer, DATA_OFFER_RECEIVE, &string_args("x")), &[]).unwrap();
+        assert!(!conn.pump());
     }
 
     #[test]
