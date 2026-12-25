@@ -912,7 +912,7 @@ mod tests {
     #[test]
     fn page_hosts_by_name_only() {
         let far = |_| false;
-        let (plan, stand) = (ip("10.77.1.5"), ip("198.19.0.1"));
+        let (plan, stand) = (ip("10.1.2.3"), ip("198.19.0.1"));
         let mut n = Names::default();
         // before it is shown, a private address is no answer
         assert!(n.learn("plan.example", A, vec![plan], far).is_empty());
@@ -1059,7 +1059,7 @@ mod tests {
         let url = |h: &str| format!("http://{h}:{port}/");
         let (page, other) = (url("127.0.0.1"), url("127.0.0.2"));
         let page = page.trim_end_matches('/').to_string();
-        let urls = [&page, &other, "http://127.0.0.1:80/", "http://10.77.1.5/", "http://192.168.1.1/", "http://[::1]:443/", "http://[fd00::1]/", "http://198.19.0.1/", "http://127.0.0.1:631/"];
+        let urls = [&page, &other, "http://127.0.0.1:80/", "http://10.1.2.3/", "http://192.168.1.1/", "http://[::1]:443/", "http://[fd00::1]/", "http://198.19.0.1/", "http://127.0.0.1:631/"];
         let (ours, theirs) = pair().unwrap();
         let Some(got) = curl(&theirs, &ours, std::slice::from_ref(&page), &urls) else { return eprintln!("skipped: bwrap or curl can't run here") };
         assert_eq!(got[0], (0, "reached".into()));
