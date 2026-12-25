@@ -93,8 +93,8 @@ PYTHONPATH=$here python3 -m dbusmock --system --template "$here/iwd.py" >> "$tmp
 for name in org.freedesktop.login1 org.bluez net.connman.iwd; do gdbus wait --timeout 30 --system "$name"; done
 
 sysmock org.bluez / org.bluez.Mock.AddAdapter string:hci0 string:flurry
-sysmock org.bluez / org.bluez.Mock.AddDevice string:hci0 string:11:22:33:44:55:66 string:S80A
-sysmock org.bluez / org.bluez.Mock.AddDevice string:hci0 string:AA:BB:CC:DD:EE:FF string:MOU-302
+sysmock org.bluez / org.bluez.Mock.AddDevice string:hci0 string:11:22:33:44:55:66 string:Earbuds
+sysmock org.bluez / org.bluez.Mock.AddDevice string:hci0 string:AA:BB:CC:DD:EE:FF string:Mouse
 sysmock org.bluez / org.bluez.Mock.PairDevice string:hci0 string:11:22:33:44:55:66
 sysmock org.bluez / org.bluez.Mock.PairDevice string:hci0 string:AA:BB:CC:DD:EE:FF
 sysmock org.bluez / org.bluez.Mock.ConnectDevice string:hci0 string:11:22:33:44:55:66
