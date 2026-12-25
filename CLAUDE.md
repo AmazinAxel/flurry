@@ -27,7 +27,7 @@ History in `$XDG_RUNTIME_DIR/flurry/clipboard`, entries expire after 1 h; passwo
 - `wlfilter.rs`: filtering Wayland proxy, an allowlist of globals. The panel's surface exists only between flurry's `show` and `hide` lines, so a hidden page gets no keyboard, clicks or clipboard.
 - `net.rs`: its network namespace ends at the broker, which relays to public addresses only. Exception: configured pages, by exact host name and port.
 - `claude.rs` (fd 3): the assistant page (`sideview/claude/`). The broker rebuilds each message and runs `claude -p` in a second sandbox with its own config dir, no tools and Read denied (`@path` would attach files).
-- stdout: `open <url>`, checked by flurry.
+- stdout: `open <url>`, checked by flurry: public hosts (`addr.rs`) or a configured page's.
 
 These files and `seccomp.rs` are std + libc only, so the main crate tests them; CI can't build Servo (own pin: `nixpkgs-servo`).
 
