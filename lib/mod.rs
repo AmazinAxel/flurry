@@ -28,8 +28,11 @@ pub mod random;
 pub mod reminders;
 pub mod sanitize;
 pub mod scrollStep;
-// shared with the Servo helper's sandboxes (std + libc only)
 pub mod searchDialog;
+// shared with the Servo helper's sandboxes (std + libc only)
+#[path = "../sideview/src/addr.rs"]
+#[allow(dead_code)] // some of it is the helper's
+pub mod addr;
 #[path = "../sideview/src/seccomp.rs"]
 #[allow(dead_code)] // its Claude Code profile is the helper's
 pub mod seccomp;
