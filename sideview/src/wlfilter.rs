@@ -10,7 +10,8 @@
 // of any name not announced as allowed ends the connection. Everything else is relayed as is,
 // message by message, with its file descriptors. Besides, layer-shell (the web process is the
 // panel) is held to the panel's one overlay surface (`Filter`, counted across connections), up only
-// while flurry shows the panel (no keyboard, selection or clicks for a hidden one), its keyboard
+// while flurry shows the panel (no keyboard, selection or clicks for a hidden one: sway leaves it the
+// keyboard on an empty workspace, so its keys and reads of the selection stop here too), its keyboard
 // exclusive only while flurry says focused, every surface to the panel's bounds (viewport
 // destinations, buffer sizes, subsurface positions; no cursor or drag icon surfaces), and a
 // connection's unrelayed bytes and descriptors are capped.
@@ -95,6 +96,7 @@ const DEFAULT_MAX_HEIGHT: u32 = 4320;
 // requests and events of the objects whose geometry is checked
 const COMPOSITOR_CREATE_SURFACE: u16 = 0;
 const SURFACE_ATTACH: u16 = 1;
+const SURFACE_FRAME: u16 = 3;
 const SURFACE_COMMIT: u16 = 6;
 const SURFACE_SET_BUFFER_TRANSFORM: u16 = 7;
 const SURFACE_SET_BUFFER_SCALE: u16 = 8;
@@ -104,13 +106,20 @@ const SUBSURFACE_SET_POSITION: u16 = 1;
 const VIEWPORTER_GET_VIEWPORT: u16 = 1;
 const VIEWPORT_SET_SOURCE: u16 = 1;
 const VIEWPORT_SET_DESTINATION: u16 = 2;
+const CALLBACK_DONE: u16 = 0;
 const SEAT_GET_POINTER: u16 = 0;
+const SEAT_GET_KEYBOARD: u16 = 1;
+const KEYBOARD_LEAVE: u16 = 2;
+const KEYBOARD_KEY: u16 = 3;
 const POINTER_SET_CURSOR: u16 = 0;
 const DDM_GET_DATA_DEVICE: u16 = 1;
 const DATA_DEVICE_START_DRAG: u16 = 0;
+const DATA_DEVICE_DATA_OFFER: u16 = 0;
+const DATA_OFFER_RECEIVE: u16 = 1;
 const SHM_CREATE_POOL: u16 = 0;
 const SHM_POOL_CREATE_BUFFER: u16 = 0;
 const DMABUF_CREATE_PARAMS: u16 = 1;
+const PARAMS_ADD: u16 = 1;
 const PARAMS_CREATE_IMMED: u16 = 3;
 const DRM_CREATE_BUFFER: u16 = 1;
 const DRM_CREATE_PLANAR_BUFFER: u16 = 2;
@@ -119,6 +128,8 @@ const SINGLE_PIXEL_CREATE: u16 = 1;
 /// wp_linux_drm_syncobj_manager_v1.get_surface, wp_fifo_manager_v1.get_fifo,
 /// wp_commit_timing_manager_v1.get_timer: all (new id, surface)
 const COMMIT_DELAY_GET: u16 = 1;
+/// wp_linux_drm_syncobj_manager_v1's (the others have none)
+const IMPORT_TIMELINE: u16 = 2;
 const OUTPUT_MODE: u16 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -208,8 +219,11 @@ enum Kind {
     Viewport,
     Seat,
     Pointer,
+    Keyboard,
     DataDeviceManager,
     DataDevice,
+    /// made by the compositor: someone's selection (or drag)
+    DataOffer,
     Output,
     Shm,
     ShmPool,
@@ -227,13 +241,19 @@ fn destroys(kind: Kind, op: u16) -> bool {
     use Kind::*;
     let destructor = match kind {
         Registry | Drm => return false,
-        Surface | Subcompositor | Subsurface | Viewporter | Viewport | Output | Dmabuf | DmabufParams | SinglePixel | CommitDelay => 0,
+        Surface | Subcompositor | Subsurface | Viewporter | Viewport | Output | Dmabuf | DmabufParams | SinglePixel | CommitDelay | Keyboard => 0,
         LayerShell | Pointer | Shm | ShmPool => 1,
-        Compositor | DataDeviceManager | DataDevice => 2,
+        Compositor | DataDeviceManager | DataDevice | DataOffer => 2,
         Seat => 3,
         LayerSurface | Gone => LSURF_DESTROY,
     };
     op == destructor
+}
+
+/// The descriptors a request carries: all that the allowed protocols have.
+fn carries(kind: Kind, op: u16) -> usize {
+    use Kind::*;
+    matches!((kind, op), (Shm, SHM_CREATE_POOL) | (DmabufParams, PARAMS_ADD) | (Drm, DRM_CREATE_PRIME_BUFFER) | (CommitDelay, IMPORT_TIMELINE) | (DataOffer, DATA_OFFER_RECEIVE)) as usize
 }
 
 fn bound_kind(iface: &str) -> Option<Kind> {
@@ -339,6 +359,12 @@ pub struct Filter {
     viewports: HashMap<u32, u32>,
     /// wl_buffer -> its size (a new buffer on a reused id replaces it)
     buffers: HashMap<u32, (u32, u32)>,
+    /// frame callbacks not answered yet
+    frames: HashSet<u32>,
+    /// events of ours for the client
+    events: Vec<u8>,
+    /// (wl_keyboard, key) the client saw pressed and not yet released
+    pressed: HashSet<(u32, u32)>,
     /// the longest side of any output mode seen
     tallest: u32,
     layer: Option<LayerState>,
@@ -407,6 +433,11 @@ impl Filter {
         matches!(s.size(), Some((w, h)) if w <= MAX_WIDTH && h <= self.max_height())
     }
 
+    /// How many descriptors came with this request (before `request` judges it).
+    fn carries(&self, msg: &[u8]) -> usize {
+        header(msg).map_or(0, |(obj, op, _)| self.objects.get(&obj).map_or(0, |&k| carries(k, op)))
+    }
+
     /// A whole request from the client (rewritten in place where it is tamed).
     pub fn request(&mut self, msg: &mut [u8]) -> Verdict {
         let Some((obj, op, _)) = header(msg) else { return Verdict::Kill };
@@ -464,6 +495,7 @@ impl Filter {
                 // would be missing at the compositor)
                 if !self.shared.visible.get() {
                     let Some(id) = self.track(msg, 8, Kind::Gone) else { return Verdict::Kill };
+                    self.answer_frames();
                     return Verdict::Then(message(id, LSURF_DESTROY, &[]));
                 }
                 let Some(id) = self.track(msg, 8, Kind::LayerSurface) else { return Verdict::Kill };
@@ -512,6 +544,13 @@ impl Filter {
                         };
                         if let Some(s) = self.surfaces.get_mut(&obj) {
                             s.buffer = attached;
+                        }
+                    }
+                    SURFACE_FRAME => {
+                        let Some(id) = new_id(msg, 8) else { return Verdict::Kill };
+                        self.frames.insert(id);
+                        if self.objects.values().any(|k| *k == Kind::Gone) {
+                            self.answer_frames();
                         }
                     }
                     SURFACE_OFFSET if (word(msg, 8), word(msg, 12)) != (Some(0), Some(0)) => return Verdict::Kill,
@@ -621,6 +660,13 @@ impl Filter {
             // set_cursor(serial, surface, x, y): main.rs only ever hides it (a cursor surface
             // has no size bound: a full-screen one could fake a prompt)
             (Kind::Pointer, POINTER_SET_CURSOR) if word(msg, 12) != Some(0) => return Verdict::Kill,
+            (Kind::Seat, SEAT_GET_KEYBOARD) => {
+                if self.track(msg, 8, Kind::Keyboard).is_none() {
+                    return Verdict::Kill;
+                }
+            }
+            // its pipe closes: a paste that comes to nothing
+            (Kind::DataOffer, DATA_OFFER_RECEIVE) if !self.shared.visible.get() => return Verdict::Drop,
             (Kind::DataDeviceManager, DDM_GET_DATA_DEVICE) => {
                 if self.track(msg, 8, Kind::DataDevice).is_none() {
                     return Verdict::Kill;
@@ -666,12 +712,26 @@ impl Filter {
         Verdict::Forward
     }
 
+    /// The compositor answers none for a panel it doesn't show, and a buffer swap waits for one: a web
+    /// process that doesn't know yet would never get to read the hide. (A second answer is ignored.)
+    fn answer_frames(&mut self) {
+        let ms = unsafe {
+            let mut t: libc::timespec = std::mem::zeroed();
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t);
+            (t.tv_sec * 1000 + t.tv_nsec / 1_000_000) as u32
+        };
+        for id in self.frames.drain() {
+            self.events.extend(message(id, CALLBACK_DONE, &[ms]));
+        }
+    }
+
     /// flurry hid the panel: its layer surface is destroyed here and now, whatever the client does
     /// (what that still asks of it is dropped).
     pub fn hide(&mut self) -> Option<Vec<u8>> {
         let id = self.layer.as_ref()?.id;
         self.drop_layer();
         self.objects.insert(id, Kind::Gone);
+        self.answer_frames();
         Some(message(id, LSURF_DESTROY, &[]))
     }
 
@@ -693,6 +753,9 @@ impl Filter {
     /// A whole event from the compositor.
     pub fn event(&mut self, msg: &[u8]) -> Verdict {
         let Some((obj, op, _)) = header(msg) else { return Verdict::Kill };
+        if op == CALLBACK_DONE {
+            self.frames.remove(&obj);
+        }
         match (self.objects.get(&obj).copied(), op) {
             (Some(Kind::Registry), GLOBAL) => {
                 let Some((name, iface)) = global(msg) else { return Verdict::Kill };
@@ -710,6 +773,22 @@ impl Filter {
                 Some(_) => Verdict::Drop,
                 None => Verdict::Kill,
             },
+            (Some(Kind::DataDevice), DATA_DEVICE_DATA_OFFER) => {
+                let Some(id) = new_id(msg, 8) else { return Verdict::Kill };
+                self.objects.insert(id, Kind::DataOffer);
+                Verdict::Forward
+            }
+            (Some(Kind::Keyboard), KEYBOARD_LEAVE) => {
+                self.pressed.retain(|(k, _)| *k != obj);
+                Verdict::Forward
+            }
+            // key(serial, time, key, state): hidden, only the release of one it saw pressed
+            (Some(Kind::Keyboard), KEYBOARD_KEY) => {
+                let (Some(key), Some(state)) = (word(msg, 16), word(msg, 20)) else { return Verdict::Kill };
+                let visible = self.shared.visible.get();
+                let seen = if state == 0 { self.pressed.remove(&(obj, key)) } else { visible && self.pressed.insert((obj, key)) };
+                if visible || seen { Verdict::Forward } else { Verdict::Drop }
+            }
             // mode(flags, width, height, refresh): physical px, at least the logical size
             (Some(Kind::Output), OUTPUT_MODE) => {
                 if let (Some(w), Some(h)) = (word(msg, 12), word(msg, 16)) {
@@ -838,12 +917,16 @@ struct Dir {
     lens: VecDeque<usize>,
     /// received descriptors, in order: each goes out with or before the message that carries it
     fds: VecDeque<OwnedFd>,
+    /// descriptors sent on, and those of the messages framed so far: the next one's is theirs apart in `fds`
+    sent: usize,
+    framed: usize,
     eof: bool,
 }
 
 impl Dir {
-    /// Moves the whole messages in `inbuf` out, as `judge` says; false on a violation.
-    fn frame(&mut self, mut judge: impl FnMut(&mut [u8]) -> Verdict) -> bool {
+    /// Moves the whole messages in `inbuf` out, as `judge` says (and how many descriptors one carries:
+    /// they go with a dropped one); false on a violation.
+    fn frame(&mut self, mut judge: impl FnMut(&mut [u8]) -> (Verdict, usize)) -> bool {
         let mut at = 0;
         while let Some((_, _, size)) = header(&self.inbuf[at..]) {
             if size < 8 || size % 4 != 0 {
@@ -853,7 +936,11 @@ impl Dir {
                 break;
             }
             let msg = &mut self.inbuf[at..at + size];
-            match judge(msg) {
+            let (verdict, fds) = judge(msg);
+            if verdict != Verdict::Drop {
+                self.framed += fds;
+            }
+            match verdict {
                 Verdict::Forward => {
                     self.out.extend_from_slice(msg);
                     self.lens.push_back(size);
@@ -863,7 +950,13 @@ impl Dir {
                     self.lens.push_back(size);
                     push(&mut self.out, &mut self.lens, &ours);
                 }
-                Verdict::Drop => {}
+                Verdict::Drop => {
+                    for _ in 0..fds {
+                        if self.framed.checked_sub(self.sent).and_then(|at| self.fds.remove(at)).is_none() {
+                            return false;
+                        }
+                    }
+                }
                 Verdict::Kill => return false,
             }
             at += size;
@@ -884,6 +977,7 @@ impl Dir {
                 Ok(Some(n)) => {
                     // sent: our copies close
                     self.fds.drain(..nfds);
+                    self.sent += nfds;
                     self.out.drain(..n);
                     let mut left = n;
                     while left > 0 {
@@ -925,7 +1019,13 @@ impl Conn {
     pub fn hide(&mut self) {
         if let Some(msgs) = self.filter.hide() {
             push(&mut self.up.out, &mut self.up.lens, &msgs);
+            self.tell();
         }
+    }
+
+    /// The filter's own events go to the client too.
+    fn tell(&mut self) {
+        push(&mut self.down.out, &mut self.down.lens, &std::mem::take(&mut self.filter.events));
     }
 
     /// flurry took the focus away (`Filter::unfocus`); false: the connection ends.
@@ -964,11 +1064,19 @@ impl Conn {
                     return false;
                 }
             }
-            let ok = if is_request { dir.frame(|m| filter.request(m)) } else { dir.frame(|m| filter.event(m)) };
+            let ok = if is_request {
+                dir.frame(|m| {
+                    let fds = filter.carries(m);
+                    (filter.request(m), fds)
+                })
+            } else {
+                dir.frame(|m| (filter.event(m), 0))
+            };
             if !ok {
                 return false;
             }
         }
+        self.tell();
         if !self.up.flush(self.server.as_raw_fd()) || !self.down.flush(self.client.as_raw_fd()) {
             return false;
         }
@@ -1058,7 +1166,7 @@ mod tests {
                     let at = random(dir.inbuf.len());
                     dir.inbuf[at] = random(256) as u8;
                 }
-                if !dir.frame(|m| f.request(m)) {
+                if !dir.frame(|m| (f.request(m), 0)) {
                     killed += 1;
                     break;
                 }
@@ -1541,6 +1649,114 @@ mod tests {
         let (mut buf, mut fds) = (vec![], VecDeque::new());
         recv(s.as_raw_fd(), &mut buf, &mut fds).unwrap();
         (buf, fds.len())
+    }
+
+    /// A web process waiting in a buffer swap when the panel is hidden gets out of it, to read the hide.
+    #[test]
+    fn frames_are_answered_while_hidden() {
+        let answered = |f: &mut Filter| {
+            let mut ids = vec![];
+            let e = std::mem::take(&mut f.events);
+            for m in e.chunks(12) {
+                assert_eq!(header(m).map(|(_, op, size)| (op, size)), Some((CALLBACK_DONE, 12)));
+                ids.push(word(m, 0).unwrap());
+            }
+            ids.sort();
+            ids
+        };
+        let shared = shown();
+        let mut f = bound(shared.clone());
+        f.request(&mut msg(3, COMPOSITOR_CREATE_SURFACE, &[20]));
+        panel(&mut f, KB_NONE);
+        for id in 50..53 {
+            assert_eq!(f.request(&mut msg(20, SURFACE_FRAME, &[id])), Verdict::Forward);
+        }
+        // the compositor's own answers while shown
+        assert_eq!(f.event(&msg(51, CALLBACK_DONE, &[1])), Verdict::Forward);
+        assert!(answered(&mut f).is_empty());
+        shared.visible.set(false);
+        f.hide();
+        assert_eq!(answered(&mut f), [50, 52]);
+        // whatever it still draws before it lets go, also after a new show
+        f.request(&mut msg(20, SURFACE_FRAME, &[53]));
+        assert_eq!(answered(&mut f), [53]);
+        shared.visible.set(true);
+        f.request(&mut msg(20, SURFACE_FRAME, &[54]));
+        assert_eq!(answered(&mut f), [54]);
+        f.request(&mut msg(30, LSURF_DESTROY, &[]));
+        f.request(&mut msg(20, SURFACE_FRAME, &[55]));
+        assert!(answered(&mut f).is_empty());
+        // one made for a show already over
+        shared.visible.set(false);
+        f.request(&mut get_layer_surface(10, 30, LAYER, NAMESPACE));
+        assert_eq!(answered(&mut f), [55]);
+    }
+
+    /// sway leaves the keyboard with the last surface that had it where nothing else takes it.
+    #[test]
+    fn no_keys_while_hidden() {
+        let shared = shown();
+        let mut f = bound(shared.clone());
+        f.request(&mut msg(6, SEAT_GET_KEYBOARD, &[30]));
+        let mut key = |visible: bool, key: u32, state: u32| {
+            shared.visible.set(visible);
+            f.event(&msg(30, KEYBOARD_KEY, &[1, 2, key, state])) == Verdict::Forward
+        };
+        assert!(key(true, 16, 1) && key(true, 16, 2) && key(true, 17, 1) && key(true, 17, 0));
+        // the shortcut that hid it is still let go of, once; nothing typed after comes through
+        assert!(key(false, 16, 0) && !key(false, 16, 0));
+        assert!(!key(false, 18, 1) && !key(false, 18, 2) && !key(false, 18, 0) && !key(false, 19, 1));
+        assert!(key(true, 19, 0) && key(true, 19, 1));
+        // modifiers stay right (a leave forgets what was held)
+        assert_eq!(f.event(&msg(30, KEYBOARD_LEAVE, &[1, 20])), Verdict::Forward);
+        shared.visible.set(false);
+        assert_eq!(f.event(&msg(30, KEYBOARD_KEY, &[1, 2, 19, 0])), Verdict::Drop);
+        assert_eq!(f.event(&msg(30, 4, &[1, 0, 0, 0, 0])), Verdict::Forward);
+    }
+
+    #[test]
+    fn no_paste_while_hidden() {
+        let (client, proxy_c) = UnixStream::pair().unwrap();
+        let (proxy_s, server) = UnixStream::pair().unwrap();
+        let shared = shown();
+        let mut conn = Conn::new(proxy_c.into(), proxy_s.into(), shared.clone());
+        conn.filter = bound(shared.clone());
+        conn.filter.request(&mut msg(7, DDM_GET_DATA_DEVICE, &[26, 6]));
+        let offer = SERVER_IDS + 1;
+        assert_eq!(conn.filter.event(&msg(26, DATA_DEVICE_DATA_OFFER, &[offer])), Verdict::Forward);
+        // a read of the selection between two shm pools, each with its own file
+        let files: Vec<OwnedFd> = (0..3).map(|_| memfd()).collect();
+        let raw: Vec<RawFd> = files.iter().map(|f| f.as_raw_fd()).collect();
+        let inode = |fd: RawFd| {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            unsafe { libc::fstat(fd, &mut st) };
+            st.st_ino
+        };
+        let mut id = 40;
+        let mut paste = |visible: bool| {
+            shared.visible.set(visible);
+            let pools = [msg(8, SHM_CREATE_POOL, &[id, 64]), msg(8, SHM_CREATE_POOL, &[id + 1, 64])];
+            id += 2;
+            let receive = msg(offer, DATA_OFFER_RECEIVE, &string_args("text/plain"));
+            send(client.as_raw_fd(), &[&pools[0][..], &receive, &pools[1]].concat(), &raw).unwrap();
+            assert!(conn.pump());
+            let (mut buf, mut fds) = (vec![], VecDeque::new());
+            recv(server.as_raw_fd(), &mut buf, &mut fds).unwrap();
+            let inodes: Vec<u64> = fds.iter().map(|f| inode(f.as_raw_fd())).collect();
+            (buf.len() - pools.concat().len(), inodes, receive.len())
+        };
+        let all: Vec<u64> = raw.iter().map(|&f| inode(f)).collect();
+        let (extra, fds, len) = paste(true);
+        assert_eq!((extra, fds), (len, all.clone()));
+        for _ in 0..2 {
+            let (extra, fds, _) = paste(false);
+            assert_eq!((extra, fds), (0, vec![all[0], all[2]]));
+        }
+        assert_eq!(paste(true).1, all);
+        // one without its descriptor: the end
+        shared.visible.set(false);
+        send(client.as_raw_fd(), &msg(offer, DATA_OFFER_RECEIVE, &string_args("x")), &[]).unwrap();
+        assert!(!conn.pump());
     }
 
     #[test]
