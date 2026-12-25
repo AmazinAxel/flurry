@@ -253,7 +253,10 @@ fn destroys(kind: Kind, op: u16) -> bool {
 /// The descriptors a request carries: all that the allowed protocols have.
 fn carries(kind: Kind, op: u16) -> usize {
     use Kind::*;
-    matches!((kind, op), (Shm, SHM_CREATE_POOL) | (DmabufParams, PARAMS_ADD) | (Drm, DRM_CREATE_PRIME_BUFFER) | (CommitDelay, IMPORT_TIMELINE) | (DataOffer, DATA_OFFER_RECEIVE)) as usize
+    matches!(
+        (kind, op),
+        (Shm, SHM_CREATE_POOL) | (DmabufParams, PARAMS_ADD) | (Drm, DRM_CREATE_PRIME_BUFFER) | (CommitDelay, IMPORT_TIMELINE) | (DataOffer, DATA_OFFER_RECEIVE)
+    ) as usize
 }
 
 fn bound_kind(iface: &str) -> Option<Kind> {
@@ -589,7 +592,10 @@ impl Filter {
             (Kind::Subcompositor, SUBCOMPOSITOR_GET_SUBSURFACE) => {
                 // (new id, surface, parent): one level only, as nested insets would add up past the strip
                 let (Some(surface), Some(parent)) = (word(msg, 12), word(msg, 16)) else { return Verdict::Kill };
-                if self.surfaces.get(&surface).is_none_or(|s| s.parent) || self.surfaces.get(&parent).is_none_or(|s| s.child) || self.track(msg, 8, Kind::Subsurface).is_none() {
+                if self.surfaces.get(&surface).is_none_or(|s| s.parent)
+                    || self.surfaces.get(&parent).is_none_or(|s| s.child)
+                    || self.track(msg, 8, Kind::Subsurface).is_none()
+                {
                     return Verdict::Kill;
                 }
                 if let Some(s) = self.surfaces.get_mut(&surface) {
@@ -1290,7 +1296,17 @@ mod tests {
     fn bound(shared: Rc<Shared>) -> Filter {
         let mut f = Filter::new(shared);
         f.request(&mut msg(WL_DISPLAY, GET_REGISTRY, &[2]));
-        let ifaces = ["wl_compositor", "wl_subcompositor", "wp_viewporter", "wl_seat", "wl_data_device_manager", "wl_shm", "wl_output", "zwlr_layer_shell_v1", "zwp_linux_dmabuf_v1"];
+        let ifaces = [
+            "wl_compositor",
+            "wl_subcompositor",
+            "wp_viewporter",
+            "wl_seat",
+            "wl_data_device_manager",
+            "wl_shm",
+            "wl_output",
+            "zwlr_layer_shell_v1",
+            "zwp_linux_dmabuf_v1",
+        ];
         for (i, iface) in ifaces.iter().enumerate() {
             let (name, id) = (i as u32 + 1, i as u32 + 3);
             f.event(&global_ev(2, name, iface));
