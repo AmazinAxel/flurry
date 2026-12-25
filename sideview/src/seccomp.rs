@@ -25,6 +25,7 @@ const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
 const JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
 const JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
 const JSET_K: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
+const AND_K: u16 = 0x54; // BPF_ALU | BPF_AND | BPF_K
 const RET_K: u16 = 0x06; // BPF_RET | BPF_K
 
 // struct seccomp_data: nr, arch, instruction_pointer, args[6] (little-endian: an arg's low half first)
@@ -44,6 +45,8 @@ const TIOCLINUX: u32 = 0x541c;
 /// line discipline changes (a kernel attack surface) and console redirection
 const TIOCSETD: u32 = 0x5423;
 const TIOCCONS: u32 = 0x541d;
+/// SOCK_TYPE_MASK: the type without SOCK_CLOEXEC and SOCK_NONBLOCK
+const SOCK_TYPE: u32 = 0xf;
 
 #[cfg(target_arch = "x86_64")]
 const NATIVE_ARCH: Option<u32> = Some(0xc000_003e); // AUDIT_ARCH_X86_64
@@ -157,17 +160,37 @@ pub fn program(profile: Profile) -> Vec<libc::sock_filter> {
         ins(JEQ_K, 1, 0, TIOCCONS),
         ins(RET_K, 0, 0, RET_ALLOW),
         ins(RET_K, 0, 0, errno(libc::EPERM)),
-        // socket: local, IP and route netlink (address lookups) only; the rest is rarely used kernel
-        // code (AF_ALG, vsock, Bluetooth, netfilter's netlink...)
-        ins(JEQ_K, 0, 9, libc::SYS_socket as u32),
+        // socket: local, TCP, UDP and route netlink (address lookups) only; the rest is rarely used kernel
+        // code (AF_ALG, vsock, Bluetooth, netfilter's netlink, SCTP, raw sockets...)
+        ins(JEQ_K, 0, 20, libc::SYS_socket as u32),
         ins(LD_W_ABS, 0, 0, OFF_ARG0),
-        ins(JEQ_K, 6, 0, libc::AF_UNIX as u32),
+        ins(JEQ_K, 17, 0, libc::AF_UNIX as u32),
         ins(JEQ_K, 5, 0, libc::AF_INET as u32),
         ins(JEQ_K, 4, 0, libc::AF_INET6 as u32),
         ins(JEQ_K, 0, 2, libc::AF_NETLINK as u32),
         ins(LD_W_ABS, 0, 0, OFF_ARG2),
-        ins(JEQ_K, 1, 0, libc::NETLINK_ROUTE as u32),
+        ins(JEQ_K, 12, 0, libc::NETLINK_ROUTE as u32),
         ins(RET_K, 0, 0, errno(libc::EAFNOSUPPORT)),
+        // (IP: by type, its protocol or 0)
+        ins(LD_W_ABS, 0, 0, OFF_ARG1),
+        ins(AND_K, 0, 0, SOCK_TYPE),
+        ins(JEQ_K, 0, 3, libc::SOCK_STREAM as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG2),
+        ins(JEQ_K, 6, 0, libc::IPPROTO_TCP as u32),
+        ins(JEQ_K, 5, 4, 0),
+        ins(JEQ_K, 0, 3, libc::SOCK_DGRAM as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG2),
+        ins(JEQ_K, 2, 0, libc::IPPROTO_UDP as u32),
+        ins(JEQ_K, 1, 0, 0),
+        ins(RET_K, 0, 0, errno(libc::EPROTONOSUPPORT)),
+        ins(RET_K, 0, 0, RET_ALLOW),
+        // setsockopt: no protocol of the kernel's on top of TCP (its TLS)
+        ins(JEQ_K, 0, 6, libc::SYS_setsockopt as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG1),
+        ins(JEQ_K, 0, 3, libc::IPPROTO_TCP as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG2),
+        ins(JEQ_K, 0, 1, libc::TCP_ULP as u32),
+        ins(RET_K, 0, 0, errno(libc::EPERM)),
         ins(RET_K, 0, 0, RET_ALLOW),
         // socketpair makes sockets of any family too
         ins(JEQ_K, 0, 4, libc::SYS_socketpair as u32),
@@ -245,7 +268,7 @@ mod tests {
         for profile in [Profile::Tool, Profile::Untrusted] {
             let p = program(profile);
             assert!(p.len() < u16::MAX as usize);
-            assert!(p.iter().all(|i| i.jt <= 9 && i.jf <= 9));
+            assert!(p.iter().enumerate().all(|(at, i)| i.code & 7 != 5 || at + 1 + i.jt.max(i.jf) as usize <= p.len() - 1));
             assert_eq!(p.last().unwrap().k, RET_ALLOW);
         }
     }
@@ -350,6 +373,37 @@ mod tests {
                 if libc::socketpair(family, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()) != -1 || errno_now() != libc::EAFNOSUPPORT {
                     return 12;
                 }
+            }
+            // IP: TCP and UDP, under either name (sockets stay open: the process ends here)
+            for (kind, proto) in [(libc::SOCK_STREAM, 0), (libc::SOCK_STREAM, libc::IPPROTO_TCP), (libc::SOCK_DGRAM, 0), (libc::SOCK_DGRAM, libc::IPPROTO_UDP)] {
+                if libc::socket(libc::AF_INET, kind | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, proto) < 0 {
+                    return 14;
+                }
+            }
+            for family in [libc::AF_INET, libc::AF_INET6] {
+                for (kind, proto) in [
+                    (libc::SOCK_STREAM, libc::IPPROTO_SCTP),
+                    (libc::SOCK_STREAM, libc::IPPROTO_MPTCP),
+                    (libc::SOCK_SEQPACKET, libc::IPPROTO_SCTP),
+                    (libc::SOCK_DCCP, libc::IPPROTO_DCCP),
+                    (libc::SOCK_DGRAM, libc::IPPROTO_UDPLITE),
+                    (libc::SOCK_DGRAM, libc::IPPROTO_ICMP),
+                    (libc::SOCK_DGRAM, 115 /* L2TP */),
+                    (libc::SOCK_RAW, libc::IPPROTO_ICMP),
+                    (libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::IPPROTO_RAW),
+                    (libc::SOCK_PACKET, 0),
+                ] {
+                    if libc::socket(family, kind, proto) != -1 || errno_now() != libc::EPROTONOSUPPORT {
+                        return 15;
+                    }
+                }
+            }
+            let (tcp, on) = (libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0), 1i32);
+            if libc::setsockopt(tcp, libc::IPPROTO_TCP, libc::TCP_NODELAY, (&raw const on).cast(), 4) != 0 || libc::setsockopt(tcp, libc::SOL_SOCKET, libc::SO_KEEPALIVE, (&raw const on).cast(), 4) != 0 {
+                return 16;
+            }
+            if libc::setsockopt(tcp, libc::IPPROTO_TCP, libc::TCP_ULP, c"tls".as_ptr().cast(), 3) != -1 || errno_now() != libc::EPERM {
+                return 17;
             }
             for nr in [libc::SYS_process_madvise, libc::SYS_mbind, libc::SYS_ioprio_set] {
                 if libc::syscall(nr, 0, 0, 0, 0, 0, 0) != -1 || errno_now() != libc::EPERM {
