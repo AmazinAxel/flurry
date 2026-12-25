@@ -399,7 +399,9 @@ mod tests {
                 }
             }
             let (tcp, on) = (libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0), 1i32);
-            if libc::setsockopt(tcp, libc::IPPROTO_TCP, libc::TCP_NODELAY, (&raw const on).cast(), 4) != 0 || libc::setsockopt(tcp, libc::SOL_SOCKET, libc::SO_KEEPALIVE, (&raw const on).cast(), 4) != 0 {
+            if libc::setsockopt(tcp, libc::IPPROTO_TCP, libc::TCP_NODELAY, (&raw const on).cast(), 4) != 0
+                || libc::setsockopt(tcp, libc::SOL_SOCKET, libc::SO_KEEPALIVE, (&raw const on).cast(), 4) != 0
+            {
                 return 16;
             }
             if libc::setsockopt(tcp, libc::IPPROTO_TCP, libc::TCP_ULP, c"tls".as_ptr().cast(), 3) != -1 || errno_now() != libc::EPERM {
