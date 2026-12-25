@@ -1,5 +1,7 @@
-// The battery, straight from sysfs (/sys/class/power_supply): no UPower. Plugging in or out and
-// charge state changes arrive as kernel uevents on a netlink socket in the poll loop; the level
+// The battery, straight from sysfs (/sys/class/power_supply): no UPower. Plugged in or not is the
+// charger's own `online`, right at its uevent: the battery's status can trail it by many seconds.
+// Plugging in or out and charge state changes arrive as kernel uevents on a netlink socket in the
+// poll loop; the level
 // itself has no event on most firmware, so while discharging it is read again on a timer that
 // shortens as the next warning level nears (at the fastest drain seen); on a charger every
 // MIN_WAIT_S for SETTLE_S after a status change, then about once per percent while Charging (at
@@ -40,15 +42,17 @@ pub struct Battery {
     /// the kernel's status: Charging, Discharging, Not charging, Full or Unknown
     pub status: String,
     pub present: bool,
+    /// a charger is connected, whatever the battery's status still says
+    pub plugged: bool,
 }
 
 impl Battery {
     pub fn charging(&self) -> bool {
         self.status == "Charging"
     }
-    /// running on battery: not charging, full or held by a charge limit
+    /// no charger connected
     pub fn on_battery(&self) -> bool {
-        self.present && self.status == "Discharging"
+        self.present && !self.plugged
     }
 }
 
@@ -80,6 +84,13 @@ fn read(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
+/// Whether a charger is connected, from each one's (is Mains, online): any online says yes, and all
+/// offline says no if one is Mains. Else (USB ports alone may not cover a barrel plug, or no charger
+/// is listed at all) the battery's status decides.
+fn is_plugged(chargers: &[(bool, bool)], status: &str) -> bool {
+    chargers.iter().any(|c| c.1) || (!chargers.iter().any(|c| c.0) && status != "Discharging")
+}
+
 /// Every battery (type Battery, present, with a scope other than Device: not a mouse or a headset),
 /// combined: the level weighted by each one's full charge, Charging or Discharging if any one is.
 /// None: the machine has none, not even one absent or unreadable right now.
@@ -87,10 +98,19 @@ fn sample() -> Option<Battery> {
     let mut b = Battery::default();
     let (mut sum, mut weight) = (0.0, 0.0);
     let mut statuses = vec![];
+    let mut chargers = vec![];
     let mut any = false;
     for e in std::fs::read_dir(SYS).into_iter().flatten().flatten() {
         let dir = e.path().to_string_lossy().into_owned();
-        if read(&format!("{dir}/type")).as_deref() != Some("Battery") || read(&format!("{dir}/scope")).as_deref() == Some("Device") {
+        if read(&format!("{dir}/scope")).as_deref() == Some("Device") {
+            continue;
+        }
+        let kind = read(&format!("{dir}/type"));
+        if kind.as_deref() != Some("Battery") {
+            // online: 1 at a fixed voltage, 2 at a programmable one
+            if let Some(online) = read(&format!("{dir}/online")) {
+                chargers.push((kind.as_deref() == Some("Mains"), online != "0"));
+            }
             continue;
         }
         any = true;
@@ -108,6 +128,7 @@ fn sample() -> Option<Battery> {
         b.present = true;
         b.percentage = sum / weight / 100.0;
         b.status = ["Charging", "Discharging", "Not charging", "Full"].iter().find(|s| statuses.iter().any(|x| x == *s)).map_or("Unknown", |s| s).to_string();
+        b.plugged = is_plugged(&chargers, &b.status);
     }
     any.then_some(b)
 }
@@ -148,21 +169,25 @@ fn apply(found: Option<Battery>) {
         changed
     });
     let pct = (b.percentage * 100.0).round() as u8;
-    if !b.on_battery() {
+    // a charger too weak for the load: still draining once settled, so the warnings stay
+    let settled = if b.on_battery() { 0.0 } else { settled_for(&b.status) };
+    let draining = b.on_battery() || (b.status == "Discharging" && settled >= SETTLE_S);
+    if !draining {
         plugged_in();
         // read again soon for a while after a status change: on plug-in the battery often reads Not
         // charging or Unknown first and turns Charging with no uevent of its own, which once left
         // the bar on the old level for good; then only as often as the level moves
         // (no battery at all, a desktop: one showing up is a uevent)
-        let settled = settled_for(&b.status);
         if b.charging() {
             track(&LAST_RISE, &RISE_S, pct, true);
         }
         schedule((!none).then(|| charger_wait(&b.status, settled, RISE_S.with(Cell::get))));
         return;
     }
-    // on battery: the charger's status and rise start over at the next plug-in
-    STATUS.with(|s| s.borrow_mut().take());
+    // the charger's status and rise start over at the next plug-in
+    if b.on_battery() {
+        STATUS.with(|s| s.borrow_mut().take());
+    }
     LAST_RISE.with(|l| l.set(None));
     RISE_S.with(|r| r.set(FAST_DRAIN_S));
     track(&LAST_DROP, &DRAIN_S, pct, false);
@@ -325,6 +350,21 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_charger_decides_before_the_battery_does() {
+        // the battery's status still trails: plugged in, unplugged
+        assert!(is_plugged(&[(true, true), (false, false)], "Discharging"));
+        assert!(!is_plugged(&[(true, false), (false, false)], "Charging"));
+        // charging over USB-C
+        assert!(is_plugged(&[(true, false), (false, true)], "Discharging"));
+        // no Mains listed: the status decides
+        for chargers in [&[][..], &[(false, false)][..]] {
+            assert!(is_plugged(chargers, "Charging"));
+            assert!(is_plugged(chargers, "Not charging"));
+            assert!(!is_plugged(chargers, "Discharging"));
+        }
+    }
 
     #[test]
     fn charger_reads_soon_only_while_settling() {

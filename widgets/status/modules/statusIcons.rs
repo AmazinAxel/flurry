@@ -22,7 +22,7 @@ fn img(base: &Style, name: &'static str) -> Node {
     Node::icon(s, name, ICON)
 }
 
-/// Battery percentage, or the full icon from 99%; hidden without a battery.
+/// Battery percentage (green while plugged in), or the full icon from 99%; hidden without a battery.
 pub fn battery_percent(base: &Style) -> Node {
     let b = battery().peek();
     let has = b.present;
@@ -34,7 +34,7 @@ pub fn battery_percent(base: &Style) -> Node {
     pct_style.font.family = IOSEVKA;
     pct_style.font.size = 24.0;
     pct_style.font.weight = 700;
-    pct_style.color = if b.charging() { green() } else { alpha(blue1(), 0.9) };
+    pct_style.color = if b.plugged { green() } else { alpha(blue1(), 0.9) };
     // in an icon-sized slot, so 1 or 2 digits take the full icon's place in the column
     let label = Node::label(pct_style, pct.to_string()).align(Align::Center, Align::Center).expand(true, false);
     Node::hbox(base.inherit(), 0.0, vec![label]).size(ICON, ICON).show(has)
