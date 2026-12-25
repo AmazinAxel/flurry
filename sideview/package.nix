@@ -152,6 +152,12 @@ launcher = writeShellScript "flurry-sideview" ''
     /sys/devices/virtual/drm /sys/devices/pci*; do
     [ -e "$p" ] && sys+=(--ro-bind "$p" "$p")
   done
+  # the GPUs' render nodes, all that Mesa opens; whoever opens a primary one (card*) while the
+  # compositor lets go of it could take over the screen
+  gpu=()
+  for d in /dev/dri/renderD*; do
+    [ -e "$d" ] && gpu+=(--dev-bind "$d" "$d")
+  done
   # an empty environment but for these (no tokens, sockets or agents of the session leak in);
   # the GPU stack finds its drivers through /run/opengl-driver
   env=()
@@ -171,7 +177,7 @@ launcher = writeShellScript "flurry-sideview" ''
     "''${sys[@]}" \
     --proc /proc \
     --dev /dev \
-    --dev-bind-try /dev/dri /dev/dri \
+    "''${gpu[@]}" \
     --dev-bind-try /dev/nvidiactl /dev/nvidiactl \
     --dev-bind-try /dev/nvidia0 /dev/nvidia0 \
     --dev-bind-try /dev/nvidia-modeset /dev/nvidia-modeset \
