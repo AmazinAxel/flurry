@@ -34,6 +34,7 @@ const OFF_ARCH: u32 = 4;
 const OFF_ARG0: u32 = 16;
 const OFF_ARG1: u32 = 24;
 const OFF_ARG2: u32 = 32;
+const OFF_ARG3: u32 = 40;
 
 /// Newer than libc's list; the same number on every architecture.
 const SYS_OPEN_TREE_ATTR: libc::c_long = 467;
@@ -197,6 +198,16 @@ pub fn program(profile: Profile) -> Vec<libc::sock_filter> {
         ins(LD_W_ABS, 0, 0, OFF_ARG0),
         ins(JEQ_K, 1, 0, libc::AF_UNIX as u32),
         ins(RET_K, 0, 0, errno(libc::EAFNOSUPPORT)),
+        ins(RET_K, 0, 0, RET_ALLOW),
+        // send: no out-of-band byte. Nothing here uses it, and on local sockets it was a way out of browser sandboxes
+        ins(JEQ_K, 0, 2, libc::SYS_sendmsg as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG2),
+        ins(JSET_K, 4, 5, libc::MSG_OOB as u32),
+        ins(JEQ_K, 1, 0, libc::SYS_sendto as u32),
+        ins(JEQ_K, 0, 4, libc::SYS_sendmmsg as u32),
+        ins(LD_W_ABS, 0, 0, OFF_ARG3),
+        ins(JSET_K, 0, 1, libc::MSG_OOB as u32),
+        ins(RET_K, 0, 0, errno(libc::EOPNOTSUPP)),
         ins(RET_K, 0, 0, RET_ALLOW),
         ins(JEQ_K, 0, 4, libc::SYS_clone as u32),
         ins(LD_W_ABS, 0, 0, OFF_ARG0),
@@ -368,6 +379,22 @@ mod tests {
             let mut pair = [0; 2];
             if libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) != 0 {
                 return 11;
+            }
+            if libc::send(pair[0], c"x".as_ptr().cast(), 1, libc::MSG_NOSIGNAL) != 1 {
+                return 18;
+            }
+            let mut msg: libc::mmsghdr = std::mem::zeroed();
+            for sent in [
+                libc::send(pair[0], c"x".as_ptr().cast(), 1, libc::MSG_OOB) as i32,
+                libc::sendmsg(pair[0], &msg.msg_hdr, libc::MSG_OOB) as i32,
+                libc::sendmmsg(pair[0], &mut msg, 1, libc::MSG_OOB as _),
+            ] {
+                if sent != -1 || errno_now() != libc::EOPNOTSUPP {
+                    return 19;
+                }
+            }
+            if libc::sendmsg(pair[0], &msg.msg_hdr, 0) != 0 || libc::sendmmsg(pair[0], &mut msg, 1, 0) != 1 {
+                return 20;
             }
             for family in [libc::AF_VSOCK, libc::AF_TIPC] {
                 if libc::socketpair(family, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()) != -1 || errno_now() != libc::EAFNOSUPPORT {
