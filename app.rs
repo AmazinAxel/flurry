@@ -16,7 +16,7 @@ use widgets::{clipboard, focus, lockscreen::lockscreen, notifications::notificat
 /// Requests from sway keybinds (`nop flurry <cmd> [arg]`).
 fn request(cmd: &str, arg: Option<&str>) {
     // locked: nothing may open behind (or over) the lock screen
-    if (lockscreen::locked().peek() || ui::wayland::is_locking()) && !matches!(cmd, "lock" | "media" | "mpris" | "brightness" | "volume" | "dim") {
+    if (lockscreen::locked().peek() || ui::wayland::is_locking()) && !matches!(cmd, "lock" | "media" | "mpris" | "brightness" | "volume") {
         return;
     }
     match cmd {
@@ -64,7 +64,6 @@ fn request(cmd: &str, arg: Option<&str>) {
                 widgets::osd::osd::show_volume();
             }
         }
-        "dim" => lib::colorScheme::toggle_dim(),
         "theme" => lib::colorScheme::toggle_theme(),
         "screenshot" => widgets::screenshot::screenshot(false),
         "colorPicker" => widgets::screenshot::screenshot(true),

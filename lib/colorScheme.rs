@@ -65,9 +65,15 @@ fn apply_dim() {
     bus.send(m);
 }
 
-/// Toggles a 40% dim (wl-gammarelay's Brightness) on and off.
-pub fn toggle_dim() {
-    DIMMED.set(!DIMMED.get());
+pub fn dimmed() -> bool {
+    DIMMED.get()
+}
+
+/// The night dim, below the lowest backlight level: wl-gammarelay's Brightness at 40%.
+pub fn set_dim(on: bool) {
+    if DIMMED.replace(on) == on {
+        return;
+    }
     apply_dim();
 }
 

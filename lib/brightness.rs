@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
+use crate::lib::colorScheme::{dimmed, set_dim};
 use crate::ui::runtime;
 use crate::ui::state::global_state;
 
@@ -48,9 +49,11 @@ global_state! {
     pub fn brightness() -> f64 = read(&path()) as f64 / max().max(1) as f64;
 }
 
-/// Leveled like `Sink::volume_icon`: the core, then the straight rays, then all of them.
+/// Leveled like `Sink::volume_icon`: nothing lit (night dim), the core, then the straight rays, then all of them.
 pub fn icon(level: f64) -> &'static str {
-    if level <= 0.33 {
+    if dimmed() {
+        "brightness-dim"
+    } else if level <= 0.33 {
         "brightness-low"
     } else if level <= 0.66 {
         "brightness-medium"
@@ -91,15 +94,19 @@ fn show(v: u32) {
     if brightness().peek() == v { brightness().notify() } else { brightness().set(v) }
 }
 
-/// Brightness keys: 15% up or down from the level shown. Presses during a write add up and go out
-/// as one when it ends.
+/// Brightness keys: 15% up or down from the level shown, with the night dim as one more level below
+/// 0 (the only one without a backlight). Presses during a write add up and go out as one when it ends.
 pub fn step(up: bool) {
     let max = max();
+    // the level shown is the one requested: amdgpu's actual floor sits a few % above a request of 0
+    let req = (brightness().peek() * max as f64).round() as u32;
+    if (up && dimmed()) || (!up && req == 0) {
+        set_dim(!up);
+        return show(req);
+    }
     if max == 0 {
         return;
     }
-    // the level shown is the one requested: amdgpu's actual floor sits a few % above a request of 0
-    let req = (brightness().peek() * max as f64).round() as u32;
     let v = next(req, max, up);
     show(v);
     if v != req {

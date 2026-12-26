@@ -115,7 +115,7 @@ All formulas give the exact outline; export as filled polygons (section 9).
     parts are the same shape at opacity 0.35. Light from the source outward:
     - Wi-Fi: 0 all dim; 1 dot; 2 dot + band 1; 3 all lit; connecting = dot and band 2 lit, band 1 dim
     - volume: low speaker only; medium + wave 1; high + wave 2; muted = speaker + X, no waves
-    - brightness: low core only; medium core + 4 straight rays; high all 8 rays
+    - brightness: dim (night dim, below the lowest level) nothing lit; low core only; medium core + 4 straight rays; high all 8 rays
     - thresholds (flurry's): volume muted at 0 or mute, low up to 33%, medium up to 66%, high above
       (flurry never sets it past 100%); brightness low up to 33%, medium up to 66%, high above; Wi-Fi 0
       to 3 from the network's signal level
@@ -136,7 +136,7 @@ All formulas give the exact outline; export as filled polygons (section 9).
 32. Connected / active badge: diamond dots exactly 2 from the glyph (bluetooth-on).
 33. Variants reuse the base parts unchanged. NEVER redraw or resize a part between variants.
 34. Names: `thing`, `thing-level` (`wifi-0`..`wifi-3`, `volume-low|medium|high`,
-    `brightness-low|medium|high`), `thing-off`, `thing-muted`, `thing-on`, `thing-connecting`.
+    `brightness-dim|low|medium|high`), `thing-off`, `thing-muted`, `thing-on`, `thing-connecting`.
 
 ## 8. Reference catalog (the existing icons, exact)
 

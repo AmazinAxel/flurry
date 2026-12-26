@@ -187,7 +187,7 @@ const OCTAGON: Part = Pf(&[
     (1.0, 8.0 - OCT_C),
 ]);
 
-const ICON_COUNT: usize = 34;
+const ICON_COUNT: usize = 35;
 /// Sorted by name: looked up with a binary search.
 static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // solid: a level block inside the 2 thick frame would leave only 1 unit gaps
@@ -197,6 +197,7 @@ static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     ("bell-off", &[lit(&[BELL[0], BELL[1], BELL[2], SLASH_GAP]), SLASH]),
     ("bluetooth", &[lit(&RUNE)]),
     ("bluetooth-on", &[lit(&[RUNE[0], RUNE[1], RUNE[2], RUNE[3], BT_DOTS[0], BT_DOTS[1]])]),
+    ("brightness-dim", &[dim(&[SUN, RAYS[0], RAYS[1], RAYS[2], RAYS[3], RAYS[4], RAYS[5], RAYS[6], RAYS[7]])]),
     ("brightness-high", &[lit(&[SUN, RAYS[0], RAYS[1], RAYS[2], RAYS[3], RAYS[4], RAYS[5], RAYS[6], RAYS[7]])]),
     ("brightness-low", &[lit(&[SUN]), dim(&RAYS)]),
     ("brightness-medium", &[lit(&[SUN, RAYS[0], RAYS[1], RAYS[2], RAYS[3]]), dim(&[RAYS[4], RAYS[5], RAYS[6], RAYS[7]])]),
