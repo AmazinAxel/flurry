@@ -254,6 +254,9 @@ Example (lock):
   (still no curves), fractional vertices, ears under 2 tall, diamond eyes, no smile slit. Fewest
   segments that keep the silhouette; 14 wide, centered. Brand marks follow the brand, not rules 3,
   6-9, 17, 19 and 23.
+- bolt (the assistant's fast mode, `sideview/claude/index.html`, not in `ui/icons.rs`): (10,1) (3,9) (7,9)
+  (6,15) (13,7) (9,7). Its slopes and tips are not 45° and its ink is 42: strict 45° bolts do not read
+  at 32 px. Exempt from rules 17 and 19 and the ink floor only.
 
 ## 12. Verification (required for every icon, with numbers)
 
