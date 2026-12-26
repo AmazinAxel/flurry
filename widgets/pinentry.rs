@@ -47,13 +47,16 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// What the dialog shows of gpg's description: the quoted key owner, else its first line.
+/// What the dialog shows of gpg's description: the quoted key owner's name, else its first line.
 fn summary(desc: &str) -> String {
     let d = unescape(desc);
     if let Some((_, rest)) = d.split_once('"')
         && let Some((who, _)) = rest.split_once('"')
     {
-        return who.trim().to_string();
+        let who = who.trim();
+        // the name without its `<email>`, unless the email is all there is
+        let name = who.strip_suffix('>').and_then(|w| w.rsplit_once('<')).map_or(who, |(n, _)| n.trim());
+        return if name.is_empty() { who } else { name }.to_string();
     }
     d.lines().next().unwrap_or("").trim().trim_end_matches(':').to_string()
 }
@@ -452,7 +455,9 @@ mod tests {
     #[test]
     fn summary_picks_the_key_owner() {
         let d = "Please enter the passphrase to unlock the OpenPGP secret key:%0A%22Jane <j@x.org>%22%0A4096-bit RSA key";
-        assert_eq!(summary(d), "Jane <j@x.org>");
+        assert_eq!(summary(d), "Jane");
+        assert_eq!(summary("Key:%0A%22Jane (Work) <j@x.org>%22"), "Jane (Work)");
+        assert_eq!(summary("Key:%0A%22<j@x.org>%22"), "<j@x.org>");
         assert_eq!(summary("Unlock the store:%0Amore"), "Unlock the store");
     }
 
