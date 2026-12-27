@@ -196,10 +196,11 @@ R(x, y, w, h) = filled rectangle, H(x, y, w, h) = cutout, polygons are vertex li
   "!" matches battery-warning's, and a 14x14 octagon can't lose more without breaking rule 24.
 - person: R(5,1,6,6), polygon (2,15) (2,11) (4,9) (12,9) (14,11) (14,15)
 - link (wide, 14x10): C (1,3) (7,3) (7,5) (3,5) (3,11) (7,11) (7,13) (1,13), its mirror about x 8, R(5,7,6,2)
+- copy (14x14): R(1,1,8,2) R(1,1,2,8) R(5,5,10,10) (a sheet over the corner of another; 10 long arms would be over the ink limit)
 - trash (amazinaxel.com): R(5,1,6,2) R(1,3,14,2), polygon (3,7) (5,7) (5,13) (11,13) (11,7) (13,7) (13,15) (3,15)
 
 Ink coverage (filled area in square units; `cargo test sizes -- --nocapture` prints it) runs from 60
-to 132. Solid objects: warning 146, phone 132, battery-full 128, vpn 121, lock 120, battery-warning 116,
+to 132. Solid objects: warning 146, phone 132, battery-full 128, copy 128, vpn 121, lock 120, battery-warning 116,
 keyboard 116, pause 112, mouse 110, person 104,
 speaker 104, headphones 104, wired 104. Glyphs and shaped objects: trash 84, link 84, volume 66 to 82, mic 84, mic-off
 78, bluetooth 73 (on: 82), play 70.5, refresh 67, bell-off 66, brightness 62 to 64, Wi-Fi 60 to 61.

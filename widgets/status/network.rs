@@ -10,8 +10,8 @@ use crate::lib::deviceMenu::{DeviceMenu, FocusMemory, Trailing, aside_row, devic
 use crate::lib::iwd::{self, DEVICE, KNOWN_NETWORK, NETWORK, STATION};
 use crate::lib::menuState::{current, focus_menu};
 use crate::lib::menuWindow::watch_in;
+use crate::lib::privacy::{Kind, capture, streaming};
 use crate::lib::searchDialog::plain_entry;
-use crate::lib::streamingMode::streaming_mode;
 use crate::lib::style::{SPACE_L, SPACE_S};
 use crate::lib::vpn;
 use crate::lib::wired::{self, WIRED_ICON};
@@ -178,9 +178,9 @@ async fn set_power(on: Option<bool>) {
     }
 }
 
-/// The menu has nothing to act on: a wired link carries the traffic, or streaming mode hides it.
+/// The menu has nothing to act on: a wired link carries the traffic, or streaming hides it.
 fn inert() -> bool {
-    streaming_mode().peek() || wired::online().peek()
+    streaming().peek() || wired::online().peek()
 }
 
 /// q: Wi-Fi on or off.
@@ -284,15 +284,16 @@ pub fn start() {
 }
 
 pub fn menu(base: &Style, focus: Option<&str>) -> Node {
-    // a wired link carries the traffic: only that is shown, streaming mode or not
+    // a wired link carries the traffic: only that is shown, streaming or not
     if wired::online().peek() {
         // the tunnel still runs over it: shown below while up
         let wired = Node::icon(base.inherit(), WIRED_ICON, 48.0).align(Align::Center, Align::Center);
         let tunnel = Node::icon(base.inherit(), "vpn", 48.0).align(Align::Center, Align::Center).show(vpn::on().peek());
         return Node::vbox(base.inherit(), SPACE_L, vec![wired, tunnel]).expand(true, false);
     }
-    if streaming_mode().peek() {
-        return Node::icon(base.inherit(), "bell-off", 48.0).align(Align::Center, Align::Center).expand(true, false);
+    if streaming().peek() {
+        let kind = capture().peek().unwrap_or(Kind::Screen);
+        return super::privacy::mark(base, kind, 48.0).align(Align::Center, Align::Center).expand(true, false);
     }
     let on = iwd::powered().peek();
     let (conn, joining) = (connected().peek(), connecting().peek());

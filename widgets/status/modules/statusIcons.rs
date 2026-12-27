@@ -1,6 +1,7 @@
 use crate::lib::battery::battery;
 use crate::lib::bluetooth::bt;
-use crate::lib::streamingMode::streaming_mode;
+use crate::lib::privacy::{Kind, capture};
+use crate::lib::silentMode::silent_mode;
 use crate::lib::style::*;
 use crate::lib::{iwd, wired};
 use crate::ui::node::{Align, Node, Style, alpha};
@@ -13,7 +14,7 @@ fn icon_for(state: &str) -> &'static str {
     }
 }
 
-/// Side of every status slot: icons, the battery number, the recording square's box.
+/// Side of every status slot: icons, the battery number.
 const ICON: f32 = 36.0;
 
 fn img(base: &Style, name: &'static str) -> Node {
@@ -40,32 +41,26 @@ pub fn battery_percent(base: &Style) -> Node {
     Node::hbox(base.inherit(), 0.0, vec![label]).size(ICON, ICON).show(has)
 }
 
-/// The privacy indicator's icon (`lib/privacy.rs`), red; hidden while nothing captures.
+/// The privacy indicator's mark (`lib/privacy.rs`), red; hidden while nothing captures. One slot, whatever
+/// captures: the column holds five at most.
 fn privacy(base: &Style) -> Node {
-    let Some((kind, _)) = crate::lib::privacy::summary() else { return Node::hbox(base.inherit(), 0.0, vec![]).show(false) };
     let mut s = base.inherit();
     s.color = red();
-    Node::icon(s, crate::widgets::status::privacy::icon(kind), ICON)
+    let kind = capture().peek();
+    crate::widgets::status::privacy::mark(&s, kind.unwrap_or(Kind::Audio), ICON).show(kind.is_some())
 }
 
 pub fn status(base: &Style) -> Node {
-    // recording: a plain red square in an icon-sized slot
-    let mut rec = base.inherit();
-    rec.background = Some(red());
-    let rec = Node::hbox(rec, 0.0, vec![]).size(18.0, 18.0).align(Align::Center, Align::Center).expand(true, false);
-
     // one evenly spaced column, centered on the row whatever is shown
     Node::vbox(
         base.inherit(),
         SPACE_M,
         vec![
-            Node::hbox(base.inherit(), 0.0, vec![rec]).size(ICON, ICON).show(crate::widgets::record::service::is_rec().peek()),
             battery_percent(base),
             // a wired link carries the traffic over Wi-Fi
             img(base, if wired::online().peek() { wired::WIRED_ICON } else { iwd::state().with(|s| icon_for(s)) }),
             img(base, "bluetooth-on").show(bt().with(|b| b.powered())),
-            img(base, "bell-off").show(streaming_mode().peek()),
-            // another program records: red, like the recording square
+            img(base, "bell-off").show(silent_mode().peek()),
             privacy(base),
         ],
     )

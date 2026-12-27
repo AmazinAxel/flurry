@@ -36,7 +36,7 @@ pub mod addr;
 #[path = "../sideview/src/seccomp.rs"]
 #[allow(dead_code)] // its Claude Code profile is the helper's
 pub mod seccomp;
-pub mod streamingMode;
+pub mod silentMode;
 pub mod style;
 pub mod sway;
 pub mod time;

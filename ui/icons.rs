@@ -187,7 +187,7 @@ const OCTAGON: Part = Pf(&[
     (1.0, 8.0 - OCT_C),
 ]);
 
-const ICON_COUNT: usize = 35;
+const ICON_COUNT: usize = 36;
 /// Sorted by name: looked up with a binary search.
 static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // solid: a level block inside the 2 thick frame would leave only 1 unit gaps
@@ -201,6 +201,8 @@ static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     ("brightness-high", &[lit(&[SUN, RAYS[0], RAYS[1], RAYS[2], RAYS[3], RAYS[4], RAYS[5], RAYS[6], RAYS[7]])]),
     ("brightness-low", &[lit(&[SUN]), dim(&RAYS)]),
     ("brightness-medium", &[lit(&[SUN, RAYS[0], RAYS[1], RAYS[2], RAYS[3]]), dim(&[RAYS[4], RAYS[5], RAYS[6], RAYS[7]])]),
+    // 14x14: a solid 10x10 sheet, 2 in front of the corner of the one behind it (8 long arms: 10 would be too heavy)
+    ("copy", &[lit(&[R(1, 1, 8, 2), R(1, 1, 2, 8), R(5, 5, 10, 10)])]),
     // one band, 2 thick, square outside, widening inward along a 45deg step into flat 4 wide cups
     ("headphones", &[lit(&[P(&[(1, 15), (1, 1), (15, 1), (15, 15), (11, 15), (11, 9), (13, 7), (13, 3), (3, 3), (3, 7), (5, 9), (5, 15)])])]),
     // 14x10, like the upright objects turned: three 2x2 keys over a 6 wide space bar, 2 from each other and the frame

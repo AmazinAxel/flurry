@@ -4,7 +4,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use crate::lib::notifd::{self, Notification};
-use crate::lib::streamingMode::streaming_mode;
+use crate::lib::privacy::streaming;
+use crate::lib::silentMode::silent_mode;
 use crate::lib::style::*;
 use crate::lib::sway;
 use crate::ui::node::{Align, Node, Sides, Style};
@@ -37,12 +38,12 @@ fn filtered(n: &Notification) -> bool {
     crate::settings::NOTIFICATION_FILTERS.iter().any(|f| n.body.starts_with(f))
 }
 
-/// Hidden while streaming or focusing; flurry's own and critical ones still show.
+/// Hidden while silent, streaming or focusing; flurry's own and critical ones still show.
 fn hidden(n: &Notification) -> bool {
-    !n.local && !n.critical && (streaming_mode().peek() || focus())
+    !n.local && !n.critical && (silent_mode().peek() || streaming().peek() || focus())
 }
 
-/// One arriving while hidden (streaming, focusing) is kept by notifd and shows once that ends.
+/// One arriving while hidden (silent, streaming, focusing) is kept by notifd and shows once that ends.
 fn refresh() {
     let list = notifd::newest(|n| !hidden(n), MAX_SHOWN);
     let any = !list.is_empty();
@@ -200,7 +201,8 @@ pub fn notifications() {
             refresh();
         }
     });
-    streaming_mode().subscribe(refresh);
+    silent_mode().subscribe(refresh);
+    streaming().subscribe(refresh);
     focus_text().subscribe(refresh);
 }
 

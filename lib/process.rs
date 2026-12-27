@@ -228,6 +228,7 @@ pub async fn status(argv: &[&str]) -> Option<i32> {
 
 /// A running process with line-streamed output.
 pub struct Proc {
+    pid: u32,
     pidfd: Rc<OwnedFd>,
     exited: Rc<Cell<bool>>,
 }
@@ -238,6 +239,11 @@ impl Proc {
         if !self.exited.get() {
             kill(&self.pidfd, sig);
         }
+    }
+
+    /// None once it exited: the number may be reused.
+    pub fn pid(&self) -> Option<u32> {
+        (!self.exited.get()).then_some(self.pid)
     }
 
     /// True from just before its exit callback runs.
@@ -288,6 +294,7 @@ pub fn spawn_lines(argv: &[&str], stdout: impl Fn(&str) + 'static, stderr: impl 
         });
     }
     let (mut child, pidfd) = spawn(&mut c)?;
+    let pid = child.id();
     let pidfd = Rc::new(pidfd);
     let pipes = vec![pipe(child.stdout.take()?.into(), lines(stdout)), pipe(child.stderr.take()?.into(), lines(stderr))];
     let exited = Rc::new(Cell::new(false));
@@ -296,7 +303,7 @@ pub fn spawn_lines(argv: &[&str], stdout: impl Fn(&str) + 'static, stderr: impl 
         e.set(true);
         exit(code);
     });
-    Some(Proc { pidfd, exited })
+    Some(Proc { pid, pidfd, exited })
 }
 
 #[cfg(test)]

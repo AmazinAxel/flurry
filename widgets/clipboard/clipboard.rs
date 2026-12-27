@@ -12,8 +12,8 @@ use crate::lib::apps::launch;
 use crate::lib::backgroundSection::background_section;
 use crate::lib::clipboard::{Entry, copy_entry, entry_file};
 use crate::lib::inputControl::{EntryBinding, Opts, input_control};
+use crate::lib::privacy::streaming;
 use crate::lib::searchDialog::search_entry;
-use crate::lib::streamingMode::streaming_mode;
 use crate::lib::style::*;
 use crate::ui::entry;
 use crate::ui::node::{Align, Kind, Node, Sides, Style, rgba};
@@ -313,7 +313,7 @@ fn request_thumb(item: &Item) {
 /// memory across shows; older ones show their description. Thumbnails made at another output
 /// scale (e.g. before the outputs were known) are made again.
 fn request_thumbs() {
-    if streaming_mode().peek() {
+    if streaming().peek() {
         return;
     }
     let k = device_scale();
@@ -341,7 +341,7 @@ fn describe(item: &Item) -> String {
 }
 
 fn item_node(base: &Style, item: &Item, row: &Style) -> Node {
-    if streaming_mode().peek() {
+    if streaming().peek() {
         return Node::label(row.inherit(), describe(item)).xalign(0.0).wrap(1.0);
     }
     if item.image || item.video {
@@ -650,8 +650,8 @@ pub fn clipboard() {
             entries: vec![EntryBinding { id: "entry", entry: e, on_activate: None, on_key: None }],
         },
     );
-    w.watch(&streaming_mode());
-    streaming_mode().subscribe(|| {
+    w.watch(&streaming());
+    streaming().subscribe(|| {
         request_thumbs(); // rows themselves just redraw (watched above): no refetch gap
     });
     // rows (and thumbnails) follow the history as copies land, so a show only draws

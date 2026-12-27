@@ -35,6 +35,11 @@ fn audio_sources() -> &'static str {
     if rec_mic().peek() { "default_output|default_input" } else { "default_output" }
 }
 
+/// Whether `pid` is the clipper or the manual recorder.
+pub fn is_recorder(pid: u32) -> bool {
+    [&CLIPPER, &REC].iter().any(|r| r.with(|r| r.borrow().as_ref().is_some_and(|(p, _)| p.pid() == Some(pid))))
+}
+
 fn locked() -> bool {
     crate::widgets::lockscreen::lockscreen::locked().peek()
 }
@@ -91,6 +96,7 @@ pub fn start() {
     crate::widgets::lockscreen::lockscreen::locked().subscribe(|| sync_clipper(false));
     rec_mic().subscribe(|| sync_clipper(true));
     is_rec().subscribe(|| crate::lib::audio::blink_mute_led(is_rec().peek()));
+    is_rec().subscribe(crate::lib::privacy::publish);
     // an output change can take the clipper's output away (or bring the first one)
     sway::subscribe(&["output"], |_| {
         sway::outputs(|outs| {

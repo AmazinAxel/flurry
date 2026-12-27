@@ -18,10 +18,9 @@ key 'Write docs'; shot focusMenu-typed
 key -k Return; shot focusTask
 
 req toggleStatus; shot status
-req toggleStreamingMode; shot status-streaming
-req toggleWifi; shot wifi-streaming
+req toggleSilentMode; shot status-silent
 req closeMenu; req toggleStatus
-req toggleStreamingMode
+req toggleSilentMode
 req closeMenu
 
 swaymsg workspace 2 >/dev/null; shot workspaces 0.15

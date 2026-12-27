@@ -93,7 +93,7 @@ pub fn menu_window() -> Rc<Win> {
     watch_in(&w, &crate::lib::audio::speakers(), STATUS);
     watch_in(&w, &crate::lib::audio::default_name(), STATUS);
     watch_in(&w, &crate::lib::brightness::brightness(), STATUS);
-    watch_in(&w, &crate::lib::privacy::captures(), STATUS);
+    watch_in(&w, &crate::lib::privacy::capture(), &["status", "wifi"]);
     watch_in(&w, &crate::widgets::status::quicksettings::sound::selected(), STATUS);
     watch_in(&w, &crate::lib::bluetooth::bt(), &["status", "bluetooth"]);
     watch_in(&w, &bluetooth::order(), &["bluetooth"]);
@@ -105,11 +105,10 @@ pub fn menu_window() -> Rc<Win> {
     watch_in(&w, &mediaPlayer::volume(), STATUS);
     watch_in(&w, &mpris::volume(), STATUS);
     watch_in(&w, &crate::lib::battery::battery(), STATUS);
-    watch_in(&w, &crate::lib::streamingMode::streaming_mode(), &["status", "wifi"]);
+    watch_in(&w, &crate::lib::silentMode::silent_mode(), STATUS);
     watch_in(&w, &crate::lib::iwd::state(), STATUS);
     watch_in(&w, &crate::lib::wired::online(), STATUS);
     watch_in(&w, &crate::widgets::status::modules::mpris::track(), STATUS);
-    watch_in(&w, &crate::widgets::record::service::is_rec(), STATUS);
     network::watch(&w);
 
     let ww = Rc::downgrade(&w);

@@ -9,7 +9,7 @@ mod widgets;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 
-use lib::{mediaPlayer, menuState, streamingMode::streaming_mode, xdg};
+use lib::{mediaPlayer, menuState, silentMode::silent_mode, xdg};
 use ui::{runtime, window};
 use widgets::{clipboard, focus, lockscreen::lockscreen, notifications::notifications as notifs, record::service, sideview, status};
 
@@ -84,7 +84,7 @@ fn request(cmd: &str, arg: Option<&str>) {
         "toggleBluetooth" => menuState::toggle_menu("bluetooth"),
         "toggleWifi" => menuState::toggle_menu("wifi"),
         "closeMenu" => menuState::close_menu(),
-        "toggleStreamingMode" => streaming_mode().set(!streaming_mode().peek()),
+        "toggleSilentMode" => silent_mode().set(!silent_mode().peek()),
         "toggleFocus" => focus::toggle_focus(),
         "cancelBreak" => focus::cancel_break(),
         _ => {}

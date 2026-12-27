@@ -208,7 +208,6 @@ fn mute_led() {
 
 /// Connects to PipeWire, or waits for its socket to appear and connects then.
 pub fn start() {
-    crate::lib::privacy::watch_cameras();
     speakers().subscribe(mute_led);
     default_name().subscribe(mute_led);
     connect_or_wait();
@@ -396,10 +395,10 @@ fn global(gid: u32, ty: &str, props: &Dict) {
     match ty.strip_prefix("PipeWire:Interface:") {
         Some("Node") if class == Some("Audio/Sink") => bind_node(gid, props),
         Some("Node") => {
-            if let Some((kind, app)) = crate::lib::privacy::classify(props) {
+            if let Some(kind) = crate::lib::privacy::classify(props) {
                 // its info events carry the state: running is capturing
                 if with(|p| bind(p, gid, "PipeWire:Interface:Node", Proxy::Stream(gid))).is_some() {
-                    crate::lib::privacy::added(gid, kind, app);
+                    crate::lib::privacy::added(gid, kind);
                 }
             }
         }
@@ -681,7 +680,7 @@ pub fn set_volume(sink: &Sink, volume: f64) {
 }
 
 /// Volume keys on the default speaker: `delta` steps (unmuting, clamped to 0-100%), or None toggles mute
-/// (muting drops volume to 0, unmuting raises it to 100%).
+/// (the volume is kept, so unmuting returns to it).
 /// False when nothing changed (no default, or already at the end).
 /// System volume key step; mpd volume keys (mediaPlayer::step_volume) use the same.
 pub const VOLUME_STEP: f64 = 0.05;
@@ -692,7 +691,6 @@ pub fn step_volume(delta: Option<f64>) -> bool {
     settled().set(true);
     let Some(d) = delta else {
         set_mute(&s, !s.mute);
-        set_volume(&s, if s.mute { 1.0 } else { 0.0 });
         return true;
     };
     let v = (s.volume + d).clamp(0.0, 1.0);
