@@ -14,7 +14,7 @@ use crate::lib::{audio, mediaPlayer};
 use crate::ui::node::{Node, Sides, Style};
 use crate::ui::state::State;
 use crate::ui::wayland::{Anchor, Keymode, PointerEvent};
-use crate::ui::window::{Spec, Win};
+use crate::ui::window::{Dir, Spec, Win};
 use crate::widgets::status::modules::mpris;
 use crate::widgets::status::quicksettings::quicksettings as qs;
 use crate::widgets::status::status::{MediaSource, media_source, quickstatus};
@@ -171,6 +171,20 @@ pub fn menu_window() -> Rc<Win> {
             return w.redraw();
         }
         if name == "bluetooth" && bluetooth::key(&focus, ev) {
+            return w.redraw();
+        }
+        // Shift+Up/Down (k/j): moves to the next output and toggles it, as the arrow then Shift+Enter would
+        let step = match ev.lower() {
+            Keysym::Up | Keysym::k => Some(Dir::Up),
+            Keysym::Down | Keysym::j => Some(Dir::Down),
+            _ => None,
+        };
+        if let Some(dir) = step.filter(|_| name == "status" && ev.shift && plain) {
+            w.wrap_focus(dir);
+            // a lone output has no neighbor to toggle
+            if let Some(id) = w.focused().filter(|id| *id != focus) {
+                qs::activate(&id, true);
+            }
             return w.redraw();
         }
         if matches!(ev.sym, Keysym::Return | Keysym::KP_Enter | Keysym::space) {
