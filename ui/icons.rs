@@ -187,7 +187,7 @@ const OCTAGON: Part = Pf(&[
     (1.0, 8.0 - OCT_C),
 ]);
 
-const ICON_COUNT: usize = 36;
+const ICON_COUNT: usize = 37;
 /// Sorted by name: looked up with a binary search.
 static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // solid: a level block inside the 2 thick frame would leave only 1 unit gaps
@@ -228,6 +228,8 @@ static ICONS: [(&str, &[Shape]); ICON_COUNT] = [
     // a 10x14 slab, as wide as the other upright objects, with a 4x2 earpiece cut out
     ("phone", &[lit(&[R(3, 1, 10, 14), H(6, 3, 4, 2)])]),
     ("play", &[lit(&[P(&[(4, 1), (14, 8), (4, 15)])])]),
+    // the record dot as a full 14x14 diamond
+    ("record", &[lit(&[P(&[(8, 1), (15, 8), (8, 15), (1, 8)])])]),
     ("refresh", &[lit(&REFRESH)]),
     // a 10x14 cabinet, walls 2: a 2x2 tweeter over a 6x6 woofer ring (2 thick, around a 2x2 cone), 2 apart
     ("speaker", &[lit(&[R(3, 1, 10, 14), H(7, 3, 2, 2), H(5, 7, 6, 6)]), lit(&[R(7, 9, 2, 2)])]),

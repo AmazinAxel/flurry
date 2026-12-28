@@ -15,17 +15,12 @@ thread_local! {
     static WIN: RefCell<Option<Rc<Win>>> = const { RefCell::new(None) };
 }
 
-/// The mark for a kind in `s`'s color, `size` big: an icon, or the recording square (as big as the 14 of 16 units icons draw in).
+/// The mark for a kind in `s`'s color, `size` big.
 pub fn mark(s: &Style, kind: Kind, size: f32) -> Node {
     let name = match kind {
         Kind::Audio => "mic",
         Kind::Screen => "copy",
-        Kind::Recording => {
-            let mut sq = s.inherit();
-            sq.background = Some(s.color);
-            let sq = Node::hbox(sq, 0.0, vec![]).size(size * 0.875, size * 0.875).align(Align::Center, Align::Center).expand(true, false);
-            return Node::hbox(s.inherit(), 0.0, vec![sq]).size(size, size);
-        }
+        Kind::Recording => "record",
     };
     Node::icon(s.inherit(), name, size)
 }

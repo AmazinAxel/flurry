@@ -74,7 +74,10 @@ fn reconcile_now() {
     }
     match audio::default_speaker() {
         Some(def) if !is_combined(&def) => selected().set(vec![def.name]),
-        // the combined sink is default with nothing linked to it: back to a real output
+        // the combined sink is default only because nothing else exists yet (login): WirePlumber moves on by
+        // priority once the real outputs show up, and choosing here would override that
+        Some(def) if !audio::is_configured(&def) => selected().set(vec![]),
+        // the combined sink was chosen, but with nothing linked to it: back to a real output
         Some(_) => {
             let all = speakers();
             let real = all.iter().find(|s| !is_combined(s) && !is_bluetooth(s)).or_else(|| all.iter().find(|s| !is_combined(s)));

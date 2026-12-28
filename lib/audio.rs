@@ -138,6 +138,11 @@ pub fn default_speaker() -> Option<Sink> {
     speakers().with(|l| l.iter().find(|s| s.name == name).cloned())
 }
 
+/// The user's choice, not just WirePlumber's fallback.
+pub fn is_configured(sink: &Sink) -> bool {
+    CONFIGURED.with(|c| c.borrow().as_deref() == Some(&*sink.name))
+}
+
 /// try_borrow: never held across event handling, but a nested call must not panic either
 fn with<R>(f: impl FnOnce(&mut Pw) -> R) -> Option<R> {
     PW.with(|p| p.try_borrow_mut().ok()?.as_mut().map(f))
@@ -157,7 +162,7 @@ fn update_sink(id: u32, f: impl FnOnce(&mut Sink)) {
 /// Called after the update that may settle has been notified: subscribers see it unsettled, so
 /// the OSD takes the restored default as its baseline instead of showing it as a switch.
 fn try_settle() {
-    if !settled().peek() && default_speaker().is_some_and(|s| s.known && CONFIGURED.with(|c| c.borrow().as_deref() == Some(&*s.name))) {
+    if !settled().peek() && default_speaker().is_some_and(|s| s.known && is_configured(&s)) {
         settled().set(true);
     }
 }

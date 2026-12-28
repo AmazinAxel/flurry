@@ -990,14 +990,14 @@ pub fn fill_rect(pm: &mut PixmapMut, r: Rect, c: Color, ts: Transform) {
         pm.fill_rect(r, &paint, ts, None);
         return;
     }
-    // axis-aligned, no antialiasing: the pixels whose centers fall inside, filled directly
+    // axis-aligned, no antialiasing, edges rounded half up as sway rounds its borders (a 5px gap is 7.5 at 1.5), filled directly
     // (tiny-skia's pipeline costs several times more per pixel for a flat color)
     let Some(d) = r.transform(ts) else { return };
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
-    let x0 = ((d.left() - 0.5).ceil() as i32).clamp(0, pw);
-    let x1 = ((d.right() - 0.5).ceil() as i32).clamp(x0, pw);
-    let y0 = ((d.top() - 0.5).ceil() as i32).clamp(0, ph);
-    let y1 = ((d.bottom() - 0.5).ceil() as i32).clamp(y0, ph);
+    let x0 = ((d.left() + 0.5).floor() as i32).clamp(0, pw);
+    let x1 = ((d.right() + 0.5).floor() as i32).clamp(x0, pw);
+    let y0 = ((d.top() + 0.5).floor() as i32).clamp(0, ph);
+    let y1 = ((d.bottom() + 0.5).floor() as i32).clamp(y0, ph);
     let p = c.premultiply().to_color_u8();
     let src = [p.red(), p.green(), p.blue(), p.alpha()];
     if src[3] == 0 {
@@ -1782,6 +1782,18 @@ mod tests {
             blit_layer(&mut got.as_mut(), &layer, x, y);
             assert!(want.data() == got.data(), "at {x},{y}");
         }
+    }
+
+    /// A 5px gap at scale 1.5 ends on the pixel sway's own border does (7.5 rounds up).
+    #[test]
+    fn half_pixel_edges_round_like_sway() {
+        use super::{Color, Rect, Transform, fill_rect};
+        let mut pm = Pixmap::new(75, 75).unwrap();
+        let r = Rect::from_ltrb(5.0, 5.0, 45.0, 45.0).unwrap();
+        fill_rect(&mut pm.as_mut(), r, Color::WHITE, Transform::from_scale(1.5, 1.5));
+        let on = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha() == 255;
+        assert!(!on(7, 30) && on(8, 30) && on(67, 30) && !on(68, 30));
+        assert!(!on(30, 7) && on(30, 8) && on(30, 67) && !on(30, 68));
     }
 
     /// A fractional natural width (text) still leaves an expanding child flush with its box's end.

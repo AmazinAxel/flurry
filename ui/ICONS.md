@@ -77,7 +77,7 @@ with exactly 4 decimals.
 | Upright object | 10×14 | x 3–13, y 1–15 | battery-full, phone, mouse, speaker, pause, play (x 4–14) |
 | Wide object | 14×10 | x 1–15, y 3–13 | keyboard |
 | Tall glyph or object | 12×14 | x 2–14, y 1–15 | lock, mic, refresh |
-| Open, radial or busy shape | 14×14 | x 1–15, y 1–15 | brightness, headphones, wired, vpn, bell-off (the slash cut can trim an "off" icon's bounds: mic-off is 13×14) |
+| Open, radial or busy shape | 14×14 | x 1–15, y 1–15 | brightness, headphones, record, wired, vpn, bell-off (the slash cut can trim an "off" icon's bounds: mic-off is 13×14) |
 | Narrow glyph | its natural width × 14 | centered on x = 8 | bluetooth (9.4×14) |
 | Fan | up to 16 | section 6 | Wi-Fi, volume |
 
@@ -148,6 +148,7 @@ R(x, y, w, h) = filled rectangle, H(x, y, w, h) = cutout, polygons are vertex li
 - speaker: R(3,1,10,14) H(7,3,2,2) H(5,7,6,6), then R(7,9,2,2) filled inside the woofer hole
 - pause: R(3,1,4,14) R(9,1,4,14)
 - play: (4,1) (14,8) (4,15)
+- record: (8,1) (15,8) (8,15) (1,8)
 - lock: R(4,1,8,2) R(4,1,2,6) R(10,1,2,6) R(2,7,12,8) H(7,9,2,4) (a centered keyhole slot, 2 under the
   shackle opening and 2 above the bottom)
 - keyboard: R(1,3,14,10) H(3,5,2,2) H(7,5,2,2) H(11,5,2,2) H(5,9,6,2)
@@ -202,7 +203,7 @@ R(x, y, w, h) = filled rectangle, H(x, y, w, h) = cutout, polygons are vertex li
 Ink coverage (filled area in square units; `cargo test sizes -- --nocapture` prints it) runs from 60
 to 132. Solid objects: warning 146, phone 132, battery-full 128, copy 128, vpn 121, lock 120, battery-warning 116,
 keyboard 116, pause 112, mouse 110, person 104,
-speaker 104, headphones 104, wired 104. Glyphs and shaped objects: trash 84, link 84, volume 66 to 82, mic 84, mic-off
+speaker 104, headphones 104, wired 104, record 98 (a full diamond at its class size). Glyphs and shaped objects: trash 84, link 84, volume 66 to 82, mic 84, mic-off
 78, bluetooth 73 (on: 82), play 70.5, refresh 67, bell-off 66, brightness 62 to 64, Wi-Fi 60 to 61.
 A new solid object MUST land in 100 to 132, a new glyph or shaped object in 60 to 85. Sole floor
 below 60: a glyph that is nothing but 2-thick lines at its full class size can't get heavier without
