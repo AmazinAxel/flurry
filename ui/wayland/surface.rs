@@ -183,6 +183,17 @@ impl Content {
     }
 }
 
+/// A frame painted ahead of its show (`Surface::prepare`), valid at this surface size and scale.
+struct Ready {
+    key: u64,
+    size: (u32, u32),
+    scale: u32,
+    /// the content's rect (logical)
+    rect: (i32, i32, u32, u32),
+    items: Items,
+    buf: Buffer,
+}
+
 pub struct Inner {
     pub(super) wl: wl_surface::WlSurface,
     role: RefCell<Role>,
@@ -200,6 +211,9 @@ pub struct Inner {
     drawn: Cell<Option<(u32, u32)>>,
     configured: Cell<bool>,
     buffers: RefCell<Vec<Buffer>>,
+    ready: RefCell<Vec<Ready>>,
+    /// the prepared frame the next render puts up instead of painting
+    armed: Cell<Option<u64>>,
     frame_pending: Cell<bool>,
     redraw_queued: Cell<bool>,
     /// mapped again after `unmap`: the next frame must attach a buffer even if nothing changed
@@ -746,6 +760,27 @@ impl Surface {
     pub fn redraw(&self) {
         self.0.queue_redraw();
     }
+    /// Drops the prepared frames whose key isn't in `keys`.
+    pub fn keep_ready(&self, keys: &[u64]) {
+        self.0.ready.borrow_mut().retain(|r| keys.contains(&r.key));
+    }
+    /// Whether the frame `key` is prepared for the surface as it is now.
+    pub fn is_ready(&self, key: u64) -> bool {
+        self.0.ready.borrow().iter().any(|r| r.key == key && self.0.fits(r))
+    }
+    /// Paints what the window builds now into a buffer kept as `key`, committing nothing.
+    pub fn prepare(&self, key: u64) {
+        self.0.prepare(key);
+    }
+    /// The next render puts up the prepared frame `key` (if there), repainting nothing.
+    pub fn arm(&self, key: u64) {
+        self.0.armed.set(Some(key));
+    }
+    /// Renders at once, not after a frame in flight.
+    pub fn render_now(&self) {
+        self.0.frame_pending.set(false);
+        self.0.render();
+    }
     /// `redraw` that doesn't wait out a frame in flight: what's on screen is already wrong.
     pub fn redraw_now(&self) {
         if self.0.frame_pending.replace(false) {
@@ -795,6 +830,8 @@ impl Inner {
             scale: Cell::new(scale),
             configured: Cell::new(false),
             buffers: RefCell::default(),
+            ready: RefCell::default(),
+            armed: Cell::new(None),
             frame_pending: Cell::new(false),
             redraw_queued: Cell::new(false),
             remapped: Cell::new(false),
@@ -890,6 +927,7 @@ impl Inner {
             v.destroy();
         }
         self.buffers.borrow_mut().clear();
+        self.ready.borrow_mut().clear();
         // a handler may keep the inner state alive: the image goes now
         self.image.take();
         self.wl.destroy();
@@ -986,6 +1024,11 @@ impl Inner {
         if self.frame_pending.get() {
             // a frame is in flight; the frame callback re-renders
             self.redraw_queued.set(true);
+            return;
+        }
+        if let Some(key) = self.armed.take()
+            && self.commit_ready(key)
+        {
             return;
         }
         if self.content.is_none()
@@ -1132,6 +1175,66 @@ impl Inner {
             self.wl.commit();
         }
         self.run_committed();
+    }
+
+    fn fits(&self, r: &Ready) -> bool {
+        self.configured.get() && r.size == self.size.get() && r.scale == self.scale.get().max(1)
+    }
+
+    fn prepare(&self, key: u64) {
+        if !self.alive() || !self.configured.get() || self.content.is_none() {
+            return;
+        }
+        let mut node = (self.build)();
+        // it would resize the layer: left to the render
+        if self.content_size(&node).is_some_and(|want| self.requested.get() != Some(want)) {
+            return;
+        }
+        let (size, scale) = (self.size.get(), self.scale.get().max(1));
+        node.allocate(0.0, 0.0, size.0 as f32, size.1 as f32);
+        let (x, y, bw, bh) = content_box(&node, size, scale);
+        let Some((pw, ph, ts)) = content_transform((x, y, bw, bh), scale) else { return };
+        let Some(buf) = new_buffer(pw, ph) else { return };
+        let mut items = Items::default();
+        node.paint_items(ts, &mut items);
+        // not shared with the compositor until attached
+        let dst = unsafe { std::slice::from_raw_parts_mut(buf.ptr, buf.len) };
+        let Some(mut pm) = PixmapMut::from_bytes(dst, pw, ph) else { return };
+        node.paint(&mut pm, ts);
+        let mut ready = self.ready.borrow_mut();
+        ready.retain(|r| r.key != key);
+        ready.push(Ready { key, size, scale, rect: (x as i32, y as i32, bw, bh), items, buf });
+    }
+
+    /// Puts a prepared frame up; false when there is none for the surface as it is now.
+    fn commit_ready(self: &Rc<Self>, key: u64) -> bool {
+        let Some(c) = &self.content else { return false };
+        let found = self.ready.borrow().iter().position(|r| r.key == key && self.fits(r));
+        let Some(i) = found else { return false };
+        let Ready { size: (w, h), rect, items, buf, .. } = self.ready.borrow_mut().swap_remove(i);
+        self.attach_backdrop(c, w, h);
+        c.rect.set(rect);
+        c.px.set(buf.size);
+        self.place_content(c);
+        let mut damage = self.damage.borrow_mut();
+        let number = damage.frame + 1;
+        buf.busy.store(true, Relaxed);
+        buf.frame.set(number);
+        c.wl.attach(Some(&buf.wl), 0, 0);
+        c.wl.damage_buffer(0, 0, buf.size.0 as i32, buf.size.1 as i32);
+        damage.commit(number, items, buf.size, None);
+        drop(damage);
+        let mut bufs = self.buffers.borrow_mut();
+        // each prepared frame brings a buffer: the ones done with go
+        bufs.retain(|b| b.busy.load(Relaxed));
+        bufs.push(buf);
+        drop(bufs);
+        self.remapped.set(false);
+        self.request_frame(&c.wl);
+        c.wl.commit();
+        self.wl.commit();
+        self.run_committed();
+        true
     }
 
     /// What waited on the frame just committed.

@@ -6,12 +6,13 @@
 use crate::lib::menuState::preview;
 use crate::lib::{bluetooth, iwd, wallpaper};
 use crate::ui::{runtime, text, window};
-use crate::widgets::status;
+use crate::widgets::{status, workspaces};
 
 /// Once at launch, after the first frame.
 pub fn start() {
     runtime::spawn(async {
         text::warm_fonts().await;
+        workspaces::prepare_next();
         // laid out first: the blurs they need are then made off the loop, before any is painted
         for paint in [false, true] {
             for w in ["launcher", "clipboard", "pass", "focusMenu", "recordMenu"].into_iter().filter_map(window::get) {

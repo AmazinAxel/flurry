@@ -462,6 +462,11 @@ fn start_repeat(code: xkb::Keycode, ev: KeyEvent) {
     REPEAT.with(|r| *r.borrow_mut() = Some((code, t)));
 }
 
+/// Sends what's queued now instead of before the next poll (which reports any error).
+pub fn flush_now() {
+    let _ = ctx(|c| c.conn.flush());
+}
+
 /// Redraws the surface with keyboard focus (input that lands asynchronously, like a paste).
 pub fn redraw_focused() {
     if let Some(s) = FOCUS.with(|f| f.borrow().clone()).and_then(|id| surface(&id)) {

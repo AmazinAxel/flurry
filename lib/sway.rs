@@ -164,6 +164,11 @@ pub fn command(cmd: &str) {
     send(0, cmd, None);
 }
 
+/// `done` runs once sway has run `cmd` (or the connection broke).
+pub fn command_then(cmd: &str, done: impl FnOnce() + 'static) {
+    send(0, cmd, Some(Box::new(|_| done())));
+}
+
 pub fn outputs(cb: impl FnOnce(Option<Json>) + 'static) {
     send(3, "", Some(Box::new(cb)));
 }
@@ -288,16 +293,6 @@ fn read_events() {
             }
         }
     }
-}
-
-/// Next/previous workspace from `cur` (the tracked focused one), clamped to 1-9; `take` moves the
-/// focused window along.
-pub fn step_workspace(cur: i64, forward: bool, take: bool) {
-    let t = (cur + if forward { 1 } else { -1 }).clamp(1, 9);
-    if t == cur {
-        return;
-    }
-    command(&if take { format!("move container to workspace number {t}, workspace number {t}") } else { format!("workspace number {t}") });
 }
 
 thread_local! {

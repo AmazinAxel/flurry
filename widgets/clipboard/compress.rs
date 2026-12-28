@@ -392,7 +392,8 @@ pub fn compress_progress() -> Rc<Win> {
     let spec = Spec { name: "compressProgress", anchor: Anchor::Bottom | Anchor::Left | Anchor::Right, input: false, per_monitor: true, ..Default::default() };
     let w = Win::new(spec, |_| {
         let base = window();
-        levelbar(&base, progress().peek().max(0.0), green(), TRANSPARENT, 4.0)
+        // fills the gap under tiled windows; at the end, as a fractional scale rounds the surface up past it
+        levelbar(&base, progress().peek().max(0.0), green(), TRANSPARENT, SWAY_GAP).align(Align::Fill, Align::End)
     });
     let ww = Rc::downgrade(&w);
     let last = Cell::new(false);

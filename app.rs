@@ -68,10 +68,11 @@ fn request(cmd: &str, arg: Option<&str>) {
         "screenshot" => widgets::screenshot::screenshot(false),
         "colorPicker" => widgets::screenshot::screenshot(true),
         "terminal" => lib::sway::open_terminal(arg.unwrap_or("")),
-        // + | - | move+ | move-
+        // + | - | move+ | move- | back
+        "workspace" if arg == Some("back") => widgets::workspaces::back(),
         "workspace" => {
             let a = arg.unwrap_or("");
-            lib::sway::step_workspace(widgets::workspaces::focused().peek(), a.ends_with('+'), a.starts_with("move"));
+            widgets::workspaces::step(a.ends_with('+'), a.starts_with("move"));
         }
         "mpris" => match arg {
             Some("toggle") => status::modules::mpris::control("PlayPause"),

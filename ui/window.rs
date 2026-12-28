@@ -403,6 +403,35 @@ impl Win {
         }
     }
 
+    /// Whether every surface holds the prepared frame `key`.
+    pub fn is_ready(&self, key: u64) -> bool {
+        self.surfaces.borrow().iter().all(|(_, s)| s.is_ready(key))
+    }
+
+    /// Paints one surface's missing frame `key` ahead (what the window builds now), hidden or
+    /// not; false when none was missing.
+    pub fn prepare(&self, key: u64) -> bool {
+        let missing = self.surfaces().into_iter().find(|s| !s.is_ready(key));
+        if let Some(s) = &missing {
+            s.prepare(key);
+        }
+        // one that can't be prepared now isn't tried forever
+        missing.is_some_and(|s| s.is_ready(key))
+    }
+
+    pub fn keep_ready(&self, keys: &[u64]) {
+        self.surfaces.borrow().iter().for_each(|(_, s)| s.keep_ready(keys));
+    }
+
+    /// The next render puts up the prepared frame `key`.
+    pub fn arm(&self, key: u64) {
+        self.surfaces.borrow().iter().for_each(|(_, s)| s.arm(key));
+    }
+
+    pub fn render_now(&self) {
+        self.surfaces().iter().for_each(|s| s.render_now());
+    }
+
     pub fn redraw_now(&self) {
         for (_, s) in self.surfaces.borrow().iter() {
             s.redraw_now();
