@@ -7,7 +7,7 @@ use crate::lib::inputControl::{Opts, input_control};
 use crate::lib::style::*;
 use crate::ui::node::{Align, Node};
 use crate::ui::window;
-use crate::widgets::record::service::{rec_mic, save_clip, start_rec};
+use crate::widgets::record::service::{drop_prepared, prepare_rec, rec_mic, save_clip, start_rec};
 
 fn hide() {
     window::set_visible("recordMenu", false);
@@ -46,4 +46,11 @@ pub fn record_menu() {
         },
     );
     w.watch(&rec_mic());
+    w.visibility.subscribe(|| {
+        if window::get("recordMenu").is_some_and(|w| w.visible()) {
+            prepare_rec();
+        } else {
+            drop_prepared();
+        }
+    });
 }
