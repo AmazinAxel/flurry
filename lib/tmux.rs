@@ -38,9 +38,11 @@ fn server_socket() -> bool {
         && std::fs::symlink_metadata(format!("{dir}/default")).is_ok_and(|m| m.file_type().is_socket())
 }
 
-/// ssh multiplexing private to these queries: the first opens a master lingering 10 minutes, later
-/// ones reuse it (no handshake). Not in ssh config: an interactive ssh riding a master would lose its
-/// tty-only RemoteForwards. `-E`: the detached master logs nowhere. No runtime dir: no multiplexing.
+/// ssh multiplexing private to these queries: the first opens a master lingering a minute, later
+/// ones reuse it (no handshake). Not longer: its keepalives hold the Wi-Fi radio awake, and some hosts
+/// won't suspend with a login open; the lists stay, so a show after that waits for nothing.
+/// Not in ssh config: an interactive ssh riding a master would lose its tty-only RemoteForwards.
+/// `-E`: the detached master logs nowhere. No runtime dir: no multiplexing.
 static CONTROL_PATH: LazyLock<Option<String>> = LazyLock::new(|| crate::lib::xdg::runtime_dir().map(|d| format!("ControlPath={d}/flurry-ssh-%C")));
 
 fn host(i: usize) -> Option<&'static str> {
@@ -51,30 +53,35 @@ fn host(i: usize) -> Option<&'static str> {
 const MAX_NAME: usize = 256;
 const MAX_SESSIONS: usize = 256;
 
-async fn list(host: Option<&'static str>) -> Vec<Rc<str>> {
+/// None: the host is out of reach (asleep, say).
+async fn list(host: Option<&'static str>) -> Option<Vec<Rc<str>>> {
     let out = match host {
         None if !server_socket() => None,
         None => output(&["tmux", "list-sessions", "-F", "#{session_name}"], None).await,
-        // BatchMode: a key whose passphrase isn't in the agent yet fails instead of prompting
+        // BatchMode: a key whose passphrase isn't in the agent yet fails instead of prompting.
+        // -P: a tag, so that ssh_config can tell a look from a login (`Match !tagged flurry-list`
+        // around what wakes a sleeping host)
         Some(h) => {
-            let mut argv = Vec::with_capacity(16);
-            argv.extend(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]);
+            let mut argv = Vec::with_capacity(18);
+            argv.extend(["ssh", "-P", "flurry-list", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]);
             if let Some(p) = &*CONTROL_PATH {
-                argv.extend(["-o", "ControlMaster=auto", "-o", p, "-o", "ControlPersist=10m", "-E", "/dev/null"]);
+                argv.extend(["-o", "ControlMaster=auto", "-o", p, "-o", "ControlPersist=1m", "-E", "/dev/null"]);
             }
             argv.extend([h, "tmux list-sessions -F '#{session_name}'"]);
-            output(&argv, None).await
+            // 255 is ssh's own: no connection
+            Some(output(&argv, None).await.filter(|o| o.code != 255)?)
         }
     };
-    // no server, tmux missing, host unreachable: no sessions
+    // no server, tmux missing: no sessions
     // a remote host names its own sessions: one hiding characters (bidi, zero-width) to pass for
     // another isn't listed
     let shown = |l: &&str| !l.is_empty() && l.len() <= MAX_NAME && !l.chars().any(crate::lib::sanitize::hidden);
-    out.filter(|o| o.code == 0).map(|o| o.stdout.lines().filter(shown).take(MAX_SESSIONS).map(Rc::from).collect()).unwrap_or_default()
+    Some(out.filter(|o| o.code == 0).map(|o| o.stdout.lines().filter(shown).take(MAX_SESSIONS).map(Rc::from).collect()).unwrap_or_default())
 }
 
 /// Re-lists every source not already being queried; `changed` (non-capturing) runs once on idle
-/// after lists changed, however many replies landed in the same loop pass.
+/// after lists changed, however many replies landed in the same loop pass. One out of reach keeps its
+/// last list: picking a session there connects, and wakes it where ssh_config says so.
 pub fn refresh<F: FnOnce() + Copy + 'static>(changed: F) {
     for i in 0..=TMUX_HOSTS.len() {
         if SOURCES.with(|s| std::mem::replace(&mut s.borrow_mut()[i].1, true)) {
@@ -85,10 +92,10 @@ pub fn refresh<F: FnOnce() + Copy + 'static>(changed: F) {
             let diff = SOURCES.with(|s| {
                 let s = &mut s.borrow_mut()[i];
                 s.1 = false;
-                s.0 != names && {
-                    s.0 = names;
+                names.filter(|n| s.0 != *n).is_some_and(|n| {
+                    s.0 = n;
                     true
-                }
+                })
             });
             if diff {
                 runtime::idle_once(changed);
