@@ -1,8 +1,9 @@
 { lib, rustPlatform, writeText, runCommand, settings ? {}, sideview, pkg-config, makeBinaryWrapper, harfbuzz, fontconfig, woff2, libxkbcommon, dbus, pam,
   nerd-fonts, noto-fonts-color-emoji, dejavu_fonts,
-  swappy, ffmpeg-headless, bubblewrap }: let
-  # bubblewrap: the clipboard's video thumbnails run ffmpeg in a sandbox (none without it)
-  bins = [ swappy ffmpeg-headless bubblewrap ];
+  swappy, ffmpeg-headless, bubblewrap, tesseract }: let
+  # bubblewrap: the clipboard's video thumbnails (ffmpeg) and a screenshot's text (tesseract, English
+  # only: 23 MB a language) are made in a sandbox (neither without it)
+  bins = [ swappy ffmpeg-headless bubblewrap (tesseract.override { enableLanguages = [ "eng" ]; }) ];
   # the one place defaults live: hm-module.nix passes only the options that are set (settings.rs is
   # the dev build's copy)
   s = {

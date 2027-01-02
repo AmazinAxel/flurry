@@ -1,17 +1,18 @@
 // Screenshot (and color picker): every output frozen (its screencopy shown as an overlay's buffer) under a tint,
-// drag a region, or click or press Space for the whole monitor; PNG to the clipboard. Esc or any
-// other button cancels. The tint and the selection are viewport-stretched single pixels: dragging
+// drag a region, or click or press Space for the whole monitor; PNG to the clipboard. T first (or
+// while dragging): the text in it instead, the selection turns green. Esc or any other button cancels. The tint and the selection are viewport-stretched single pixels: dragging
 // moves subsurfaces and paints nothing.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::lib::colorScheme::dark;
-use crate::lib::style::blue3;
+use crate::lib::style::{blue3, green};
 use crate::ui::node::{Node, Style};
 use crate::ui::runtime;
 use crate::ui::wayland::{self, Anchor, Capture, Keymode, Layer, PointerEvent, Surface};
 use crate::ui::window::Spec;
+use crate::widgets::clipboard::text::{Gray, copy_text, luma};
 
 /// light mode lightens, dark mode darkens
 const TINT_LIGHT: [f32; 4] = [1.0, 1.0, 1.0, 0.25];
@@ -38,6 +39,8 @@ thread_local! {
     static SESSION: Cell<u32> = const { Cell::new(0) };
     /// color picker: no tint, a left press copies the hex under it
     static PICK: Cell<bool> = const { Cell::new(false) };
+    /// T: the text in the selection, not its picture
+    static TEXT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// One session at a time: a press while one runs does nothing.
@@ -62,6 +65,10 @@ pub fn screenshot(pick: bool) {
             s.on_key(|k| match k.sym {
                 xkbcommon::xkb::Keysym::Escape => close(),
                 xkbcommon::xkb::Keysym::space if !PICK.get() => take(HOVER.get(), None),
+                xkbcommon::xkb::Keysym::t | xkbcommon::xkb::Keysym::T if !PICK.get() => {
+                    TEXT.set(!TEXT.get());
+                    queue_selection();
+                }
                 _ => {}
             });
             s.on_closed(close);
@@ -72,6 +79,7 @@ pub fn screenshot(pick: bool) {
     DRAG.set(None);
     HOVER.set(0);
     PICK.set(pick);
+    TEXT.set(false);
     let session = SESSION.get().wrapping_add(1);
     SESSION.set(session);
     let left = Rc::new(Cell::new(outs.len()));
@@ -146,7 +154,7 @@ fn sel((x0, y0): (f64, f64), (x1, y1): (f64, f64)) -> (i32, i32, i32, i32) {
 /// surface: past its edge a subsurface would show on the neighbouring output.
 fn rects((w, h): (u32, u32), s: Option<(i32, i32, i32, i32)>) -> [([f32; 4], Option<(i32, i32, i32, i32)>); 8] {
     let tint = if dark().peek() { TINT_DARK } else { TINT_LIGHT };
-    let b = blue3();
+    let b = if TEXT.get() { green() } else { blue3() };
     let line = [b.red(), b.green(), b.blue(), 1.0];
     let (w, h) = (w as i32, h as i32);
     let clip = |(x, y, rw, rh): (i32, i32, i32, i32)| {
@@ -222,7 +230,7 @@ fn pointer(i: usize, ev: PointerEvent) {
 }
 
 /// Unfreezes at once, then crops output `i`'s frame to `region` (logical; None: all of it) and
-/// encodes it off the loop, then copies.
+/// encodes or reads it off the loop, then copies.
 fn take(i: usize, region: Option<(i32, i32, i32, i32)>) {
     let shot = SHOTS.with(|s| {
         let mut s = s.borrow_mut();
@@ -235,6 +243,14 @@ fn take(i: usize, region: Option<(i32, i32, i32, i32)>) {
     // the overlay is gone, so the frame is ours alone: its pixels go to the worker
     let px = image.mapped();
     drop(image);
+    if TEXT.get() {
+        return copy_text(move || {
+            let (src, c) = ((*px).as_ref(), crop(dims, size, region)?);
+            let (w, h) = (c.2 as usize, c.3 as usize);
+            let rows = (0..c.3).flat_map(|y| row(src, dims, y_invert, c, y).iter().map(|p| luma(if bgr { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] })));
+            Some(Gray { w, h, px: rows.collect() })
+        });
+    }
     runtime::spawn(async move {
         let png = runtime::blocking(move || encode((*px).as_ref(), dims, bgr, y_invert, size, region));
         if let Some(png) = png.await.flatten() {
@@ -243,8 +259,8 @@ fn take(i: usize, region: Option<(i32, i32, i32, i32)>) {
     });
 }
 
-/// `region` (logical, of a `sw`×`sh` surface) of an `iw`×`ih` 32-bit frame as an RGB PNG.
-fn encode(src: &[u8], (iw, ih): (u32, u32), bgr: bool, y_invert: bool, (sw, sh): (u32, u32), region: Option<(i32, i32, i32, i32)>) -> Option<Vec<u8>> {
+/// `region` (logical, of a `sw`×`sh` surface) of an `iw`×`ih` frame in its pixels: x, y, w, h.
+fn crop((iw, ih): (u32, u32), (sw, sh): (u32, u32), region: Option<(i32, i32, i32, i32)>) -> Option<(u32, u32, u32, u32)> {
     let (l, t, r, b) = match region {
         None => (0, 0, iw, ih),
         Some((x, y, w, h)) => {
@@ -253,11 +269,21 @@ fn encode(src: &[u8], (iw, ih): (u32, u32), bgr: bool, y_invert: bool, (sw, sh):
             (px(x, fx, iw), px(y, fy, ih), px(x + w, fx, iw), px(y + h, fy, ih))
         }
     };
-    let (w, h) = (r.checked_sub(l).filter(|&w| w > 0)?, b.checked_sub(t).filter(|&h| h > 0)?);
-    Some(crate::ui::image::encode_png::<3>(w, h, |y, out| {
-        let row = if y_invert { ih - 1 - (t + y) } else { t + y } as usize;
-        let start = (row * iw as usize + l as usize) * 4;
-        let px = out.as_chunks_mut::<3>().0.iter_mut().zip(src[start..start + w as usize * 4].as_chunks::<4>().0);
+    Some((l, t, r.checked_sub(l).filter(|&w| w > 0)?, b.checked_sub(t).filter(|&h| h > 0)?))
+}
+
+/// The crop's row `y` of a 32-bit frame.
+fn row(src: &[u8], (iw, ih): (u32, u32), y_invert: bool, (l, t, w, _): (u32, u32, u32, u32), y: u32) -> &[[u8; 4]] {
+    let row = if y_invert { ih - 1 - (t + y) } else { t + y } as usize;
+    let start = (row * iw as usize + l as usize) * 4;
+    src[start..start + w as usize * 4].as_chunks::<4>().0
+}
+
+/// The region as an RGB PNG.
+fn encode(src: &[u8], dims: (u32, u32), bgr: bool, y_invert: bool, surface: (u32, u32), region: Option<(i32, i32, i32, i32)>) -> Option<Vec<u8>> {
+    let c = crop(dims, surface, region)?;
+    Some(crate::ui::image::encode_png::<3>(c.2, c.3, |y, out| {
+        let px = out.as_chunks_mut::<3>().0.iter_mut().zip(row(src, dims, y_invert, c, y));
         // the order checked per row, not per pixel: the loops vectorize
         if bgr {
             px.for_each(|(o, p)| *o = [p[2], p[1], p[0]]);
@@ -286,5 +312,23 @@ fn pick(i: usize, x: f64, y: f64) {
     close();
     if let Some(hex) = hex {
         crate::lib::clipboard::copy(&hex);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crops_to_the_frames_pixels() {
+        // a 2x output: logical to pixels, cut off at the frame's edge
+        assert_eq!(crop((200, 100), (100, 50), Some((10, 5, 20, 10))), Some((20, 10, 40, 20)));
+        assert_eq!(crop((200, 100), (100, 50), Some((90, 40, 50, 50))), Some((180, 80, 20, 20)));
+        assert_eq!(crop((200, 100), (100, 50), None), Some((0, 0, 200, 100)));
+        assert_eq!(crop((200, 100), (100, 50), Some((100, 0, 9, 9))), None);
+        // rows from the bottom up where the frame is stored that way
+        let frame: Vec<u8> = (0..24).collect(); // 2x3
+        assert_eq!(row(&frame, (2, 3), false, (1, 1, 1, 2), 0), [[12, 13, 14, 15]]);
+        assert_eq!(row(&frame, (2, 3), true, (0, 0, 2, 3), 0), [[16, 17, 18, 19], [20, 21, 22, 23]]);
     }
 }
