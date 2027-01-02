@@ -1,4 +1,4 @@
-// Focus task: entry dialog, top label with break progress.
+// Focus task: entry dialog, top label with break progress. A task ending in minutes ("Biology 25m") ends by itself.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -9,6 +9,7 @@ use crate::lib::inputControl::{EntryBinding, Opts, input_control};
 use crate::lib::process;
 use crate::lib::searchDialog::search_entry;
 use crate::lib::style::*;
+use crate::lib::time;
 use crate::ui::entry;
 use crate::ui::node::{Node, Sides, Style, TRANSPARENT, levelbar};
 use crate::ui::runtime::{self, Timer};
@@ -21,21 +22,70 @@ const WAIT_MS: u64 = 10_000;
 /// How long a blocked app may run, and the warning before it closes.
 const RUN_SECS: u64 = 300;
 const WARN_SECS: u64 = 15;
+/// The longest timed task; more is taken as part of its name.
+const MAX_MINUTES: u64 = 600;
 
 thread_local! {
     static BREAK_TIMERS: RefCell<Vec<Timer>> = const { RefCell::new(Vec::new()) };
     static CLOSING_NOTIF: Cell<u32> = const { Cell::new(0) };
     /// the break bar's repaint timer is armed
     static TICKING: Cell<bool> = const { Cell::new(false) };
+    /// ends a timed task
+    static END: RefCell<Option<time::WallTimer>> = const { RefCell::new(None) };
 }
 
 global_state! {
     pub fn focus_text() -> String = String::new();
     /// start of the wait before a blocked app runs
     fn break_start() -> Option<Instant> = None;
+    /// when a timed task ends (unix seconds)
+    fn ends_at() -> Option<u64> = None;
 }
 pub fn focus() -> bool {
     !focus_text().peek().is_empty()
+}
+
+/// "Biology 25m": the task and its minutes. Only a last word of digits and `m`, so "Chapter 7" stays a name.
+fn parse(task: &str) -> (&str, Option<u64>) {
+    let (name, last) = task.rsplit_once(char::is_whitespace).unwrap_or(("", task));
+    match last.strip_suffix('m').filter(|n| n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse().ok()) {
+        Some(min @ 1..=MAX_MINUTES) => (name.trim_end(), Some(min)),
+        _ => (task, None),
+    }
+}
+
+fn start(task: &str) {
+    let (name, minutes) = parse(task);
+    let end = minutes.map(|m| time::now_secs() + m * 60);
+    ends_at().set(end);
+    if let Some(m) = minutes {
+        arm(end.unwrap_or(0), m);
+    }
+    // the minutes alone name a task without one
+    focus_text().set(if name.is_empty() { task } else { name }.to_string());
+}
+
+/// On the wall clock: a lid closed past the end finds it over. Early after a clock change: armed again.
+fn arm(end: u64, minutes: u64) {
+    let t = time::at_wall(end, move || {
+        runtime::idle(move || {
+            if ends_at().peek() != Some(end) {
+                return;
+            }
+            if time::now_secs() < end {
+                return arm(end, minutes);
+            }
+            stop();
+            crate::lib::notifySend::notify_send("Focus", "pause", &format!("{minutes}m"), vec![]);
+        });
+    });
+    END.with(|e| *e.borrow_mut() = t);
+}
+
+fn stop() {
+    END.with(|e| e.borrow_mut().take());
+    ends_at().set(None);
+    focus_text().set(String::new());
 }
 
 fn end_break() {
@@ -97,7 +147,7 @@ pub fn toggle_focus() {
         return;
     }
     if focus() {
-        focus_text().set(String::new());
+        stop();
     } else {
         window::toggle("focusMenu");
     }
@@ -106,14 +156,14 @@ pub fn toggle_focus() {
 pub fn focus_menu() {
     let e = entry::new("");
     e.borrow_mut().max_len = Some(60);
-    let start = {
+    let activate = {
         let e = e.clone();
         Rc::new(move || {
             let text = e.borrow().text.trim().to_string();
             if text.is_empty() {
                 return;
             }
-            focus_text().set(text);
+            start(&text);
             window::set_visible("focusMenu", false);
         })
     };
@@ -125,8 +175,22 @@ pub fn focus_menu() {
             let header = search_entry(&base, &ec);
             background_section(&base, header, None, 0.0, 400.0)
         },
-        Opts { focus: Some("entry"), entries: vec![EntryBinding { id: "entry", entry: e, on_activate: Some(start), on_key: None }], ..Default::default() },
+        Opts { focus: Some("entry"), entries: vec![EntryBinding { id: "entry", entry: e, on_activate: Some(activate), on_key: None }], ..Default::default() },
     );
+}
+
+/// The task, and the minutes left of a timed one.
+fn task_label(s: Style) -> Node {
+    let task = focus_text().peek();
+    let Some(end) = ends_at().peek() else { return Node::label(s, task) };
+    let left = format!("{}m", end.saturating_sub(time::now_secs()).div_ceil(60));
+    let mut dim = s.inherit();
+    dim.color = blue3();
+    let mut kids = vec![Node::label(dim, left)];
+    if parse(&task).1.is_none() {
+        kids.insert(0, Node::label(s.inherit(), task));
+    }
+    Node::hbox(s, SPACE_M, kids)
 }
 
 pub fn focus_task() -> Rc<Win> {
@@ -146,7 +210,7 @@ pub fn focus_task() -> Rc<Win> {
         Node::vbox(
             base.inherit(),
             0.0,
-            vec![Node::bottom_bar(l, Node::label(text, focus_text().peek()), levelbar(&base, progress, blue3(), TRANSPARENT, 6.0).show(start.is_some()))],
+            vec![Node::bottom_bar(l, task_label(text), levelbar(&base, progress, blue3(), TRANSPARENT, 6.0).show(start.is_some()))],
         )
     });
     let fw = Rc::downgrade(&w);
@@ -159,6 +223,7 @@ pub fn focus_task() -> Rc<Win> {
     // sway stalls on the profile: the task's label goes up (or away) first
     focus_text().subscribe(|| runtime::after_flush(|| grayscale(focus())));
     w.watch(&break_start());
+    w.watch(&time::now()); // the minutes left; hidden, it doesn't paint
     // the break bar steps at ~15Hz while it runs, not on every frame
     let fw = Rc::downgrade(&w);
     break_start().subscribe(move || {
@@ -235,4 +300,19 @@ fn tick_bar(w: std::rc::Weak<Win>) {
     };
     win.redraw();
     runtime::timeout(66, move || tick_bar(w));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn minutes() {
+        assert_eq!(parse("Biology 25m"), ("Biology", Some(25)));
+        assert_eq!(parse("Essay draft  90m"), ("Essay draft", Some(90)));
+        assert_eq!(parse("25m"), ("", Some(25)));
+        for name in ["Chapter 7", "Write docs", "m", "Exam m", "run 0m", "walk 601m", "x 99999999999999999999m", "5 km", "lab +5m", "é", ""] {
+            assert_eq!(parse(name), (name, None));
+        }
+    }
 }
