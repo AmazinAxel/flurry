@@ -1,4 +1,5 @@
-// Search entry + result rows dialog, shared by launcher and pass. A lone result runs by itself.
+// Search entry + result rows dialog, shared by launcher and pass. A lone result runs by itself
+// (unless it `waits`).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -18,6 +19,8 @@ pub struct SearchSpec<T> {
     pub shift_activate: Option<Rc<dyn Fn(&T)>>,
     pub row: Box<dyn Fn(&T, &Style) -> Node>,
     pub sensitive: Option<Box<dyn Fn(&T) -> bool>>,
+    /// results that wait for Enter even when they are the only one
+    pub waits: Option<Box<dyn Fn(&T) -> bool>>,
     pub on_show: Option<Rc<dyn Fn()>>,
 }
 
@@ -109,7 +112,7 @@ pub fn search_dialog<T: Clone + 'static>(name: &'static str, spec: SearchSpec<T>
             let list = (spec.search)(text);
             selected.set(0);
             let sensitive = |t: &T| spec.sensitive.as_ref().is_none_or(|f| f(t));
-            let lone = list.len() == 1 && sensitive(&list[0]);
+            let lone = list.len() == 1 && sensitive(&list[0]) && !spec.waits.as_ref().is_some_and(|f| f(&list[0]));
             *items.borrow_mut() = list;
             if !lone {
                 if let Some(w) = window::get(name) {

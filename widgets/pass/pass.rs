@@ -143,6 +143,7 @@ pub fn pass() {
                 Node::label(l, n.clone()).xalign(0.0).align(Align::Fill, Align::Center)
             }),
             sensitive: None,
+            waits: None,
             on_show: Some(Rc::new(load_entries)),
         },
     );

@@ -4,6 +4,7 @@ pub mod backgroundSection;
 pub mod battery;
 pub mod bluetooth;
 pub mod brightness;
+pub mod calc;
 pub mod clipboard;
 pub mod colorScheme;
 pub mod dbus;

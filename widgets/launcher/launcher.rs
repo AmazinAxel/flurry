@@ -13,6 +13,8 @@ use crate::widgets::focus::{focus, start_break};
 enum Item {
     App(App),
     Tmux(Session),
+    /// a sum's result: copied
+    Sum(String),
 }
 
 fn blockable(i: &Item) -> bool {
@@ -26,6 +28,7 @@ fn launch_item(i: &Item) {
     match i {
         Item::App(a) => launch(&exec_argv(&a.executable)),
         Item::Tmux(s) => tmux::attach(s),
+        Item::Sum(v) => crate::lib::clipboard::copy(v),
     }
 }
 
@@ -45,6 +48,7 @@ fn search(text: &str) -> Vec<Item> {
     }
     let mut hits: Vec<Item> = query(text, 5).into_iter().map(Item::App).collect();
     tmux::query(text, |t| hits.push(Item::Tmux(t)));
+    hits.extend(crate::lib::calc::eval(text).map(Item::Sum));
     hits.truncate(5);
     hits
 }
@@ -63,6 +67,7 @@ pub fn launcher() {
                 let text = match i {
                     Item::App(a) => a.name.clone(),
                     Item::Tmux(t) => format!("{}: {}", t.host.unwrap_or("tmux"), t.name),
+                    Item::Sum(v) => format!("= {v}"),
                 };
                 // app icons are not drawn; their 32px slot keeps the row height
                 let mut n = Node::label(l, text).xalign(0.0).align(Align::Fill, Align::Center);
@@ -70,6 +75,7 @@ pub fn launcher() {
                 n
             }),
             sensitive: Some(Box::new(|i| !(focus() && blockable(i)))),
+            waits: Some(Box::new(|i| matches!(i, Item::Sum(_)))), // the next key may be part of it
             on_show: Some(Rc::new(|| {
                 reload_if_changed();
                 // after the shown frame is flushed: its spawns never delay it
