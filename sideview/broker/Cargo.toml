@@ -1,0 +1,18 @@
+# what runs outside the web sandbox: the filtering Wayland proxy, the network relay and Claude Code's
+# runner (std + libc only). A package of its own: a change here doesn't compile Servo again
+[package]
+name = "flurry-sideview-broker"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "flurry-sideview-broker"
+path = "../src/broker.rs"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

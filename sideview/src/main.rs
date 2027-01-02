@@ -6,9 +6,22 @@
 // launches it: this process is sandboxed, see package.nix). Its one argument is the panel
 // background before a page paints, as rrggbb (flurry's style). In the package it runs under
 // flurry-sideview-broker (broker.rs): its compositor connection is filtered (no data-control,
-// so page copies go through wl_data_device) and Claude Code runs outside, behind claude::Link.
+// so page copies go through wl_data_device) and Claude Code runs outside, behind link::Link.
 
+// beside this file only link.rs is built with Servo in a release (package.nix): the rest is the
+// broker's. A debug build runs the chat itself, unsandboxed
+#[cfg(debug_assertions)]
 mod claude;
+#[cfg(not(debug_assertions))]
+mod link;
+#[cfg(debug_assertions)]
+use claude::link;
+
+/// Takes the broker's end of the chat where there is no broker.
+#[cfg(debug_assertions)]
+const SERVE: Option<fn(std::os::unix::net::UnixStream)> = Some(|sock| claude::Service::new(sock, claude::Chat::default()).run());
+#[cfg(not(debug_assertions))]
+const SERVE: Option<fn(std::os::unix::net::UnixStream)> = None;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -688,7 +701,7 @@ fn main() {
     let mut rendering: Option<Rc<WindowRenderingContext>> = None;
     // one Claude Code process for every page showing flurry:claude: replies go to the page that
     // sent the last message (two such pages share the conversation)
-    let mut chat = claude::Link::open();
+    let mut chat = link::Link::open(SERVE);
     let mut chat_view: Option<WebView> = None;
     let copier = Rc::new(Copier { ddm: ddm.clone(), device: _dd.clone(), qh: qh.clone(), serial: state.serial.clone() });
     let frame = Rc::new(Frame { shared: shared.clone(), claude_url: page_url(), copier: Some(copier.clone()), ..Default::default() });
@@ -760,7 +773,7 @@ fn main() {
             let mut w = line.splitn(3, ' ');
             match (w.next(), w.next(), w.next()) {
                 (Some("show"), Some(name), Some(url)) => {
-                    let is_claude = url == claude::URL;
+                    let is_claude = url == link::URL;
                     let target = if is_claude { frame.claude_url.clone() } else { url::Url::parse(url).ok() };
                     if !pages.contains_key(name) && target.is_none() {
                         continue; // nothing to show
@@ -1052,7 +1065,7 @@ fn main() {
         if let Some(wv) = &chat_view
             && !lines.is_empty()
         {
-            let lines: Vec<String> = lines.iter().map(|l| claude::quote(l)).collect();
+            let lines: Vec<String> = lines.iter().map(|l| link::quote(l)).collect();
             wv.evaluate_javascript(format!("window.__claude([{}])", lines.join(",")), |_| {});
         }
         shared.popups.borrow_mut().retain(|(_, at)| at.elapsed() < Duration::from_secs(5));

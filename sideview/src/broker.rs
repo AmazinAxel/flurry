@@ -19,7 +19,7 @@
 
 #[allow(dead_code)] // the links' check is flurry's
 mod addr;
-#[cfg_attr(not(test), allow(dead_code))] // the Link side is the web process's (tests: its own attribute)
+#[cfg_attr(not(test), allow(dead_code))] // link.rs's Link is the web process's (tests: its own attribute)
 mod claude;
 mod net;
 mod seccomp;

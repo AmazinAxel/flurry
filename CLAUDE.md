@@ -29,7 +29,7 @@ History in `$XDG_RUNTIME_DIR/flurry/clipboard`, entries expire after 1 h; passwo
 - `claude.rs` (fd 3): the assistant page (`sideview/claude/`). The broker rebuilds each message and runs `claude -p` in a second sandbox with its own config dir, no tools and Read denied (`@path` would attach files).
 - stdout: `open <url>`, checked by flurry: public hosts (`addr.rs`) or a configured page's.
 
-These files and `seccomp.rs` are std + libc only, so the main crate tests them; CI can't build Servo (own pin: `nixpkgs-servo`).
+These files and `seccomp.rs` are std + libc only and the broker's own package (`sideview/broker/`), so the main crate tests them and a change builds in seconds. Only `main.rs` and `link.rs` are built with Servo, which takes long and CI can't do (own pin: `nixpkgs-servo`).
 
 ## Host requirements (not in the module; borealis sets them)
 - `security.pam.services.flurry-auth = {}`, or unlocking fails. Fingerprint: `services.fprintd.enable`, over D-Bus, not PAM.

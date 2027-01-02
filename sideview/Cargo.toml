@@ -7,11 +7,6 @@ edition = "2024"
 name = "flurry-sideview"
 path = "src/main.rs"
 
-# outside the web sandbox: the filtering Wayland proxy and Claude Code's runner (std + libc only)
-[[bin]]
-name = "flurry-sideview-broker"
-path = "src/broker.rs"
-
 [dependencies]
 servo = { version = "0.9.0", default-features = false, features = ["bundled", "js_jit", "harfrust"] }
 # (no "clipboard": its arboard default uses data-control, hidden from this process; main.rs
