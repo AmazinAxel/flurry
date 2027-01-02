@@ -652,15 +652,18 @@ mod tests {
         assert_eq!((chat.write_fd(), chat.out.len(), chat.sent), (-1, 0, 0));
     }
 
+    /// An executable script, written by a child: a test forking meanwhile would hold a copy of our write
+    /// end until its exec, starting the script would fail (ETXTBSY), and `Chat` would run the real
+    /// `claude` on PATH instead.
+    fn script(path: &Path, text: &str) {
+        let wrote = Command::new("sh").args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"]).arg(path).arg(text).status();
+        assert!(wrote.unwrap().success());
+    }
+
     /// A stand-in for `claude`: a reply line for every input line, its arguments in a file.
     fn fake_claude(dir: &Path) -> PathBuf {
         let bin = dir.join("claude");
-        std::fs::write(
-            &bin,
-            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\nwhile read -r l; do echo '{\"type\":\"result\",\"n\":1}'; echo 'not for the page'; done\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script(&bin, "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\nwhile read -r l; do echo '{\"type\":\"result\",\"n\":1}'; echo 'not for the page'; done\n");
         bin
     }
 
@@ -749,15 +752,14 @@ mod tests {
         let dir = temp_dir("sandbox");
         let bin = fake_claude(&dir);
         // the launcher gets claude's path first, and the filter at fd 4
-        let script = dir.join("sandbox");
-        std::fs::write(&script, "#!/bin/sh\n[ -r /proc/self/fd/4 ] || exit 1\nexec \"$@\"\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = dir.join("sandbox");
+        script(&launcher, "#!/bin/sh\n[ -r /proc/self/fd/4 ] || exit 1\nexec \"$@\"\n");
         fn filter() -> std::io::Result<OwnedFd> {
             let fd = unsafe { libc::memfd_create(c"test".as_ptr(), libc::MFD_CLOEXEC) };
             if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }) }
         }
         let net = || Ok(Net { enter: Box::new(|| Ok(())), start: Box::new(|| Ok(Box::new(()))) });
-        let sandbox = Sandbox { script, seccomp: filter, net };
+        let sandbox = Sandbox { script: launcher, seccomp: filter, net };
         let ((mut child, mut stdin, mut stdout), _net) = Chat::spawn_bin(&bin, &dir, false, Some(&sandbox)).unwrap();
         unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETFL, 0) };
         unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, 0) };
