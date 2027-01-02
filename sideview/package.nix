@@ -1,6 +1,6 @@
 # flurry-sideview: Servo embedded in a layer surface. Builds against nixpkgs' servo toolchain and
-# inputs (SpiderMonkey needs its python/clang/yasm setup), so it only rebuilds when its own
-# sources or the pinned nixpkgs change.
+# inputs (SpiderMonkey needs its python/clang/yasm setup), so it only rebuilds when its own two
+# source files or the pinned nixpkgs change. What stands outside the web sandbox is a package of its own.
 { lib, rustPlatform, runCommand, writeShellScript, writeText, servo, bubblewrap, libxkbcommon, wayland, libGL, vulkan-loader }:
 
 let unwrapped = rustPlatform.buildRustPackage {
@@ -8,10 +8,12 @@ let unwrapped = rustPlatform.buildRustPackage {
   version = "0.1.0";
   src = lib.fileset.toSource {
     root = ./.;
-    fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
+    fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src/main.rs ./src/link.rs ];
   };
   # fetchCargoVendor (not cargoLock) so the mozjs workaround below finds $cargoDepsCopy
   cargoHash = "sha256-YIWzq0khjzzyQNdf0wJUsZtvVf5HByDpHqaTU6ZbBxM=";
+
+  doCheck = false; # no tests in there, and building the empty test program links Servo a second time
 
   nativeBuildInputs = servo.nativeBuildInputs;
   buildInputs = servo.buildInputs ++ [ libxkbcommon ];
@@ -41,6 +43,17 @@ let unwrapped = rustPlatform.buildRustPackage {
   '';
 
   meta.mainProgram = "flurry-sideview";
+};
+broker = rustPlatform.buildRustPackage {
+  pname = "flurry-sideview-broker";
+  version = "0.1.0";
+  src = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [ ./broker ./src/broker.rs ./src/addr.rs ./src/claude.rs ./src/link.rs ./src/net.rs ./src/seccomp.rs ./src/wlfilter.rs ];
+  };
+  sourceRoot = "source/broker";
+  cargoLock.lockFile = ./broker/Cargo.lock;
+  doCheck = false; # CI runs its tests (flurry's Cargo.toml)
 };
 # the flurry:claude page lives outside the Servo build, so editing it only rewrites the launcher
 page = lib.fileset.toSource { root = ./claude; fileset = ./claude; };
@@ -164,7 +177,7 @@ launcher = writeShellScript "flurry-sideview" ''
   for v in LANG LC_ALL LC_CTYPE LC_MESSAGES TZ XDG_DATA_HOME RUST_LOG RUST_BACKTRACE; do
     [ -n "''${!v:-}" ] && env+=(--setenv "$v" "''${!v}")
   done
-  exec ${unwrapped}/bin/flurry-sideview-broker --wayland "$wl" --listen "$proxy" \
+  exec ${broker}/bin/flurry-sideview-broker --wayland "$wl" --listen "$proxy" \
     --claude-sandbox ${claudeSandbox} -- \
     ${bwrap} \
     --unshare-all --share-net --unshare-user --disable-userns --die-with-parent --new-session \
@@ -199,7 +212,7 @@ launcher = writeShellScript "flurry-sideview" ''
     --chdir / \
     -- ${lib.getExe unwrapped} "$@"
 '';
-in runCommand "flurry-sideview" { meta.mainProgram = "flurry-sideview"; passthru = { inherit unwrapped; }; } ''
+in runCommand "flurry-sideview" { meta.mainProgram = "flurry-sideview"; passthru = { inherit unwrapped broker; }; } ''
   mkdir -p $out/bin
   ln -s ${launcher} $out/bin/flurry-sideview
 ''
