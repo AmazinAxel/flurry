@@ -15,6 +15,7 @@
     syncCommand = [];
     fileManager = [ "xdg-open" ];
     imageViewer = [ "xdg-open" ];
+    browser = [ "xdg-open" ];
     terminal = { command = [ "xdg-terminal-exec" ]; floating = []; tiledWith = []; };
     focusBlocked = [ "discord" ];
     wallpaperDir = "Wallpapers";
@@ -135,6 +136,7 @@
     pub const SYNC_COMMAND: &[&str] = ${list str s.syncCommand};
     pub const FILE_MANAGER: &[&str] = ${list str s.fileManager};
     pub const IMAGE_VIEWER: &[&str] = ${list str s.imageViewer};
+    pub const BROWSER: &[&str] = ${list str s.browser};
     pub const TERMINAL: &[&str] = ${list str s.terminal.command};
     pub const TERMINAL_FLOATING: &[&str] = ${list str s.terminal.floating};
     pub const TERMINAL_TILED_WITH: &[&str] = ${list str s.terminal.tiledWith};

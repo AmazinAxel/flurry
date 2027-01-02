@@ -28,6 +28,8 @@ const MAX_BYTES: usize = 32 << 20;
 const BUDGET: u64 = 64 << 20;
 /// An entry's lifetime, from its last copy.
 const TTL_SECS: u64 = 3600;
+/// `added` of a pinned entry: it never expires and is never trimmed, only deleted or wiped.
+const PINNED: u64 = u64::MAX;
 
 /// One copy of `data`, wiped once the last offer goes.
 fn offer(mimes: &[&str], data: Vec<u8>) -> Vec<(String, Arc<wayland::Payload>)> {
@@ -131,7 +133,9 @@ fn promote(id: u64) {
             let i = h.iter().position(|e| e.id == id)?;
             h[..=i].rotate_right(1);
             // a copy again: its lifetime starts over
-            h[0].added = now();
+            if !h[0].pinned() {
+                h[0].added = now();
+            }
             Some(format_index(h))
         });
         let Some(index) = index else { return };
@@ -148,10 +152,16 @@ pub struct Entry {
     pub mime: String,
     /// the entry file's size
     pub len: u64,
-    /// when it was last copied (unix seconds): it expires TTL_SECS later
+    /// when it was last copied (unix seconds): it expires TTL_SECS later; PINNED: never
     pub added: u64,
     /// text: whitespace collapsed, cut at 100 chars; images: WxH
     pub preview: String,
+}
+
+impl Entry {
+    pub fn pinned(&self) -> bool {
+        self.added == PINNED
+    }
 }
 
 thread_local! {
@@ -203,6 +213,11 @@ pub fn entry_file(id: u64, mime: &str) -> String {
         _ => "",
     };
     format!("{}/{id}{ext}", dir().unwrap_or_default())
+}
+
+/// Whether `path` is an entry's own file (image data), not one that was copied.
+pub fn is_entry_file(path: &str) -> bool {
+    dir().is_some_and(|d| std::path::Path::new(path).parent() == Some(std::path::Path::new(&d)))
 }
 
 fn parse_index(text: &str) -> Vec<Entry> {
@@ -317,11 +332,15 @@ fn record(mime: &str, data: Vec<u8>) {
         })
         .await
         .flatten();
-        let Some(entry) = entry else { return };
+        let Some(mut entry) = entry else { return };
         if WIPES.with(Cell::get) != wipes {
             return;
         }
         let update = with_history(|h| {
+            // a pinned entry copied again stays pinned
+            if h.iter().any(|e| e.id == entry.id && e.pinned()) {
+                entry.added = PINNED;
+            }
             // a repeat of the newest: only its lifetime starts over (index unchanged otherwise)
             if h.first().is_some_and(|e| (e.id, &e.mime, e.len, &e.preview) == (entry.id, &entry.mime, entry.len, &entry.preview)) {
                 h[0].added = entry.added;
@@ -330,29 +349,75 @@ fn record(mime: &str, data: Vec<u8>) {
             // same id: a repeat, or a collision whose file was just replaced
             h.retain(|e| e.id != entry.id);
             h.insert(0, entry);
-            let mut keep = h.len().min(CAP);
-            let mut total = 0;
-            for (i, e) in h.iter().enumerate().take(keep) {
-                total += e.len;
-                if total > BUDGET && i > 0 {
-                    keep = i;
-                    break;
-                }
-            }
-            let dropped = h.split_off(keep);
+            let dropped = trim(h);
             Some((format_index(h), dropped))
         });
         let Some((index, dropped)) = update else { return };
         changed();
-        // files go only once the index no longer names them
-        if write_index(index).await {
-            blocking(move || {
-                for e in dropped {
-                    let _ = std::fs::remove_file(entry_file(e.id, &e.mime));
-                }
-            })
-            .await;
+        write_index_without(index, dropped).await;
+    });
+}
+
+/// Writes the index, then deletes the files of the entries `gone` from it: files go only once the
+/// index no longer names them.
+async fn write_index_without(index: String, gone: Vec<Entry>) {
+    if write_index(index).await {
+        blocking(move || {
+            for e in gone {
+                let _ = std::fs::remove_file(entry_file(e.id, &e.mime));
+            }
+        })
+        .await;
+    }
+}
+
+/// The oldest entries past CAP or BUDGET taken out of `h`. Pinned ones count first and stay, as
+/// does the newest.
+fn trim(h: &mut Vec<Entry>) -> Vec<Entry> {
+    let pins = h.iter().filter(|e| e.pinned());
+    let (mut count, mut total) = pins.fold((0, 0), |(n, t), e| (n + 1, t + e.len));
+    let mut newest = true;
+    h.extract_if(.., |e| {
+        let first = std::mem::take(&mut newest);
+        if e.pinned() {
+            return false;
         }
+        count += 1;
+        total += e.len;
+        !first && (count > CAP || total > BUDGET)
+    })
+    .collect()
+}
+
+/// Deletes one entry, pinned or not.
+pub fn delete(id: u64) {
+    spawn(async move {
+        let disk = DISK.with(Clone::clone);
+        let _turn = disk.lock().await;
+        let update = with_history(|h| {
+            let i = h.iter().position(|e| e.id == id)?;
+            let gone = h.remove(i);
+            Some((format_index(h), vec![gone]))
+        });
+        let Some((index, gone)) = update else { return };
+        changed();
+        write_index_without(index, gone).await;
+    });
+}
+
+/// Pins the entry, or unpins it (its lifetime starts over).
+pub fn toggle_pin(id: u64) {
+    spawn(async move {
+        let disk = DISK.with(Clone::clone);
+        let _turn = disk.lock().await;
+        let index = with_history(|h| {
+            let e = h.iter_mut().find(|e| e.id == id)?;
+            e.added = if e.pinned() { now() } else { PINNED };
+            Some(format_index(h))
+        });
+        let Some(index) = index else { return };
+        changed();
+        write_index(index).await;
     });
 }
 
@@ -362,9 +427,9 @@ fn take_expired(h: &mut Vec<Entry>, now: u64) -> Vec<Entry> {
     h.extract_if(.., |e| e.added <= cutoff).collect()
 }
 
-/// When the next entry expires (unix seconds): the oldest one's TTL end, None with no history.
+/// When the next entry expires (unix seconds): the oldest one's TTL end, None if none can.
 fn next_expiry(h: &[Entry]) -> Option<u64> {
-    h.iter().map(|e| e.added).min().map(|a| a.saturating_add(TTL_SECS))
+    h.iter().filter(|e| !e.pinned()).map(|e| e.added).min().map(|a| a.saturating_add(TTL_SECS))
 }
 
 /// One wall-clock timer for the oldest entry, replacing the last: no wakeups while nothing can
@@ -388,14 +453,7 @@ fn expire() {
         // nothing due (the clock was set, or the start): only the timer is set again
         let Some((index, gone)) = update else { return arm_expiry() };
         changed();
-        if write_index(index).await {
-            blocking(move || {
-                for e in gone {
-                    let _ = std::fs::remove_file(entry_file(e.id, &e.mime));
-                }
-            })
-            .await;
-        }
+        write_index_without(index, gone).await;
     });
 }
 
@@ -548,6 +606,23 @@ mod tests {
         assert_eq!(take_expired(&mut h, at).iter().map(|e| e.id).collect::<Vec<_>>(), [2]);
         // no history: no timer
         assert_eq!(next_expiry(&[]), None);
+        // pinned: never due, no timer of its own, and kept across a restart
+        let mut pins = vec![e(6, PINNED)];
+        assert!(take_expired(&mut pins, now).is_empty());
+        assert_eq!(next_expiry(&pins), None);
+        assert!(parse_index(&format_index(&pins))[0].pinned());
+    }
+
+    #[test]
+    fn trimming_spares_pins_and_the_newest() {
+        let e = |id, added, len| Entry { id, mime: "text/plain".into(), len, added, preview: "x".into() };
+        let ids = |h: &[Entry]| h.iter().map(|e| e.id).collect::<Vec<_>>();
+        let mut h = vec![e(1, 9, BUDGET), e(2, 8, 1), e(3, PINNED, 1), e(4, 7, 1)];
+        assert_eq!(ids(&trim(&mut h)), [2, 4]);
+        assert_eq!(ids(&h), [1, 3]);
+        let mut h: Vec<Entry> = (0..CAP as u64 + 2).map(|i| e(i, if i == CAP as u64 + 1 { PINNED } else { 1 }, 1)).collect();
+        assert_eq!(ids(&trim(&mut h)), [CAP as u64 - 1, CAP as u64]);
+        assert_eq!(h.len(), CAP);
     }
 
     #[test]

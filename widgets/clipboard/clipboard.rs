@@ -46,6 +46,7 @@ struct Item {
     chars: Option<usize>,
     len: u64,
     mime: String,
+    pinned: bool,
     search: String,
 }
 
@@ -444,7 +445,7 @@ fn new_item(e: Entry, disk: bool) -> Item {
         None => (!e.preview.ends_with('…')).then(|| e.preview.chars().count()),
     };
     let search = format!("{}{}", if image { "image " } else { "" }, e.preview.to_lowercase());
-    Item { id: e.id, content: e.preview, path, image, video, chars, len: e.len, mime: e.mime, search }
+    Item { id: e.id, pinned: e.pinned(), content: e.preview, path, image, video, chars, len: e.len, mime: e.mime, search }
 }
 
 /// Rebuilt from the history, keeping rows (and thumbnails) of entries still in it. New rows show
@@ -456,12 +457,13 @@ fn refresh_items() {
         let items: Vec<Item> = crate::lib::clipboard::history()
             .into_iter()
             .map(|e| {
-                old.remove(&e.id).unwrap_or_else(|| {
-                    if needs_disk(&e) {
-                        disk.push(e.clone());
-                    }
-                    new_item(e, false)
-                })
+                if let Some(item) = old.remove(&e.id) {
+                    return Item { pinned: e.pinned(), ..item };
+                }
+                if needs_disk(&e) {
+                    disk.push(e.clone());
+                }
+                new_item(e, false)
             })
             .collect();
         *i.borrow_mut() = items;
@@ -478,7 +480,7 @@ fn refresh_items() {
         ITEMS.with(|i| {
             for item in i.borrow_mut().iter_mut() {
                 if let Some(m) = made.remove(&item.id) {
-                    *item = m;
+                    *item = Item { pinned: item.pinned, ..m }; // pinned meanwhile, maybe
                 }
             }
         });
@@ -518,6 +520,89 @@ fn with_file(want: Option<fn(&str) -> bool>, action: impl FnOnce(String, u64) + 
         if exists && window::get("clipboard").is_some_and(|w| w.visible()) {
             hide();
             action(path, item.id);
+        }
+    });
+}
+
+/// Deletes the selected entry; the one below it (above, at the end) is selected next.
+fn delete_selected() {
+    let Some(item) = selected_item() else { return };
+    let next = with_visible_rows(|rows| {
+        let i = rows.iter().position(|r| r.id == item.id)?;
+        rows.get(i + 1).or_else(|| rows.get(i.checked_sub(1)?)).map(|r| r.id)
+    });
+    SELECTED.with(|s| s.set(next));
+    crate::lib::clipboard::delete(item.id);
+}
+
+/// The link a copied text is: one http(s) URL and nothing else.
+fn link(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let web = ["http://", "https://"].iter().any(|p| t.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)) && t.len() > p.len());
+    (web && !t.contains(|c: char| c.is_whitespace() || c.is_control())).then_some(t)
+}
+
+/// Opens the selected entry in the browser if it is a link.
+fn open_link() {
+    let Some(item) = selected_item().filter(|i| !i.image && i.len <= 8192 && link(i.content.trim_end_matches('…')).is_some()) else { return };
+    runtime::spawn(async move {
+        // the row's text is cut at 100 chars
+        let text = runtime::blocking(move || std::fs::read_to_string(entry_file(item.id, &item.mime)).ok()).await.flatten();
+        if let Some(url) = text.as_deref().and_then(link)
+            && window::get("clipboard").is_some_and(|w| w.visible())
+        {
+            hide();
+            launch(&with_prefix(crate::settings::BROWSER, url.to_string()));
+        }
+    });
+}
+
+fn is_image(p: &str) -> bool {
+    let l = p.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".svg"].iter().any(|e| l.ends_with(e))
+}
+
+/// Copies `src` into `dir` as `name`, or "name (1)" and so on: never over an existing file.
+fn save_into(src: &str, dir: &str, name: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // a copied path can name anything: opening a fifo would hang
+    let mut from = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(src)?;
+    if !from.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    std::fs::create_dir_all(dir)?;
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    for n in 0..1000 {
+        let path = if n == 0 { format!("{dir}/{name}") } else { format!("{dir}/{stem} ({n}).{ext}") };
+        let mut to = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        return std::io::copy(&mut from, &mut to).map(|_| ()).inspect_err(|_| {
+            let _ = std::fs::remove_file(&path); // a partial copy
+        });
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+/// Saves a copied image or video to Downloads: files under their own name, image data by the time.
+fn save_media(file: String) {
+    let copied = crate::lib::clipboard::is_entry_file(&file);
+    let time = crate::lib::time::format(crate::lib::time::now_secs() as i64, "%Y-%m-%d_%H-%M-%S");
+    runtime::spawn(async move {
+        let saved = runtime::blocking(move || {
+            let base = file.rsplit('/').next().unwrap_or("");
+            let name = if copied {
+                let ext = base.rsplit('.').next().unwrap_or("png");
+                format!("{time}.{ext}")
+            } else {
+                base.to_string()
+            };
+            save_into(&file, &crate::lib::xdg::user_dir("DOWNLOAD"), &name)
+        });
+        if !matches!(saved.await, Some(Ok(()))) {
+            crate::lib::notifySend::notify_send("Clipboard", "warning", "Can't save file", vec![]);
         }
     });
 }
@@ -577,7 +662,7 @@ pub fn clipboard() {
                 let selected = Some(item.id) == sel;
                 let mut s = base.inherit();
                 s.padding = Sides::all(SPACE_M);
-                s = s.border(Sides::all(BORDER), dark4());
+                s = s.border(Sides::all(BORDER), if item.pinned { yellow() } else { dark4() });
                 s.background = Some(dark2());
                 s.margin.bottom = if i + 1 == count { 0.0 } else { BORDER };
                 s.color = light1();
@@ -628,6 +713,7 @@ pub fn clipboard() {
                         activate(&i);
                     }
                 }),
+                ctrl(Keysym::d, delete_selected),
                 ctrl(Keysym::e, || with_file(Some(|f| !is_video(f)), |f, _| launch(&with_prefix(&["swappy", "-f"], f)))),
                 ctrl(Keysym::g, || with_file(None, |f, _| launch(&with_prefix(crate::settings::IMAGE_VIEWER, f)))),
                 ctrl(Keysym::m, || with_file(Some(is_video), |f, id| open_compress(&f, id))),
@@ -638,6 +724,15 @@ pub fn clipboard() {
                     }
                 }),
                 ctrl(Keysym::n, || with_file(None, |f, _| show_in_file_manager(&f))),
+                ctrl(Keysym::o, open_link),
+                ctrl(Keysym::p, || with_file(Some(is_video), |f, _| launch(&with_prefix(&["mpv"], f)))),
+                ctrl(Keysym::s, || with_file(Some(|f| is_video(f) || is_image(f)), |f, _| save_media(f))),
+                ctrl(Keysym::t, || {
+                    if let Some(i) = selected_item() {
+                        crate::lib::clipboard::toggle_pin(i.id);
+                    }
+                }),
+                ctrl(Keysym::y, || with_file(None, |f, _| crate::lib::clipboard::copy(&f))),
             ],
             on_key: Some(Rc::new(|ev| {
                 // Shift+digit (or Ctrl+digit) copies that row, counted from the top whatever is scrolled into view
@@ -671,6 +766,32 @@ pub fn clipboard() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_whole_web_links_open() {
+        assert_eq!(link(" https://a.example/x?y=1\n"), Some("https://a.example/x?y=1"));
+        assert_eq!(link("HTTP://a.example"), Some("HTTP://a.example"));
+        for t in ["https://", "see https://a.example", "https://a.example b", "file:///etc/passwd", "javascript:1", "--new-tab", "é", ""] {
+            assert_eq!(link(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn saving_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("flurry-save-{}", std::process::id()));
+        let d = dir.to_str().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = format!("{d}/src.png");
+        std::fs::write(&src, "new").unwrap();
+        let out = format!("{d}/out");
+        save_into(&src, &out, "a.png").unwrap();
+        std::fs::write(format!("{out}/a.png"), "old").unwrap();
+        save_into(&src, &out, "a.png").unwrap();
+        assert_eq!(std::fs::read(format!("{out}/a.png")).unwrap(), b"old");
+        assert_eq!(std::fs::read(format!("{out}/a (1).png")).unwrap(), b"new");
+        assert!(save_into(d, &out, "b.png").is_err()); // not a file
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn finds_entry_paths() {

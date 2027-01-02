@@ -58,5 +58,8 @@ pub fn user_dir(name: &str) -> String {
     }
     let mut n = name.to_lowercase();
     n[..1].make_ascii_uppercase();
+    if name == "DOWNLOAD" {
+        n.push('s'); // the one key that isn't its folder's name
+    }
     format!("{}/{n}", home_dir())
 }

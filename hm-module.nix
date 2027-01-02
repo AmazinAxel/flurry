@@ -60,6 +60,11 @@ in {
             default = null;
             description = "argv prefix opening an image (the path is appended).";
           };
+          browser = lib.mkOption {
+            type = nullOr (listOf str);
+            default = null;
+            description = "argv prefix opening a link from the clipboard history (the URL is appended).";
+          };
           terminal = lib.mkOption {
             type = nullOr (submodule {
               options = {

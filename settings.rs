@@ -16,6 +16,8 @@ pub const SYNC_COMMAND: &[&str] = &[];
 /// argv prefixes; the path is appended.
 pub const FILE_MANAGER: &[&str] = &["xdg-open"];
 pub const IMAGE_VIEWER: &[&str] = &["xdg-open"];
+/// argv prefix opening a link from the clipboard history; the URL is appended.
+pub const BROWSER: &[&str] = &["xdg-open"];
 /// `nop flurry terminal [cmd args]`: TERMINAL, or TERMINAL_FLOATING (if set) when the focused workspace has a
 /// window whose app_id starts with none of TERMINAL_TILED_WITH.
 pub const TERMINAL: &[&str] = &["xdg-terminal-exec"];

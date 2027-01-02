@@ -20,7 +20,7 @@ Rust Wayland shell for sway (no GTK, no async runtime), consumed by borealis. **
 - Shell wording: numbers and icons; English only for errors.
 
 ## Clipboard
-History in `$XDG_RUNTIME_DIR/flurry/clipboard`, entries expire after 1 h; password managers are skipped (`clipboardExclude`). Recompressed videos in `~/.cache/flurry` go after 24 h. A wipe, which every lock does, deletes both. ffmpeg and ffprobe run in bubblewrap with `sideview/src/seccomp.rs`, on passed fds only.
+History in `$XDG_RUNTIME_DIR/flurry/clipboard`, entries expire after 1 h unless pinned (`added` = `PINNED`; a wipe takes pins too); password managers are skipped (`clipboardExclude`). Recompressed videos in `~/.cache/flurry` go after 24 h. A wipe, which every lock does, deletes both. ffmpeg and ffprobe run in bubblewrap with `sideview/src/seccomp.rs`, on passed fds only.
 
 ## Sideview
 `widgets/sideview.rs` starts `flurry-sideview-broker`, which runs the Servo web process in bubblewrap; treat that process as compromised. It gets the GPU (render nodes only), a short `/etc`, its own data dir, and only these ways out:
@@ -35,7 +35,7 @@ These files and `seccomp.rs` are std + libc only and the broker's own package (`
 - `security.pam.services.flurry-auth = {}`, or unlocking fails. Fingerprint: `services.fprintd.enable`, over D-Bus, not PAM.
 - udev rules making backlight and the mute LED (`hda::mute`, trigger `none`) writable; backlight falls back to logind.
 - Combined audio output: a PipeWire null sink named `combined-bt-sink`.
-- On PATH: xdg-open, gpu-screen-recorder, pass, systemd-run, busctl, claude; the wl-gammarelay service; whatever the settings name.
+- On PATH: xdg-open, mpv, gpu-screen-recorder, pass, systemd-run, busctl, claude; the wl-gammarelay service; whatever the settings name.
 
 ## Commands
 - `nix develop`, then `cargo test`, `cargo clippy --all-targets -- -D warnings` (as CI).
