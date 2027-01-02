@@ -19,6 +19,7 @@ use crate::ui::entry;
 use crate::ui::node::{Align, Kind, Node, Sides, Style, rgba};
 use crate::ui::{image, runtime, window};
 use crate::widgets::clipboard::compress::{open_compress, wipe_outputs};
+use crate::widgets::clipboard::text::copy_file_text;
 
 const MAX_W: f32 = 380.0;
 const MAX_H: f32 = 150.0;
@@ -630,6 +631,12 @@ pub fn clipboard() {
                 ctrl(Keysym::e, || with_file(Some(|f| !is_video(f)), |f, _| launch(&with_prefix(&["swappy", "-f"], f)))),
                 ctrl(Keysym::g, || with_file(None, |f, _| launch(&with_prefix(crate::settings::IMAGE_VIEWER, f)))),
                 ctrl(Keysym::m, || with_file(Some(is_video), |f, id| open_compress(&f, id))),
+                ctrl(Keysym::t, || {
+                    if let Some(path) = selected_item().filter(|i| i.image).and_then(|i| i.path) {
+                        hide();
+                        copy_file_text(path);
+                    }
+                }),
                 ctrl(Keysym::n, || with_file(None, |f, _| show_in_file_manager(&f))),
             ],
             on_key: Some(Rc::new(|ev| {
